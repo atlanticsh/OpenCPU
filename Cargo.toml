@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/opencpu",
+    "crates/opencpu-ir",
+    "crates/opencpu-decode-riscv",
+    "crates/opencpu-decode-aarch64",
+    "crates/opencpu-decode-x86",
+    "crates/opencpu-lift-riscv",
+    "crates/opencpu-lift-aarch64",
+    "crates/opencpu-lift-x86",
+    "crates/opencpu-opt",
+    "crates/opencpu-interp",
+    "crates/opencpu-backend-wasm",
+    "crates/opencpu-backend-cranelift",
+    "crates/opencpu-runtime",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/atlanticsh/OpenCPU"
+homepage = "https://github.com/atlanticsh/OpenCPU"
+keywords = ["emulator", "wasm", "binary-translation", "jit", "cpu"]
+categories = ["emulators", "wasm", "compilers"]
