@@ -1,0 +1,13 @@
+[package]
+name = "opencpu-backend-cranelift"
+description = "OpenCPU backend that compiles the IR to native code through Cranelift."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+
+[dependencies]
