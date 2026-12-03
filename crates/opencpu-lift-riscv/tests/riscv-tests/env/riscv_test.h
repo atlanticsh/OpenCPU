@@ -13,6 +13,11 @@
 #define RVTEST_RV64U .macro init; .endm
 #define RVTEST_RV32U .macro init; .endm
 
+// Floating-point tests start with fcsr cleared (user mode needs no
+// mstatus.FS setup).
+#define RVTEST_RV64UF .macro init; csrwi fcsr, 0; .endm
+#define RVTEST_RV32UF .macro init; csrwi fcsr, 0; .endm
+
 #define RVTEST_CODE_BEGIN \
         .text; \
         .align 6; \

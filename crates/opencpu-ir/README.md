@@ -9,6 +9,8 @@ the point where every guest architecture (through its lifter) and every host
 - **Grouped by guest instruction**, so backends can make faults precise.
 - **Typed values** (`bool`, `i8`…`i128`), defined once per block. State across
   blocks lives in guest registers and guest memory.
+- **Floating point** as IEEE 754 operations on bit patterns, with an
+  explicit rounding mode and the exception flags in the result.
 - **Fully defined semantics**, independent of guest and host. Guest-specific
   behavior (RISC-V division by zero, x86 partial register writes) is spelled
   out by the lifter with `select`, `trap_if` and width conversions.
@@ -32,5 +34,5 @@ block 0x1000 {
 `no_std` (with `alloc`), no dependencies, no `unsafe`; builds for
 `wasm32-unknown-unknown`.
 
-Planned, as guests need them: floating point, vectors, lazily evaluated flags,
-atomics and LR/SC, helper calls.
+Planned, as guests need them: vectors, lazily evaluated flags, helper
+calls.

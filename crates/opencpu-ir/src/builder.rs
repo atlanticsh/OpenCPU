@@ -4,8 +4,8 @@ use alloc::vec::Vec;
 
 use crate::validate::{check_op, check_terminator};
 use crate::{
-    AtomicRmwOp, BinaryOp, Block, ConvertOp, FenceKind, GuestInst, IntCC, MemFlags, MemOrder, Op,
-    RegId, RegInfo, Stmt, Terminator, TrapKind, Type, UnaryOp, Value,
+    AtomicRmwOp, BinaryOp, Block, ConvertOp, FenceKind, FloatFormat, FloatOp, GuestInst, IntCC,
+    MemFlags, MemOrder, Op, RegId, RegInfo, Stmt, Terminator, TrapKind, Type, UnaryOp, Value,
 };
 
 /// Builds a [`Block`], type-checking every operation as it is added.
@@ -199,6 +199,11 @@ impl BlockBuilder {
 
     pub fn fence(&mut self, kind: FenceKind) {
         self.push(Op::Fence(kind));
+    }
+
+    /// A floating-point operation; unused `args` slots may repeat any value.
+    pub fn float(&mut self, op: FloatOp, fmt: FloatFormat, args: [Value; 3], rm: Value) -> Value {
+        self.push_value(Op::Float { op, fmt, args, rm })
     }
 
     pub fn atomic_rmw(

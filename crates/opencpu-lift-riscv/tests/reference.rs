@@ -283,6 +283,9 @@ fn reference(
         Inst::FenceI => return Outcome::Exit(ExitReason::SyncInstructionCache),
         Inst::Ecall => return Outcome::Exit(ExitReason::Syscall),
         Inst::Ebreak => return Outcome::Exit(ExitReason::Breakpoint),
+        // Floating point and CSRs are checked against qemu by the fpdiff
+        // program and the rv64uf/rv64ud suites instead.
+        _ => unreachable!("filtered out before"),
     }
     Outcome::Next(next)
 }
@@ -389,6 +392,9 @@ fn matches_reference_model() {
         let Ok(inst) = decoded else {
             continue;
         };
+        if is_float_or_csr(&inst) {
+            continue;
+        }
 
         let mut x = [0u64; 32];
         for v in x.iter_mut().skip(1) {
@@ -447,4 +453,25 @@ fn matches_reference_model() {
     // Every RV64IMA + Zifencei mnemonic was exercised.
     assert_eq!(seen.len(), 89, "mnemonics seen: {seen:?}");
     assert!(compressed > cases / 8, "only {compressed} compressed cases");
+}
+
+fn is_float_or_csr(inst: &Inst) -> bool {
+    matches!(
+        inst,
+        Inst::FLoad { .. }
+            | Inst::FStore { .. }
+            | Inst::FMulAdd { .. }
+            | Inst::FArith { .. }
+            | Inst::FSqrt { .. }
+            | Inst::FSgnj { .. }
+            | Inst::FMinMax { .. }
+            | Inst::FCmp { .. }
+            | Inst::FClass { .. }
+            | Inst::FCvtToInt { .. }
+            | Inst::FCvtFromInt { .. }
+            | Inst::FCvtFmt { .. }
+            | Inst::FMvToInt { .. }
+            | Inst::FMvFromInt { .. }
+            | Inst::Csr { .. }
+    )
 }

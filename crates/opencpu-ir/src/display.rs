@@ -80,6 +80,15 @@ fn write_stmt(f: &mut fmt::Formatter<'_>, regs: &[RegInfo], stmt: &Stmt) -> fmt:
         Op::Load { ty, addr, flags } => write!(f, "{name}.{ty} {addr} {flags}"),
         Op::Store { addr, value, flags } => write!(f, "{name} {addr}, {value} {flags}"),
         Op::Fence(kind) => write!(f, "{name} {}", kind.name()),
+        Op::Float {
+            op, fmt, args, rm, ..
+        } => {
+            write!(f, "{name}.{} ", fmt.name())?;
+            for arg in &args[..op.arity()] {
+                write!(f, "{arg}, ")?;
+            }
+            write!(f, "rm {rm}")
+        }
         Op::AtomicRmw {
             op,
             ty,

@@ -22,6 +22,7 @@
 extern crate alloc;
 
 mod eval;
+mod float;
 mod memory;
 mod regs;
 
@@ -210,6 +211,16 @@ impl Interpreter {
                 });
             }
             Op::Fence(_) => return Ok(None),
+            Op::Float {
+                op, fmt, args, rm, ..
+            } => {
+                let vals = [
+                    v(&self.values, args[0]),
+                    v(&self.values, args[1]),
+                    v(&self.values, args[2]),
+                ];
+                float::eval(op, fmt, vals, v(&self.values, rm) as u8)
+            }
             Op::AtomicRmw {
                 op,
                 ty,

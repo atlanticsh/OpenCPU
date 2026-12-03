@@ -2,12 +2,12 @@
 
 use core::fmt;
 
-use crate::Reg;
 use crate::compressed::decode_compressed;
 use crate::inst::{
-    AmoOp, AmoOrder, AmoWidth, BranchOp, FenceSet, Inst, LoadOp, Op32Op, OpImm32Op, OpImmOp, OpOp,
-    StoreOp,
+    AmoOp, AmoOrder, AmoWidth, BranchOp, CsrOp, CsrSrc, FArithOp, FCmpOp, FFmt, FMinMaxOp, FSgnjOp,
+    FenceSet, FmaOp, Inst, IntFmt, LoadOp, Op32Op, OpImm32Op, OpImmOp, OpOp, RoundingMode, StoreOp,
 };
+use crate::{FReg, Reg};
 
 /// Why a byte sequence could not be decoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -108,6 +108,13 @@ const JALR: u32 = 0b110_0111;
 const JAL: u32 = 0b110_1111;
 const SYSTEM: u32 = 0b111_0011;
 const AMO: u32 = 0b010_1111;
+const LOAD_FP: u32 = 0b000_0111;
+const STORE_FP: u32 = 0b010_0111;
+const MADD: u32 = 0b100_0011;
+const MSUB: u32 = 0b100_0111;
+const NMSUB: u32 = 0b100_1011;
+const NMADD: u32 = 0b100_1111;
+const OP_FP: u32 = 0b101_0011;
 
 const ECALL: u32 = 0x0000_0073;
 const EBREAK: u32 = 0x0010_0073;
@@ -128,6 +135,9 @@ pub fn decode_word(word: u32) -> Result<Inst, DecodeError> {
     let rd = Reg::from_field(word >> 7);
     let rs1 = Reg::from_field(word >> 15);
     let rs2 = Reg::from_field(word >> 20);
+    let frd = FReg::from_field(word >> 7);
+    let frs1 = FReg::from_field(word >> 15);
+    let frs2 = FReg::from_field(word >> 20);
     let funct3 = (word >> 12) & 0b111;
     let funct7 = word >> 25;
 
@@ -321,11 +331,73 @@ pub fn decode_word(word: u32) -> Result<Inst, DecodeError> {
             0b001 => Inst::FenceI,
             _ => return illegal,
         },
-        SYSTEM => match word {
-            ECALL => Inst::Ecall,
-            EBREAK => Inst::Ebreak,
+        SYSTEM => match (word, funct3) {
+            (ECALL, _) => Inst::Ecall,
+            (EBREAK, _) => Inst::Ebreak,
+            (_, 0b001..=0b011 | 0b101..=0b111) => {
+                let op = match funct3 & 0b11 {
+                    0b01 => CsrOp::Rw,
+                    0b10 => CsrOp::Rs,
+                    _ => CsrOp::Rc,
+                };
+                let field = (word >> 15) & 0x1f;
+                let src = if funct3 & 0b100 == 0 {
+                    CsrSrc::Reg(rs1)
+                } else {
+                    CsrSrc::Imm(field as u8)
+                };
+                Inst::Csr {
+                    op,
+                    rd,
+                    csr: (word >> 20) as u16,
+                    src,
+                }
+            }
             _ => return illegal,
         },
+        LOAD_FP | STORE_FP => {
+            let fmt = match funct3 {
+                0b010 => FFmt::S,
+                0b011 => FFmt::D,
+                _ => return illegal,
+            };
+            if word & 0x7f == LOAD_FP {
+                Inst::FLoad {
+                    fmt,
+                    rd: frd,
+                    rs1,
+                    offset: i_imm(word),
+                }
+            } else {
+                Inst::FStore {
+                    fmt,
+                    rs1,
+                    rs2: frs2,
+                    offset: s_imm(word),
+                }
+            }
+        }
+        MADD | MSUB | NMSUB | NMADD => {
+            let (Some(fmt), Some(rm)) = (float_fmt(word), rounding_mode(funct3)) else {
+                return illegal;
+            };
+            let op = match word & 0x7f {
+                MADD => FmaOp::Madd,
+                MSUB => FmaOp::Msub,
+                NMSUB => FmaOp::Nmsub,
+                _ => FmaOp::Nmadd,
+            };
+            Inst::FMulAdd {
+                op,
+                fmt,
+                rm,
+                rd: frd,
+                rs1: frs1,
+                rs2: frs2,
+                rs3: FReg::from_field(word >> 27),
+            }
+        }
+        OP_FP => return decode_op_fp(word),
         _ => return illegal,
     };
     Ok(inst)
@@ -380,4 +452,169 @@ const fn j_imm(word: u32) -> i32 {
         | (word & 0xf_f000) as i32
         | ((word >> 9) & 0x800) as i32
         | ((word >> 20) & 0x7fe) as i32
+}
+
+/// The format in bits 26:25 of OP-FP and fused multiply-add instructions:
+/// S and D (H and Q are not supported).
+fn float_fmt(word: u32) -> Option<FFmt> {
+    match (word >> 25) & 0b11 {
+        0b00 => Some(FFmt::S),
+        0b01 => Some(FFmt::D),
+        _ => None,
+    }
+}
+
+/// The `rm` field; 5 and 6 are reserved.
+fn rounding_mode(funct3: u32) -> Option<RoundingMode> {
+    Some(match funct3 {
+        0 => RoundingMode::Rne,
+        1 => RoundingMode::Rtz,
+        2 => RoundingMode::Rdn,
+        3 => RoundingMode::Rup,
+        4 => RoundingMode::Rmm,
+        7 => RoundingMode::Dyn,
+        _ => return None,
+    })
+}
+
+/// OP-FP: arithmetic, sign injection, min/max, comparisons, conversions and
+/// moves between register files.
+fn decode_op_fp(word: u32) -> Result<Inst, DecodeError> {
+    let illegal = Err(DecodeError::Illegal { word });
+    let Some(fmt) = float_fmt(word) else {
+        return illegal;
+    };
+    let funct3 = (word >> 12) & 0b111;
+    let rs2_field = (word >> 20) & 0x1f;
+    let rd = Reg::from_field(word >> 7);
+    let rs1 = Reg::from_field(word >> 15);
+    let frd = FReg::from_field(word >> 7);
+    let frs1 = FReg::from_field(word >> 15);
+    let frs2 = FReg::from_field(word >> 20);
+    let rm = rounding_mode(funct3);
+    let int_fmt = || match rs2_field {
+        0 => Some(IntFmt::W),
+        1 => Some(IntFmt::Wu),
+        2 => Some(IntFmt::L),
+        3 => Some(IntFmt::Lu),
+        _ => None,
+    };
+
+    let inst = match word >> 27 {
+        0b00000..=0b00011 => {
+            let Some(rm) = rm else { return illegal };
+            let op = match word >> 27 {
+                0b00000 => FArithOp::Add,
+                0b00001 => FArithOp::Sub,
+                0b00010 => FArithOp::Mul,
+                _ => FArithOp::Div,
+            };
+            Inst::FArith {
+                op,
+                fmt,
+                rm,
+                rd: frd,
+                rs1: frs1,
+                rs2: frs2,
+            }
+        }
+        0b01011 if rs2_field == 0 => {
+            let Some(rm) = rm else { return illegal };
+            Inst::FSqrt {
+                fmt,
+                rm,
+                rd: frd,
+                rs1: frs1,
+            }
+        }
+        0b00100 => {
+            let op = match funct3 {
+                0 => FSgnjOp::J,
+                1 => FSgnjOp::JN,
+                2 => FSgnjOp::JX,
+                _ => return illegal,
+            };
+            Inst::FSgnj {
+                op,
+                fmt,
+                rd: frd,
+                rs1: frs1,
+                rs2: frs2,
+            }
+        }
+        0b00101 => {
+            let op = match funct3 {
+                0 => FMinMaxOp::Min,
+                1 => FMinMaxOp::Max,
+                _ => return illegal,
+            };
+            Inst::FMinMax {
+                op,
+                fmt,
+                rd: frd,
+                rs1: frs1,
+                rs2: frs2,
+            }
+        }
+        // fcvt.s.d (fmt S, source D = 1) and fcvt.d.s (fmt D, source S = 0).
+        0b01000 => {
+            let source = match fmt {
+                FFmt::S => 1,
+                FFmt::D => 0,
+            };
+            let Some(rm) = rm.filter(|_| rs2_field == source) else {
+                return illegal;
+            };
+            Inst::FCvtFmt {
+                to: fmt,
+                rm,
+                rd: frd,
+                rs1: frs1,
+            }
+        }
+        0b10100 => {
+            let op = match funct3 {
+                0 => FCmpOp::Le,
+                1 => FCmpOp::Lt,
+                2 => FCmpOp::Eq,
+                _ => return illegal,
+            };
+            Inst::FCmp {
+                op,
+                fmt,
+                rd,
+                rs1: frs1,
+                rs2: frs2,
+            }
+        }
+        0b11000 => {
+            let (Some(int), Some(rm)) = (int_fmt(), rm) else {
+                return illegal;
+            };
+            Inst::FCvtToInt {
+                fmt,
+                int,
+                rm,
+                rd,
+                rs1: frs1,
+            }
+        }
+        0b11010 => {
+            let (Some(int), Some(rm)) = (int_fmt(), rm) else {
+                return illegal;
+            };
+            Inst::FCvtFromInt {
+                fmt,
+                int,
+                rm,
+                rd: frd,
+                rs1,
+            }
+        }
+        0b11100 if rs2_field == 0 && funct3 == 0 => Inst::FMvToInt { fmt, rd, rs1: frs1 },
+        0b11100 if rs2_field == 0 && funct3 == 1 => Inst::FClass { fmt, rd, rs1: frs1 },
+        0b11110 if rs2_field == 0 && funct3 == 0 => Inst::FMvFromInt { fmt, rd: frd, rs1 },
+        _ => return illegal,
+    };
+    Ok(inst)
 }

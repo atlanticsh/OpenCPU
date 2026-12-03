@@ -5,8 +5,9 @@
 //! (jump, branch, `ecall`, `ebreak`, `fence.i`), an undecodable instruction, or
 //! the instruction limit.
 //!
-//! Supported ISA: RV64I, M, A, C (without floating-point loads and stores)
-//! and Zifencei, in user mode.
+//! Supported ISA: RV64GC (I, M, A, F, D, C, Zicsr, Zifencei), in user mode.
+//! Floating point follows the RISC-V rules: NaN-boxed single precision,
+//! `frm`/`fflags` in [`FCSR`], canonical NaNs.
 //!
 //! Guest registers are the IR registers `RegId(0)` to `RegId(31)` of
 //! [`REGS`], 8 bytes each. `x0` is in the table so that indices match, but the
@@ -31,18 +32,22 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod float;
+
 use opencpu_decode_riscv::{
-    AmoOp, AmoOrder, AmoWidth, BranchOp, DecodeError, FenceSet, Inst, LoadOp, Op32Op, OpImm32Op,
-    OpImmOp, OpOp, Reg, StoreOp, decode,
+    AmoOp, AmoOrder, AmoWidth, BranchOp, DecodeError, FReg, FenceSet, Inst, LoadOp, Op32Op,
+    OpImm32Op, OpImmOp, OpOp, Reg, StoreOp, decode,
 };
 use opencpu_ir::{
     AtomicRmwOp, BinaryOp, Block, BlockBuilder, Endian, ExitReason, FenceKind, IntCC, JumpHint,
     MemFlags, MemOrder, RegId, RegInfo, Terminator, TrapKind, Type, Value,
 };
 
-/// The RV64 integer register file: `x0`…`x31`, by ABI name, 8 bytes each,
-/// followed by the LR/SC reservation registers.
-pub static REGS: [RegInfo; 35] = {
+/// The guest register table: the integer registers `x0`…`x31` (by ABI
+/// name), the LR/SC reservation registers, the floating-point registers
+/// `f0`…`f31`, `fcsr`, and the `time` and `cycle` counters the runtime
+/// keeps up to date. All 8 bytes.
+pub static REGS: [RegInfo; 70] = {
     let names = [
         "zero",
         "ra",
@@ -79,8 +84,43 @@ pub static REGS: [RegInfo; 35] = {
         "res_valid",
         "res_addr",
         "res_value",
+        "ft0",
+        "ft1",
+        "ft2",
+        "ft3",
+        "ft4",
+        "ft5",
+        "ft6",
+        "ft7",
+        "fs0",
+        "fs1",
+        "fa0",
+        "fa1",
+        "fa2",
+        "fa3",
+        "fa4",
+        "fa5",
+        "fa6",
+        "fa7",
+        "fs2",
+        "fs3",
+        "fs4",
+        "fs5",
+        "fs6",
+        "fs7",
+        "fs8",
+        "fs9",
+        "fs10",
+        "fs11",
+        "ft8",
+        "ft9",
+        "ft10",
+        "ft11",
+        "fcsr",
+        "time",
+        "cycle",
     ];
-    let mut regs = [RegInfo { name: "", size: 8 }; 35];
+    let mut regs = [RegInfo { name: "", size: 8 }; 70];
     let mut i = 0;
     while i < names.len() {
         regs[i].name = names[i];
@@ -95,6 +135,20 @@ pub const RES_VALID: RegId = RegId(32);
 pub const RES_ADDR: RegId = RegId(33);
 /// Value `lr` read at [`RES_ADDR`].
 pub const RES_VALUE: RegId = RegId(34);
+
+/// The first floating-point register, `f0`.
+const F0: u16 = 35;
+/// `fcsr`: `fflags` in bits 4:0, `frm` in bits 7:5.
+pub const FCSR: RegId = RegId(67);
+/// The `time` CSR (10 MHz ticks), set by the runtime.
+pub const TIME: RegId = RegId(68);
+/// The `cycle` and `instret` CSRs, set by the runtime.
+pub const CYCLE: RegId = RegId(69);
+
+/// The IR register of a guest floating-point register.
+pub const fn freg_id(reg: FReg) -> RegId {
+    RegId(F0 + reg.index() as u16)
+}
 
 /// The IR register of a guest integer register.
 pub const fn reg_id(reg: Reg) -> RegId {
@@ -158,7 +212,7 @@ fn fetch_inst(
 }
 
 /// Reads a guest register as `i64`; `x0` is the constant 0.
-fn read(b: &mut BlockBuilder, reg: Reg) -> Value {
+pub(crate) fn read(b: &mut BlockBuilder, reg: Reg) -> Value {
     if reg.is_zero() {
         b.iconst(Type::I64, 0)
     } else {
@@ -167,7 +221,7 @@ fn read(b: &mut BlockBuilder, reg: Reg) -> Value {
 }
 
 /// Writes an `i64` to a guest register; writes to `x0` are dropped.
-fn write(b: &mut BlockBuilder, reg: Reg, value: Value) {
+pub(crate) fn write(b: &mut BlockBuilder, reg: Reg, value: Value) {
     if !reg.is_zero() {
         b.write_reg(reg_id(reg), value);
     }
@@ -456,6 +510,21 @@ fn lift_inst(b: &mut BlockBuilder, pc: u64, len: u8, inst: Inst) -> Option<Termi
             let old = widen(b, old);
             write(b, rd, old);
         }
+        Inst::FLoad { .. }
+        | Inst::FStore { .. }
+        | Inst::FMulAdd { .. }
+        | Inst::FArith { .. }
+        | Inst::FSqrt { .. }
+        | Inst::FSgnj { .. }
+        | Inst::FMinMax { .. }
+        | Inst::FCmp { .. }
+        | Inst::FClass { .. }
+        | Inst::FCvtToInt { .. }
+        | Inst::FCvtFromInt { .. }
+        | Inst::FCvtFmt { .. }
+        | Inst::FMvToInt { .. }
+        | Inst::FMvFromInt { .. }
+        | Inst::Csr { .. } => return float::lift(b, pc, inst),
         Inst::FenceI => return Some(exit(ExitReason::SyncInstructionCache, pc, next)),
         Inst::Ecall => return Some(exit(ExitReason::Syscall, pc, next)),
         Inst::Ebreak => return Some(exit(ExitReason::Breakpoint, pc, next)),
@@ -560,7 +629,7 @@ fn exit(reason: ExitReason, pc: u64, next_pc: u64) -> Terminator {
 }
 
 /// `rs1 + offset`, a guest address.
-fn address(b: &mut BlockBuilder, rs1: Reg, offset: i32) -> Value {
+pub(crate) fn address(b: &mut BlockBuilder, rs1: Reg, offset: i32) -> Value {
     let base = read(b, rs1);
     if offset == 0 {
         return base;

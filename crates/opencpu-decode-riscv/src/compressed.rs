@@ -5,13 +5,13 @@
 //! is `addi a0, a0, 1`), and the lifter needs no knowledge of the C extension
 //! beyond the 2-byte length.
 //!
-//! Supported: RV64C without the floating-point loads and stores (`c.fld`,
-//! `c.fsd`, `c.fldsp`, `c.fsdsp`), which decode as illegal until D is
-//! supported. HINT encodings decode as the no-op they expand to.
+//! Supported: all of RV64C, including the double-precision loads and
+//! stores (`c.fld`, `c.fsd`, `c.fldsp`, `c.fsdsp`). HINT encodings decode as
+//! the no-op they expand to.
 
-use crate::Reg;
 use crate::decode::DecodeError;
-use crate::inst::{BranchOp, Inst, LoadOp, Op32Op, OpImm32Op, OpImmOp, OpOp, StoreOp};
+use crate::inst::{BranchOp, FFmt, Inst, LoadOp, Op32Op, OpImm32Op, OpImmOp, OpOp, StoreOp};
+use crate::{FReg, Reg};
 
 /// Sign-extends the low `bits` bits of `x`.
 const fn sext(x: u32, bits: u32) -> i32 {
@@ -49,6 +49,18 @@ pub fn decode_compressed(half: u16) -> Result<Inst, DecodeError> {
             }
             addi(rd_c, Reg::SP, imm as i32)
         }
+        (0b00, 0b001) => Inst::FLoad {
+            fmt: FFmt::D,
+            rd: FReg::from_field(8 + ((h >> 2) & 0b111)),
+            rs1: rs1_c,
+            offset: ld_offset(h),
+        },
+        (0b00, 0b101) => Inst::FStore {
+            fmt: FFmt::D,
+            rs1: rs1_c,
+            rs2: FReg::from_field(8 + ((h >> 2) & 0b111)),
+            offset: ld_offset(h),
+        },
         (0b00, 0b010) => Inst::Load {
             op: LoadOp::Lw,
             rd: rd_c,
@@ -171,6 +183,20 @@ pub fn decode_compressed(half: u16) -> Result<Inst, DecodeError> {
             rs1: rd,
             imm: imm6 as i32,
         },
+        (0b10, 0b001) => Inst::FLoad {
+            // c.fldsp rd, offset(sp): any register, f0 included
+            fmt: FFmt::D,
+            rd: FReg::from_field(h >> 7),
+            rs1: Reg::SP,
+            offset: (((h >> 7) & 0x20) | ((h >> 2) & 0x18) | ((h << 4) & 0x1c0)) as i32,
+        },
+        (0b10, 0b101) => Inst::FStore {
+            // c.fsdsp rs2, offset(sp)
+            fmt: FFmt::D,
+            rs1: Reg::SP,
+            rs2: FReg::from_field(h >> 2),
+            offset: (((h >> 7) & 0x38) | ((h >> 1) & 0x1c0)) as i32,
+        },
         (0b10, 0b010) => {
             // c.lwsp rd, offset(sp)
             if rd.is_zero() {
@@ -226,8 +252,7 @@ pub fn decode_compressed(half: u16) -> Result<Inst, DecodeError> {
             offset: (((h >> 7) & 0x38) | ((h >> 1) & 0x1c0)) as i32,
         },
 
-        // c.fld, c.fsd, c.fldsp, c.fsdsp (D), quadrant 0 funct3 100
-        // (reserved), and 32-bit parcels.
+        // Quadrant 0 funct3 100 (reserved) and 32-bit parcels.
         _ => return illegal,
     };
     Ok(inst)

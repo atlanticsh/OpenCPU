@@ -9,4 +9,8 @@ tier, and the reference the Wasm and Cranelift backends are tested against.
   contiguous one.
 - Faults are precise: register writes of the faulting guest instruction are
   undone.
+- Floating point is computed in software (`rustc_apfloat`, LLVM's APFloat,
+  plus an exact square root), so every rounding mode and exception flag is
+  exact and results never depend on the host's FPU.
 - `no_std` (with `alloc`), no `unsafe`; builds for `wasm32-unknown-unknown`.
+  Depends on `rustc_apfloat`.

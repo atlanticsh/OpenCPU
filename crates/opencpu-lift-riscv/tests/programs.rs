@@ -43,6 +43,7 @@ program_test!(fib);
 program_test!(factorial);
 program_test!(sort);
 program_test!(bits);
+program_test!(fpdiff);
 
 #[test]
 fn fib_value() {
