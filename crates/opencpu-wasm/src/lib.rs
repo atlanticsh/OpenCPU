@@ -120,7 +120,8 @@ impl Host for JsHost {
 pub enum StepResult {
     /// Ran its whole budget; call `step` again.
     Running = 0,
-    /// Waiting for keyboard input: call `push_input`, then `step`.
+    /// Every process is waiting: for keyboard input (call `push_input`,
+    /// then `step`) or for a timer (call `step` after `wait_ms`).
     Blocked = 1,
     /// The program has exited.
     Exited = 2,
@@ -180,6 +181,16 @@ impl GuestProcess {
                 StepResult::Exited
             }
         })
+    }
+
+    /// After [`StepResult::Blocked`]: milliseconds until a sleeping process
+    /// wakes up (`sleep`, a `poll` timeout), or `undefined` if only input
+    /// can wake one.
+    #[wasm_bindgen(getter)]
+    pub fn wait_ms(&self) -> Option<f64> {
+        let deadline = self.process.timer_deadline()?;
+        let now = JsHost::performance_now().unwrap_or(0.0);
+        Some((deadline as f64 / 1e6 - now).max(0.0))
     }
 
     /// Queues keystrokes as a terminal emulator sends them (xterm.js

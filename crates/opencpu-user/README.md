@@ -26,15 +26,28 @@ terminal widget.
   `p`/`v` variants, `lseek`, `getdents64`, `stat`/`statx`, `mkdirat`,
   `unlinkat`, `renameat2`, `linkat`, `symlinkat`, `readlinkat`, `chdir`,
   `getcwd`, `fchmodat`, `utimensat`, `ftruncate`, file-backed `mmap`…
-- Reads can wait for input without blocking the host: the host returns
-  `WOULD_BLOCK`, `step` returns `StepStatus::Blocked`, and the read starts
-  over on the next `step` (how the browser waits for the keyboard).
+- Processes: `fork`/`vfork` (`clone`), `execve` (static ELFs and `#!`
+  scripts), `exit`, `wait4`, `kill`, process groups and sessions, with the
+  terminal's foreground group getting Ctrl-C. A round-robin scheduler runs
+  them in turn, each with its own memory, registers, descriptors and
+  working directory.
+- Pipes (`pipe2`) shared across processes, with blocking, `EOF` when the
+  last writer closes and `SIGPIPE`/`EPIPE` without readers; `ppoll` on
+  pipes, files and the terminal.
+- Signals: `rt_sigaction`, masks (`rt_sigprocmask`, `rt_sigsuspend`),
+  handlers on a Linux-layout frame (`siginfo_t`, `ucontext_t`) returning
+  through `rt_sigreturn`, `SA_RESTART`/`EINTR`, `SIGCHLD`; `nanosleep`.
+- Nothing blocks the host: a call that must wait (keyboard, pipe, child,
+  timer) is retried later. When every process waits, `step` returns
+  `StepStatus::Blocked` and the host waits for input or until
+  `Process::timer_deadline` (how the browser waits for the keyboard).
 - Static and static-pie executables (PIEs are loaded at a fixed base).
 - Faults end the process with the signal Linux would send (`SIGSEGV`,
   `SIGILL`, `SIGBUS`, `SIGTRAP`).
 
-Not yet: dynamically linked programs, `fork`/`exec`, pipes, threads and
-signal handlers; no permission checks (one user owns every file).
+Not yet: dynamically linked programs, threads, job control stops
+(`SIGTSTP`), handlers for faults (`SIGSEGV` always kills); no permission
+checks (one user owns every file).
 
 ## Testing
 
@@ -47,9 +60,13 @@ editing, raw mode, Ctrl-C and waiting for input. `fstest.c` exercises the
 file system (create, append, seek, `pread`, `dup`, links, rename, unlink of
 an open file, directories, errors, `/dev` files…); its output must match a
 real Linux kernel's, recorded under qemu-riscv64 in an empty directory.
+`proctest.c` does the same for processes, pipes and signals.
 
 `tests/busybox.rs` runs BusyBox applets (`cat`, `wc`, `grep`, `sed`, `ls
--R`, `stat`, `md5sum`, `sha256sum`…) against outputs recorded from qemu.
+-R`, `stat`, `md5sum`, `sha256sum`…) and `busybox sh` scripts (pipelines,
+`#!` scripts, `$(…)`, `trap`, `kill`) against outputs recorded from qemu,
+and drives an interactive `sh` where Ctrl-C kills a `sleep` but not the
+shell.
 BusyBox is GPL-licensed and not committed: `tests/busybox/fetch.sh DIR`
 downloads Alpine's static build, and `OPENCPU_BUSYBOX=DIR/busybox` enables
 the test.

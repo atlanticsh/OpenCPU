@@ -1,6 +1,17 @@
-//! A guest process: its memory, registers and execution loop.
+//! Guest processes: their memory, registers, scheduling and lifecycle.
+//!
+//! A [`Process`] holds the first program loaded and every process it
+//! starts (`fork`, `clone`, `execve`). They share the file system and the
+//! terminal; each has its own memory, registers, file descriptors, working
+//! directory and signal state. The process running at the moment keeps its
+//! state in [`Process`]'s fields, where the system calls find it; the others
+//! wait in a table, and the scheduler swaps them in turn (round robin,
+//! a slice of blocks each).
+//!
+//! The whole system ends when the first process exits; its exit is what
+//! [`Process::run`] and [`Process::step`] report.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use opencpu_decode_riscv::Reg;
@@ -9,11 +20,13 @@ use opencpu_ir::{Block, ExitReason, TrapKind};
 use opencpu_lift_riscv::{CYCLE, DEFAULT_MAX_INSTS, REGS, TIME, lift_block, reg_id};
 
 use crate::elf::{self, LoadError, LoadedElf};
+use crate::errno::*;
 use crate::fd::FdTable;
-use crate::fs::{Fs, Ino, ROOT};
+use crate::fs::{Fs, Ino, NodeKind, ROOT};
 use crate::host::Host;
 use crate::memory::{GuestMemory, PAGE_SIZE};
-use crate::syscall::{self, SyscallResult};
+use crate::signal::{self, Delivery, Sigaction, Signals, UNBLOCKABLE};
+use crate::syscall::{self, BlockReason, SyscallResult};
 use crate::tty::Tty;
 
 /// Top of the initial stack.
@@ -22,10 +35,20 @@ pub(crate) const STACK_TOP: u64 = 0x40_0000_0000;
 pub(crate) const STACK_SIZE: u64 = 8 << 20;
 /// Anonymous `mmap` regions are placed downward from here.
 pub(crate) const MMAP_TOP: u64 = 0x20_0000_0000;
-/// Process and thread id reported to the guest.
-pub(crate) const PID: u64 = 1000;
+/// The page with the code signal handlers return through
+/// (`li a7, 139; ecall`: `rt_sigreturn`), mapped in every process.
+pub(crate) const SIGRETURN_TRAMPOLINE: u64 = 0x3f_0000_0000;
+/// User and group id of every process.
+pub(crate) const UID: u64 = 1000;
+/// Process id of the first process.
+const FIRST_PID: Pid = 100;
+/// Blocks a process runs before the scheduler moves to the next one.
+const SLICE: u64 = 2000;
 
-/// A Linux signal that ended the process.
+/// A process id.
+pub type Pid = u32;
+
+/// A Linux signal that ended a process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signal {
     /// `SIGILL`: illegal or unsupported instruction.
@@ -42,9 +65,25 @@ pub enum Signal {
     Int,
     /// `SIGQUIT`: Ctrl-\ on the terminal.
     Quit,
+    /// Any other signal, by number (`SIGTERM` = 15, `SIGKILL` = 9…).
+    Other(u8),
 }
 
 impl Signal {
+    /// The signal with Linux number `n`.
+    pub fn from_number(n: u8) -> Signal {
+        match n {
+            2 => Signal::Int,
+            3 => Signal::Quit,
+            4 => Signal::Ill,
+            5 => Signal::Trap,
+            7 => Signal::Bus,
+            8 => Signal::Fpe,
+            11 => Signal::Segv,
+            n => Signal::Other(n),
+        }
+    }
+
     /// The Linux signal number.
     pub const fn number(self) -> i32 {
         match self {
@@ -55,19 +94,12 @@ impl Signal {
             Signal::Segv => 11,
             Signal::Int => 2,
             Signal::Quit => 3,
+            Signal::Other(n) => n as i32,
         }
     }
 
-    pub const fn name(self) -> &'static str {
-        match self {
-            Signal::Ill => "SIGILL",
-            Signal::Trap => "SIGTRAP",
-            Signal::Bus => "SIGBUS",
-            Signal::Fpe => "SIGFPE",
-            Signal::Segv => "SIGSEGV",
-            Signal::Int => "SIGINT",
-            Signal::Quit => "SIGQUIT",
-        }
+    pub fn name(self) -> &'static str {
+        signal::name(self.number() as u8).unwrap_or("signal")
     }
 }
 
@@ -76,7 +108,8 @@ impl Signal {
 pub enum Exit {
     /// It called `exit`/`exit_group` with this status.
     Code(i32),
-    /// It was killed by a signal, raised by the instruction at `pc`.
+    /// It was killed by a signal, raised by the instruction at `pc` (or the
+    /// one it was about to run, for signals sent by other processes).
     Signal { signal: Signal, pc: u64 },
 }
 
@@ -87,6 +120,14 @@ impl Exit {
         match self {
             Exit::Code(code) => code & 0xff,
             Exit::Signal { signal, .. } => 128 + signal.number(),
+        }
+    }
+
+    /// The status `wait4` reports.
+    fn wait_status(self) -> u32 {
+        match self {
+            Exit::Code(code) => ((code & 0xff) as u32) << 8,
+            Exit::Signal { signal, .. } => signal.number() as u32 & 0x7f,
         }
     }
 }
@@ -107,31 +148,87 @@ impl fmt::Display for Exit {
 pub enum StepStatus {
     /// Ran its whole budget of blocks; call `step` again to continue.
     Running,
-    /// Waiting for input: a `read` found none and the host returned
-    /// [`WOULD_BLOCK`](crate::WOULD_BLOCK). Call `step` again when there is
-    /// input; the `read` then starts over.
+    /// Every process is waiting: for input the host returned
+    /// [`WOULD_BLOCK`](crate::WOULD_BLOCK) for, for a timer
+    /// ([`timer_deadline`](Process::timer_deadline)), or for each other.
+    /// Call `step` again when there is input or the deadline has passed.
     Blocked,
-    /// The process has exited.
+    /// The first process has exited.
     Exited(Exit),
 }
 
-/// A guest process loaded from a static Linux RV64 executable.
+/// Where a process is in its life.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Running,
+    /// In a system call that must be run again (`pc` is at its `ecall`).
+    Blocked(BlockReason),
+    /// Suspended until its `vfork` child calls `execve` or exits.
+    Vfork(Pid),
+    /// Exited; waiting for its parent to collect the status.
+    Zombie(Exit),
+}
+
+/// A process that is not running at the moment.
+struct Task {
+    mem: GuestMemory,
+    regs: RegFile,
+    pc: u64,
+    brk_start: u64,
+    brk: u64,
+    mmap_next: u64,
+    fds: FdTable,
+    cwd: Ino,
+    umask: u32,
+    cache: HashMap<u64, Block>,
+    pid: Pid,
+    ppid: Pid,
+    pgid: Pid,
+    sid: Pid,
+    sig: Signals,
+    state: State,
+    sleep_until: Option<i128>,
+    suspend_mask: Option<u64>,
+    write_progress: usize,
+}
+
+/// A guest process loaded from a static Linux RV64 executable, with every
+/// process it starts.
 pub struct Process {
+    // The running process.
     pub(crate) mem: GuestMemory,
     pub(crate) regs: RegFile,
     pub(crate) pc: u64,
     pub(crate) brk_start: u64,
     pub(crate) brk: u64,
     pub(crate) mmap_next: u64,
-    pub(crate) tty: Tty,
-    pub(crate) fs: Fs,
     pub(crate) fds: FdTable,
     pub(crate) cwd: Ino,
     pub(crate) umask: u32,
     cache: HashMap<u64, Block>,
+    pub(crate) pid: Pid,
+    pub(crate) ppid: Pid,
+    pub(crate) pgid: Pid,
+    pub(crate) sid: Pid,
+    pub(crate) sig: Signals,
+    state: State,
+    /// Deadline (monotonic nanoseconds) of a `nanosleep` in progress.
+    pub(crate) sleep_until: Option<i128>,
+    /// The mask `rt_sigsuspend` replaced, restored when the handler returns.
+    suspend_mask: Option<u64>,
+    /// Bytes of a blocked pipe `write` already written.
+    pub(crate) write_progress: usize,
+
+    // Shared by every process.
+    pub(crate) tty: Tty,
+    /// The terminal's foreground process group: it gets Ctrl-C.
+    pub(crate) tty_pgrp: Pid,
+    pub(crate) fs: Fs,
+    others: BTreeMap<Pid, Task>,
+    next_pid: Pid,
+    init: Pid,
+    system_exit: Option<Exit>,
     interp: Interpreter,
-    exit: Option<Exit>,
-    blocked: bool,
     blocks_executed: u64,
     instructions_executed: u64,
 }
@@ -160,37 +257,44 @@ impl Process {
         envp: &[&[u8]],
         random: [u8; 16],
     ) -> Result<Process, LoadError> {
-        let mut mem = GuestMemory::new();
-        let loaded = elf::load(elf, &mut mem)?;
-        mem.map(STACK_TOP - STACK_SIZE, STACK_SIZE);
-        let sp = build_stack(&mut mem, &loaded, argv, envp, random);
-
-        let mut regs = RegFile::new(&REGS);
-        regs.set(reg_id(Reg::SP), u128::from(sp));
+        let image = load_image(elf, argv, envp, random)?;
+        let pid = FIRST_PID;
         Ok(Process {
-            mem,
-            regs,
-            pc: loaded.entry,
-            brk_start: loaded.end,
-            brk: loaded.end,
+            mem: image.mem,
+            regs: image.regs,
+            pc: image.entry,
+            brk_start: image.end,
+            brk: image.end,
             mmap_next: MMAP_TOP,
-            tty: Tty::default(),
-            fs,
             fds: FdTable::standard(),
             cwd,
             umask: 0o022,
             cache: HashMap::new(),
+            pid,
+            ppid: 1,
+            pgid: pid,
+            sid: pid,
+            sig: Signals::default(),
+            state: State::Running,
+            sleep_until: None,
+            suspend_mask: None,
+            write_progress: 0,
+            tty: Tty::default(),
+            tty_pgrp: pid,
+            fs,
+            others: BTreeMap::new(),
+            next_pid: pid + 1,
+            init: pid,
+            system_exit: None,
             interp: Interpreter::new(),
-            exit: None,
-            blocked: false,
             blocks_executed: 0,
             instructions_executed: 0,
         })
     }
 
-    /// Runs until the process exits. Meant for hosts whose `read` waits for
-    /// input; with a host that returns [`WOULD_BLOCK`](crate::WOULD_BLOCK),
-    /// use [`step`](Self::step).
+    /// Runs until the first process exits. Meant for hosts whose `read`
+    /// waits for input; with a host that returns
+    /// [`WOULD_BLOCK`](crate::WOULD_BLOCK), use [`step`](Self::step).
     pub fn run(&mut self, host: &mut dyn Host) -> Result<Exit, InterpError> {
         loop {
             if let StepStatus::Exited(exit) = self.step(host, 100_000)? {
@@ -199,34 +303,63 @@ impl Process {
         }
     }
 
-    /// Runs at most `max_blocks` blocks, stopping early if the process
-    /// exits or waits for input. Lets a caller (a browser event loop)
-    /// interleave other work.
+    /// Runs at most `max_blocks` blocks across all processes, stopping early
+    /// if the first process exits or everything waits for input. Lets a
+    /// caller (a browser event loop) interleave other work.
     pub fn step(
         &mut self,
         host: &mut dyn Host,
         max_blocks: u64,
     ) -> Result<StepStatus, InterpError> {
-        self.blocked = false;
-        for i in 0..max_blocks {
-            if let Some(exit) = self.exit {
+        if host.is_tty(0) {
+            crate::files::pump_tty(self, host);
+        }
+        // Input may have arrived: keyboard readers get another try.
+        self.for_each_task(|state| {
+            if *state == State::Blocked(BlockReason::HostInput) {
+                *state = State::Blocked(BlockReason::Retry);
+            }
+        });
+        let mut budget = max_blocks;
+        let mut idle = 0;
+        loop {
+            if let Some(exit) = self.system_exit {
                 return Ok(StepStatus::Exited(exit));
             }
-            if i % 4096 == 0 {
-                self.update_counters(host);
-            }
-            self.run_block(host)?;
-            if self.blocked {
+            let candidates = self.count_tasks(|t| matches!(t, State::Running | State::Blocked(BlockReason::Retry)))
+                + self.signalled_waiters();
+            if candidates == 0 || idle > candidates {
+                // Nobody can make progress until input arrives or a timer
+                // expires.
                 return Ok(StepStatus::Blocked);
             }
+            if budget == 0 {
+                return Ok(StepStatus::Running);
+            }
+            if self.runnable() {
+                let progressed = self.run_slice(host, &mut budget)?;
+                idle = if progressed { 0 } else { idle + 1 };
+            } else {
+                idle += 1;
+            }
+            self.switch_to_next();
         }
-        Ok(match self.exit {
-            Some(exit) => StepStatus::Exited(exit),
-            None => StepStatus::Running,
-        })
     }
 
-    /// The guest's address space.
+    /// The earliest time a sleeping process wakes up (`nanosleep`, a `poll`
+    /// timeout), in nanoseconds of the host's monotonic clock
+    /// ([`Host::clock`] 1). A host that got [`StepStatus::Blocked`] waits
+    /// for input or until then.
+    pub fn timer_deadline(&self) -> Option<i128> {
+        let alive = |s: &State| !matches!(s, State::Zombie(_));
+        std::iter::once((&self.state, self.sleep_until))
+            .chain(self.others.values().map(|t| (&t.state, t.sleep_until)))
+            .filter(|(s, _)| alive(s))
+            .filter_map(|(_, d)| d)
+            .min()
+    }
+
+    /// The running process's address space.
     pub fn memory(&self) -> &GuestMemory {
         &self.mem
     }
@@ -241,17 +374,27 @@ impl Process {
         &mut self.fs
     }
 
-    /// The next guest instruction to run.
+    /// The running process's next instruction.
     pub fn pc(&self) -> u64 {
         self.pc
     }
 
-    /// Value of a guest integer register.
+    /// Value of one of the running process's integer registers.
     pub fn reg(&self, reg: Reg) -> u64 {
         self.regs.get(reg_id(reg)) as u64
     }
 
-    /// Blocks run so far.
+    /// The running process's id.
+    pub fn pid(&self) -> Pid {
+        self.pid
+    }
+
+    /// Processes alive or not yet collected, the first one included.
+    pub fn process_count(&self) -> usize {
+        1 + self.others.len()
+    }
+
+    /// Blocks run so far, by every process.
     pub fn blocks_executed(&self) -> u64 {
         self.blocks_executed
     }
@@ -262,9 +405,120 @@ impl Process {
         self.instructions_executed
     }
 
-    /// Distinct blocks translated so far (since the last flush).
+    /// Distinct blocks the running process has translated (since its last
+    /// flush).
     pub fn blocks_translated(&self) -> usize {
         self.cache.len()
+    }
+
+    /// Drops every translated block, after code may have changed.
+    pub(crate) fn flush_translations(&mut self) {
+        self.cache.clear();
+    }
+
+    // ---- Scheduling ---------------------------------------------------
+
+    fn for_each_task(&mut self, mut f: impl FnMut(&mut State)) {
+        f(&mut self.state);
+        for t in self.others.values_mut() {
+            f(&mut t.state);
+        }
+    }
+
+    fn count_tasks(&self, f: impl Fn(&State) -> bool) -> usize {
+        usize::from(f(&self.state)) + self.others.values().filter(|t| f(&t.state)).count()
+    }
+
+    /// Keyboard waiters with a signal to handle: they can run.
+    fn signalled_waiters(&self) -> usize {
+        let has = |state: &State, sig: &Signals| {
+            *state == State::Blocked(BlockReason::HostInput) && sig.next_deliverable().is_some()
+        };
+        usize::from(has(&self.state, &self.sig))
+            + self.others.values().filter(|t| has(&t.state, &t.sig)).count()
+    }
+
+    /// Whether the running process can run now.
+    fn runnable(&self) -> bool {
+        match self.state {
+            State::Running | State::Blocked(BlockReason::Retry) => true,
+            State::Blocked(BlockReason::HostInput) => self.sig.next_deliverable().is_some(),
+            State::Vfork(_) | State::Zombie(_) => false,
+        }
+    }
+
+    /// Runs the current process for a slice. Returns whether it made
+    /// progress (ran a block that did not just block again).
+    fn run_slice(&mut self, host: &mut dyn Host, budget: &mut u64) -> Result<bool, InterpError> {
+        self.update_counters(host);
+        let mut progressed = false;
+        for _ in 0..SLICE.min(*budget) {
+            if self.sig.next_deliverable().is_some() {
+                self.deliver_signals();
+                progressed = true;
+            }
+            match self.state {
+                State::Running => {}
+                State::Blocked(BlockReason::Retry) => self.state = State::Running,
+                State::Blocked(BlockReason::HostInput) | State::Vfork(_) | State::Zombie(_) => break,
+            }
+            self.run_block(host)?;
+            *budget -= 1;
+            match self.state {
+                State::Running => progressed = true,
+                State::Blocked(_) => break,
+                State::Vfork(_) | State::Zombie(_) => {
+                    progressed = true;
+                    break;
+                }
+            }
+        }
+        Ok(progressed)
+    }
+
+    /// Makes the next process (round robin by pid) the running one.
+    fn switch_to_next(&mut self) {
+        let next = self
+            .others
+            .range(self.pid + 1..)
+            .chain(self.others.range(..self.pid))
+            .find(|(_, t)| !matches!(t.state, State::Zombie(_)))
+            .map(|(&pid, _)| pid);
+        if let Some(pid) = next {
+            self.switch_to(pid);
+        }
+    }
+
+    /// Swaps process `pid` in and the running one out.
+    fn switch_to(&mut self, pid: Pid) {
+        let Some(mut t) = self.others.remove(&pid) else {
+            return;
+        };
+        macro_rules! swap {
+            ($($field:ident),*) => { $(std::mem::swap(&mut self.$field, &mut t.$field);)* };
+        }
+        swap!(
+            mem,
+            regs,
+            pc,
+            brk_start,
+            brk,
+            mmap_next,
+            fds,
+            cwd,
+            umask,
+            cache,
+            pid,
+            ppid,
+            pgid,
+            sid,
+            sig,
+            state,
+            sleep_until,
+            suspend_mask,
+            write_progress
+        );
+        self.others.insert(t.pid, t);
     }
 
     /// Refreshes the `time` (10 MHz, from the host's monotonic clock) and
@@ -278,11 +532,6 @@ impl Process {
         self.regs.set(CYCLE, u128::from(self.blocks_executed));
     }
 
-    /// Drops every translated block, after code may have changed.
-    pub(crate) fn flush_translations(&mut self) {
-        self.cache.clear();
-    }
-
     fn run_block(&mut self, host: &mut dyn Host) -> Result<(), InterpError> {
         let pc = self.pc;
         let mem = &self.mem;
@@ -294,12 +543,8 @@ impl Process {
         self.blocks_executed += 1;
         self.instructions_executed += block.insts.len() as u64;
 
-        let kill = |signal, pc| Some(Exit::Signal { signal, pc });
-        self.exit = match outcome {
-            BlockExit::Jump(target) => {
-                self.pc = target;
-                None
-            }
+        match outcome {
+            BlockExit::Jump(target) => self.pc = target,
             BlockExit::Exit {
                 reason,
                 pc,
@@ -308,60 +553,537 @@ impl Process {
             } => match reason {
                 ExitReason::Syscall => {
                     self.pc = next_pc;
-                    let exit = self.syscall(host, pc);
-                    if self.blocked {
-                        // Run the ecall again once there is input.
-                        self.pc = pc;
-                    }
-                    exit
+                    self.syscall(host, pc);
                 }
                 ExitReason::SyncInstructionCache => {
                     self.flush_translations();
                     self.pc = next_pc;
-                    None
                 }
-                ExitReason::Breakpoint => kill(Signal::Trap, pc),
-                _ => kill(Signal::Ill, pc),
+                ExitReason::Breakpoint => self.fault(5, pc),
+                _ => self.fault(4, pc),
             },
             BlockExit::Trap { kind, pc } => {
-                let signal = match kind {
-                    TrapKind::FetchFault => Signal::Segv,
-                    TrapKind::MisalignedAccess => Signal::Bus,
-                    TrapKind::DivideError => Signal::Fpe,
-                    _ => Signal::Ill,
+                let sig = match kind {
+                    TrapKind::FetchFault => 11,
+                    TrapKind::MisalignedAccess => 7,
+                    TrapKind::DivideError => 8,
+                    _ => 4,
                 };
-                kill(signal, pc)
+                self.fault(sig, pc);
             }
-            BlockExit::MemoryFault { pc, .. } => kill(Signal::Segv, pc),
-        };
+            BlockExit::MemoryFault { pc, .. } => self.fault(11, pc),
+        }
         Ok(())
     }
 
-    fn syscall(&mut self, host: &mut dyn Host, pc: u64) -> Option<Exit> {
+    /// A synchronous fault: the process dies of `sig` (handlers for faults
+    /// are not run yet).
+    fn fault(&mut self, sig: u8, pc: u64) {
+        self.exit_task(Exit::Signal {
+            signal: Signal::from_number(sig),
+            pc,
+        });
+    }
+
+    fn syscall(&mut self, host: &mut dyn Host, ecall_pc: u64) {
         let nr = self.reg(Reg::A7);
         let args = [Reg::A0, Reg::A1, Reg::A2, Reg::A3, Reg::A4, Reg::A5].map(|r| self.reg(r));
-        let result = syscall::dispatch(self, host, nr, args);
-        match result {
+        match syscall::dispatch(self, host, nr, args) {
             SyscallResult::Return(value) => {
                 host.trace_syscall(nr, args, value);
                 self.regs.set(reg_id(Reg::A0), u128::from(value as u64));
-                None
             }
+            SyscallResult::Done => host.trace_syscall(nr, args, 0),
             SyscallResult::Exit(code) => {
                 host.trace_syscall(nr, args, 0);
-                Some(Exit::Code(code))
+                self.exit_task(Exit::Code(code));
             }
-            SyscallResult::Block => {
-                self.blocked = true;
-                None
-            }
-            // No signal handlers yet: the default action ends the process.
-            SyscallResult::Signal(signal) => {
-                host.trace_syscall(nr, args, -4); // EINTR
-                Some(Exit::Signal { signal, pc })
+            SyscallResult::Block(reason) => {
+                // Run the ecall again later.
+                self.pc = ecall_pc;
+                self.state = State::Blocked(reason);
             }
         }
     }
+
+    // ---- Signals ------------------------------------------------------
+
+    /// Sends `sig` to process `pid`. Returns false if there is no such
+    /// process.
+    pub(crate) fn signal_pid(&mut self, pid: Pid, sig: u8) -> bool {
+        if pid == self.pid {
+            if !matches!(self.state, State::Zombie(_)) {
+                self.sig.send(sig);
+            }
+            return true;
+        }
+        match self.others.get_mut(&pid) {
+            Some(t) => {
+                if !matches!(t.state, State::Zombie(_)) {
+                    t.sig.send(sig);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn signal_self(&mut self, sig: u8) {
+        self.sig.send(sig);
+    }
+
+    /// Sends `sig` to every process of group `pgid`. Returns whether there
+    /// was one.
+    pub(crate) fn signal_group(&mut self, pgid: Pid, sig: u8) -> bool {
+        let mut found = false;
+        if self.pgid == pgid && !matches!(self.state, State::Zombie(_)) {
+            self.sig.send(sig);
+            found = true;
+        }
+        for t in self.others.values_mut() {
+            if t.pgid == pgid && !matches!(t.state, State::Zombie(_)) {
+                t.sig.send(sig);
+                found = true;
+            }
+        }
+        found
+    }
+
+    /// Sends `sig` to every process but the first (`kill(-1, sig)`).
+    fn signal_all(&mut self, sig: u8) -> bool {
+        let pids: Vec<Pid> = std::iter::once(self.pid)
+            .chain(self.others.keys().copied())
+            .filter(|&p| p != self.init)
+            .collect();
+        for &pid in &pids {
+            self.signal_pid(pid, sig);
+        }
+        !pids.is_empty()
+    }
+
+    /// Delivers the running process's pending signals: ignores, kills, or
+    /// sets up one handler.
+    fn deliver_signals(&mut self) {
+        while let Some(sig) = self.sig.next_deliverable() {
+            match self.sig.take(sig) {
+                Delivery::Ignore => {}
+                Delivery::Terminate => {
+                    self.exit_task(Exit::Signal {
+                        signal: Signal::from_number(sig),
+                        pc: self.pc,
+                    });
+                    return;
+                }
+                Delivery::Handle(action) => {
+                    self.enter_handler(sig, action);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn enter_handler(&mut self, sig: u8, action: Sigaction) {
+        if let State::Blocked(_) = self.state {
+            // Interrupted in a system call: restart it after the handler,
+            // or fail it with EINTR.
+            let written = std::mem::take(&mut self.write_progress);
+            if written > 0 {
+                // A write cut short returns what it wrote.
+                self.regs.set(reg_id(Reg::A0), written as u128);
+                self.pc += 4;
+            } else if action.flags & signal::SA_RESTART == 0 {
+                self.regs.set(reg_id(Reg::A0), u128::from(EINTR as u64));
+                self.pc += 4;
+            }
+            self.state = State::Running;
+            self.sleep_until = None;
+        }
+        let old_mask = self.suspend_mask.take().unwrap_or(self.sig.mask);
+        if !signal::push_frame(
+            &mut self.mem,
+            &mut self.regs,
+            &mut self.pc,
+            sig,
+            action,
+            old_mask,
+            SIGRETURN_TRAMPOLINE,
+        ) {
+            self.fault(11, self.pc);
+            return;
+        }
+        let own = if action.flags & signal::SA_NODEFER != 0 {
+            0
+        } else {
+            signal::bit(sig)
+        };
+        self.sig.mask = (self.sig.mask | action.mask | own) & !UNBLOCKABLE;
+    }
+
+    // ---- Process lifecycle --------------------------------------------
+
+    /// Ends the running process with `exit`.
+    fn exit_task(&mut self, exit: Exit) {
+        if matches!(self.state, State::Zombie(_)) {
+            return;
+        }
+        let pid = self.pid;
+        // Closing the descriptors gives pipe readers their end of file.
+        self.fds = FdTable::default();
+        self.mem = GuestMemory::new();
+        self.cache.clear();
+        self.state = State::Zombie(exit);
+        let init = self.init;
+        for t in self.others.values_mut() {
+            if t.ppid == pid {
+                t.ppid = init;
+            }
+        }
+        if pid == self.init {
+            self.system_exit = Some(exit);
+            return;
+        }
+        if let Some(parent) = self.others.get_mut(&self.ppid) {
+            parent.sig.send(signal::SIGCHLD);
+            if parent.state == State::Vfork(pid) {
+                parent.state = State::Running;
+            }
+        }
+    }
+
+    /// `clone(flags, stack, parent_tid, tls, child_tid)`: `fork` and
+    /// `vfork` (threads are not supported). The child gets a copy of the
+    /// memory, even with `CLONE_VM`: a `vfork` parent waits until the child
+    /// calls `execve` or exits, so it never sees the difference unless the
+    /// child writes to memory first, which programs avoid.
+    pub(crate) fn sys_clone(&mut self, flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64 {
+        const CLONE_VFORK: u64 = 0x4000;
+        const CLONE_THREAD: u64 = 0x1_0000;
+        const CLONE_SETTLS: u64 = 0x8_0000;
+        const CLONE_PARENT_SETTID: u64 = 0x10_0000;
+        const CLONE_CHILD_SETTID: u64 = 0x100_0000;
+        if flags & CLONE_THREAD != 0 {
+            return ENOSYS;
+        }
+        let child_pid = self.next_pid;
+        self.next_pid += 1;
+        let mut child = Task {
+            mem: self.mem.clone(),
+            regs: self.regs.clone(),
+            pc: self.pc,
+            brk_start: self.brk_start,
+            brk: self.brk,
+            mmap_next: self.mmap_next,
+            fds: self.fds.clone(),
+            cwd: self.cwd,
+            umask: self.umask,
+            cache: self.cache.clone(),
+            pid: child_pid,
+            ppid: self.pid,
+            pgid: self.pgid,
+            sid: self.sid,
+            sig: Signals {
+                actions: self.sig.actions,
+                mask: self.sig.mask,
+                pending: 0,
+            },
+            state: State::Running,
+            sleep_until: None,
+            suspend_mask: None,
+            write_progress: 0,
+        };
+        child.regs.set(reg_id(Reg::A0), 0);
+        if stack != 0 {
+            child.regs.set(reg_id(Reg::SP), u128::from(stack));
+        }
+        if flags & CLONE_SETTLS != 0 {
+            child.regs.set(reg_id(Reg::TP), u128::from(tls));
+        }
+        let tid = child_pid.to_le_bytes();
+        if flags & CLONE_PARENT_SETTID != 0 {
+            let _ = self.mem.write(ptid, &tid);
+            let _ = child.mem.write(ptid, &tid);
+        }
+        if flags & CLONE_CHILD_SETTID != 0 {
+            let _ = child.mem.write(ctid, &tid);
+        }
+        self.others.insert(child_pid, child);
+        if flags & CLONE_VFORK != 0 {
+            self.state = State::Vfork(child_pid);
+        }
+        i64::from(child_pid)
+    }
+
+    /// `wait4(pid, status, options, rusage)`.
+    pub(crate) fn sys_wait4(&mut self, pid: i64, status: u64, options: u64, rusage: u64) -> SyscallResult {
+        const WNOHANG: u64 = 1;
+        let me = self.pid;
+        let pgid = self.pgid;
+        let matches = |t: &Task| {
+            t.ppid == me
+                && match pid {
+                    -1 => true,
+                    0 => t.pgid == pgid,
+                    p if p < -1 => i64::from(t.pgid) == -p,
+                    p => i64::from(t.pid) == p,
+                }
+        };
+        let children: Vec<(Pid, State)> = self
+            .others
+            .values()
+            .filter(|t| matches(t))
+            .map(|t| (t.pid, t.state))
+            .collect();
+        if children.is_empty() {
+            return SyscallResult::Return(ECHILD);
+        }
+        if let Some(&(child, State::Zombie(exit))) =
+            children.iter().find(|(_, s)| matches!(s, State::Zombie(_)))
+        {
+            self.others.remove(&child);
+            if status != 0 && self.mem.write(status, &exit.wait_status().to_le_bytes()).is_err() {
+                return SyscallResult::Return(EFAULT);
+            }
+            if rusage != 0 {
+                let _ = self.mem.write(rusage, &[0u8; 144]);
+            }
+            return SyscallResult::Return(i64::from(child));
+        }
+        if options & WNOHANG != 0 {
+            return SyscallResult::Return(0);
+        }
+        SyscallResult::Block(BlockReason::Retry)
+    }
+
+    /// `execve(path, argv, envp)`: replaces the running program. Supports
+    /// static ELF executables and `#!` scripts.
+    pub(crate) fn sys_execve(&mut self, host: &mut dyn Host, path: u64, argv: u64, envp: u64) -> SyscallResult {
+        let r = (|| {
+            let path = self.mem.read_cstr(path, crate::fs::PATH_MAX).map_err(|_| EFAULT)?;
+            let mut argv = self.read_string_array(argv)?;
+            let envp = self.read_string_array(envp)?;
+            let mut path = path;
+            let mut program = self.executable(&path)?;
+            // #! scripts: run the interpreter with the script's path.
+            for _ in 0..4 {
+                if !program.starts_with(b"#!") {
+                    break;
+                }
+                let line_end = program.iter().position(|&c| c == b'\n').unwrap_or(program.len());
+                let line = String::from_utf8_lossy(&program[2..line_end.min(256)]).into_owned();
+                let mut words = line.split_ascii_whitespace();
+                let interp = words.next().ok_or(ENOEXEC)?.as_bytes().to_vec();
+                let rest: Vec<u8> = words.collect::<Vec<_>>().join(" ").into_bytes();
+                let mut new_argv = vec![interp.clone()];
+                if !rest.is_empty() {
+                    new_argv.push(rest);
+                }
+                new_argv.push(path.clone());
+                new_argv.extend(argv.into_iter().skip(1));
+                argv = new_argv;
+                program = self.executable(&interp)?;
+                path = interp;
+            }
+            let mut random = [0u8; 16];
+            host.random(&mut random);
+            let argv_refs: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
+            let envp_refs: Vec<&[u8]> = envp.iter().map(Vec::as_slice).collect();
+            let image = load_image(&program, &argv_refs, &envp_refs, random).map_err(|_| ENOEXEC)?;
+            Ok(image)
+        })();
+        let image = match r {
+            Ok(image) => image,
+            Err(e) => return SyscallResult::Return(e),
+        };
+        self.mem = image.mem;
+        self.regs = image.regs;
+        self.pc = image.entry;
+        self.brk_start = image.end;
+        self.brk = image.end;
+        self.mmap_next = MMAP_TOP;
+        self.cache.clear();
+        for fd in self.fds.open_fds() {
+            if self.fds.cloexec(fd) == Some(true) {
+                self.fds.close(fd);
+            }
+        }
+        self.sig.reset_handlers();
+        let me = self.pid;
+        if let Some(parent) = self.others.get_mut(&self.ppid)
+            && parent.state == State::Vfork(me)
+        {
+            parent.state = State::Running;
+        }
+        SyscallResult::Done
+    }
+
+    /// The contents of an executable file at `path`.
+    fn executable(&self, path: &[u8]) -> Result<Vec<u8>, i64> {
+        if path.is_empty() {
+            return Err(ENOENT);
+        }
+        let ino = self.fs.lookup(self.cwd, path, true)?;
+        let node = self.fs.node(ino);
+        match &node.kind {
+            NodeKind::File(data) if node.perm & 0o111 != 0 => Ok(data.clone()),
+            _ => Err(EACCES),
+        }
+    }
+
+    /// A NULL-terminated array of string pointers (`argv`, `envp`).
+    fn read_string_array(&mut self, addr: u64) -> Result<Vec<Vec<u8>>, i64> {
+        let mut out = Vec::new();
+        if addr == 0 {
+            return Ok(out);
+        }
+        let mut total = 0;
+        for i in 0..65536u64 {
+            let mut ptr = [0u8; 8];
+            self.mem.read(addr + i * 8, &mut ptr).map_err(|_| EFAULT)?;
+            let ptr = u64::from_le_bytes(ptr);
+            if ptr == 0 {
+                return Ok(out);
+            }
+            let s = self.mem.read_cstr(ptr, 128 * 1024).map_err(|_| EFAULT)?;
+            total += s.len() + 1;
+            if total > 2 << 20 {
+                return Err(E2BIG);
+            }
+            out.push(s);
+        }
+        Err(E2BIG)
+    }
+
+    /// `rt_sigreturn`: back from a handler to the interrupted code.
+    pub(crate) fn sys_sigreturn(&mut self) -> SyscallResult {
+        match signal::pop_frame(&mut self.mem, &mut self.regs, &mut self.pc) {
+            Some(mask) => {
+                self.sig.mask = mask & !UNBLOCKABLE;
+                SyscallResult::Done
+            }
+            None => {
+                self.fault(11, self.pc);
+                SyscallResult::Done
+            }
+        }
+    }
+
+    /// `rt_sigsuspend(mask)`: waits for a signal with `mask` in effect.
+    pub(crate) fn sys_sigsuspend(&mut self, mask: u64) -> SyscallResult {
+        let old = self.sig.mask;
+        self.sig.mask = mask & !UNBLOCKABLE;
+        if self.sig.next_deliverable().is_some() {
+            // The handler runs with `mask`; returning from it restores `old`.
+            self.suspend_mask = Some(old);
+            return SyscallResult::Return(EINTR);
+        }
+        self.sig.mask = old;
+        SyscallResult::Block(BlockReason::Retry)
+    }
+
+    /// `kill(pid, sig)`, `tkill`, `tgkill`.
+    pub(crate) fn sys_kill(&mut self, pid: i64, sig: u64) -> i64 {
+        if sig > u64::from(signal::NSIG) {
+            return EINVAL;
+        }
+        let sig = sig as u8;
+        let found = match pid {
+            -1 => self.signal_all(sig),
+            0 => self.signal_group(self.pgid, sig),
+            p if p < -1 => self.signal_group((-p) as Pid, sig),
+            p => {
+                if sig == 0 {
+                    p as Pid == self.pid || self.others.contains_key(&(p as Pid))
+                } else {
+                    self.signal_pid(p as Pid, sig)
+                }
+            }
+        };
+        if found { 0 } else { ESRCH }
+    }
+
+    /// `setpgid(pid, pgid)`.
+    pub(crate) fn sys_setpgid(&mut self, pid: u64, pgid: u64) -> i64 {
+        let target = if pid == 0 { self.pid } else { pid as Pid };
+        let pgid = if pgid == 0 { target } else { pgid as Pid };
+        if target == self.pid {
+            self.pgid = pgid;
+            return 0;
+        }
+        match self.others.get_mut(&target) {
+            Some(t) if t.ppid == self.pid || t.pid == self.pid => {
+                t.pgid = pgid;
+                0
+            }
+            Some(_) => EPERM,
+            None => ESRCH,
+        }
+    }
+
+    /// `getpgid(pid)` and `getsid(pid)`.
+    pub(crate) fn sys_get_group(&self, pid: u64, session: bool) -> i64 {
+        let ids = |pgid: Pid, sid: Pid| i64::from(if session { sid } else { pgid });
+        if pid == 0 || pid as Pid == self.pid {
+            return ids(self.pgid, self.sid);
+        }
+        match self.others.get(&(pid as Pid)) {
+            Some(t) => ids(t.pgid, t.sid),
+            None => ESRCH,
+        }
+    }
+
+    /// `setsid()`: a new session and process group led by the caller.
+    pub(crate) fn sys_setsid(&mut self) -> i64 {
+        self.sid = self.pid;
+        self.pgid = self.pid;
+        i64::from(self.pid)
+    }
+
+    /// `nanosleep`/`clock_nanosleep`: waits until `deadline` (monotonic
+    /// nanoseconds, computed by the caller on the first try).
+    pub(crate) fn sys_sleep(&mut self, host: &mut dyn Host, duration: i128, absolute: bool) -> SyscallResult {
+        let Some((sec, nsec)) = host.clock(1) else {
+            return SyscallResult::Return(0);
+        };
+        let now = i128::from(sec) * 1_000_000_000 + i128::from(nsec);
+        let deadline = *self
+            .sleep_until
+            .get_or_insert(if absolute { duration } else { now + duration });
+        if now >= deadline {
+            self.sleep_until = None;
+            SyscallResult::Return(0)
+        } else {
+            SyscallResult::Block(BlockReason::Retry)
+        }
+    }
+}
+
+/// A loaded program: its address space, registers and layout.
+struct Image {
+    mem: GuestMemory,
+    regs: RegFile,
+    entry: u64,
+    end: u64,
+}
+
+/// Loads an executable and builds its initial stack and the signal
+/// trampoline.
+fn load_image(elf: &[u8], argv: &[&[u8]], envp: &[&[u8]], random: [u8; 16]) -> Result<Image, LoadError> {
+    let mut mem = GuestMemory::new();
+    let loaded = elf::load(elf, &mut mem)?;
+    mem.map(STACK_TOP - STACK_SIZE, STACK_SIZE);
+    mem.map(SIGRETURN_TRAMPOLINE, PAGE_SIZE);
+    // li a7, 139 (rt_sigreturn); ecall
+    mem.write(SIGRETURN_TRAMPOLINE, &[0x93, 0x08, 0xb0, 0x08, 0x73, 0x00, 0x00, 0x00])
+        .expect("just mapped");
+    let sp = build_stack(&mut mem, &loaded, argv, envp, random);
+    let mut regs = RegFile::new(&REGS);
+    regs.set(reg_id(Reg::SP), u128::from(sp));
+    Ok(Image {
+        mem,
+        regs,
+        entry: loaded.entry,
+        end: loaded.end,
+    })
 }
 
 // Auxiliary vector keys.
@@ -432,10 +1154,10 @@ fn build_stack(
         (AT_BASE, 0),
         (AT_FLAGS, 0),
         (AT_ENTRY, elf.entry),
-        (AT_UID, PID),
-        (AT_EUID, PID),
-        (AT_GID, PID),
-        (AT_EGID, PID),
+        (AT_UID, UID),
+        (AT_EUID, UID),
+        (AT_GID, UID),
+        (AT_EGID, UID),
         (AT_HWCAP, HWCAP),
         (AT_CLKTCK, 100),
         (AT_SECURE, 0),

@@ -15,8 +15,10 @@ use crate::errno::*;
 use crate::fd::*;
 use crate::fs::{Device, Ino, NodeKind, PATH_MAX, S_IFCHR, Timespec};
 use crate::host::{Host, WOULD_BLOCK};
-use crate::process::{PID, Process};
-use crate::syscall::{SyscallResult, nr, read_guest, write_or_fault};
+use crate::process::{Process, UID};
+use crate::pipe;
+use crate::signal::SIGPIPE;
+use crate::syscall::{BlockReason, SyscallResult, nr, read_guest, write_or_fault};
 use crate::tty::TERMIOS_SIZE;
 
 const AT_FDCWD: i32 = -100;
@@ -52,6 +54,8 @@ const F_DUPFD_CLOEXEC: u64 = 1030;
 const FD_CLOEXEC: u64 = 1;
 
 const ENXIO: i64 = -6;
+/// `write_fd`'s answer when a pipe is full and the write must wait.
+const PIPE_FULL: i64 = i64::MIN + 1;
 /// `S_IFIFO`, reported for host streams that are not terminals (pipes).
 const S_IFIFO: u32 = 0o010000;
 
@@ -79,6 +83,7 @@ pub(crate) fn dispatch(
             }
             Ok(0)
         }
+        nr::PPOLL => ppoll(p, host, a[0], a[1], a[2]),
         nr::LSEEK => Ok(lseek(p, fd, a[1] as i64, a[2])),
         nr::GETDENTS64 => Ok(getdents64(p, fd, a[1], a[2])),
         nr::IOCTL => Ok(ioctl(p, host, fd, a[1], a[2])),
@@ -230,6 +235,7 @@ pub(crate) fn dispatch(
             Ok(i64::from(old))
         }
         nr::SYNC | nr::FSYNC | nr::FDATASYNC => Ok(0),
+        nr::PIPE2 => Ok(pipe2(p, a[0], a[1] as u32)),
         nr::STATFS | nr::FSTATFS => Ok(write_or_fault(p, a[1], &statfs(), 0)),
         _ => return None,
     };
@@ -265,7 +271,7 @@ fn start_dir(p: &Process, dirfd: i32) -> Result<Ino, i64> {
 fn node_of(p: &Process, fd: i32) -> Result<Ino, i64> {
     match p.fds.get(fd).ok_or(EBADF)?.borrow().target {
         Target::Node(ino) => Ok(ino),
-        Target::Host(_) => Err(EBADF),
+        Target::Host(_) | Target::Pipe(_) => Err(EBADF),
     }
 }
 
@@ -283,7 +289,7 @@ fn lookup_at(p: &Process, dirfd: i32, path_addr: u64, flags: u64) -> Result<Opti
         }
         return match p.fds.get(dirfd).ok_or(EBADF)?.borrow().target {
             Target::Node(ino) => Ok(Some(ino)),
-            Target::Host(_) => Ok(None),
+            Target::Host(_) | Target::Pipe(_) => Ok(None),
         };
     }
     let start = start_dir(p, dirfd)?;
@@ -393,7 +399,27 @@ fn write(
     at: Option<u64>,
 ) -> Result<i64, SyscallResult> {
     let data = read_guest(p, buf, len)?;
-    Ok(write_fd(p, host, fd, &data, at))
+    write_all(p, host, fd, &data, at)
+}
+
+/// Writes all of `data`: a blocking write to a pipe waits for room as many
+/// times as needed (the call is retried with `p.write_progress` bytes
+/// already written).
+fn write_all(
+    p: &mut Process,
+    host: &mut dyn Host,
+    fd: i32,
+    data: &[u8],
+    at: Option<u64>,
+) -> Result<i64, SyscallResult> {
+    let done = p.write_progress.min(data.len());
+    match write_fd(p, host, fd, &data[done..], at) {
+        PIPE_FULL => Err(SyscallResult::Block(BlockReason::Retry)),
+        n => {
+            p.write_progress = 0;
+            Ok(if n < 0 && done > 0 { done as i64 } else if n < 0 { n } else { done as i64 + n })
+        }
+    }
 }
 
 /// `readv`/`writev`: an array of `iovcnt` `{ base, len }` pairs at `iov`.
@@ -417,7 +443,7 @@ fn vectored(
         for &(base, len) in &iovecs {
             data.extend(read_guest(p, base, len)?);
         }
-        return Ok(write_fd(p, host, fd, &data, None));
+        return write_all(p, host, fd, &data, None);
     }
     let total: u64 = iovecs.iter().map(|&(_, len)| len).sum();
     let data = read_fd(p, host, fd, total.min(1 << 20) as usize, None)?;
@@ -455,6 +481,23 @@ fn read_fd(
             }
             drop(d);
             read_host(p, host, host_fd, max)
+        }
+        Target::Pipe(ref end) => {
+            if at.is_some() {
+                return Err(ESPIPE.into());
+            }
+            let mut b = end.buffer.borrow_mut();
+            if b.data.is_empty() {
+                return if b.writers == 0 {
+                    Ok(Vec::new()) // end of file
+                } else if d.flags & O_NONBLOCK != 0 {
+                    Err(EAGAIN.into())
+                } else {
+                    Err(SyscallResult::Block(BlockReason::Retry))
+                };
+            }
+            let n = max.min(b.data.len());
+            Ok(b.data.drain(..n).collect())
         }
         Target::Node(ino) => {
             let offset = at.unwrap_or(d.offset);
@@ -500,7 +543,7 @@ fn read_host(
             }
             let mut raw = [0u8; 4096];
             match host.read(0, &mut raw) {
-                WOULD_BLOCK => return Err(SyscallResult::Block),
+                WOULD_BLOCK => return Err(SyscallResult::Block(BlockReason::HostInput)),
                 0 => return Ok(Vec::new()), // the host closed the input
                 n if n < 0 => return Err(n.into()),
                 n => {
@@ -510,14 +553,18 @@ fn read_host(
                         host.write(1, &echo);
                     }
                     if let Some(signal) = signal {
-                        return Err(SyscallResult::Signal(signal));
+                        // Ctrl-C and friends go to the foreground process
+                        // group; the read waits for more input (or is
+                        // interrupted, if the signal is for the reader).
+                        p.signal_group(p.tty_pgrp, signal.number() as u8);
+                        return Err(SyscallResult::Block(BlockReason::HostInput));
                     }
                 }
             }
         }
     }
     match host.read(host_fd, &mut buf) {
-        WOULD_BLOCK => Err(SyscallResult::Block),
+        WOULD_BLOCK => Err(SyscallResult::Block(BlockReason::HostInput)),
         n if n < 0 => Err(n.into()),
         n => {
             buf.truncate(n as usize);
@@ -549,6 +596,33 @@ fn write_fd(p: &mut Process, host: &mut dyn Host, fd: i32, data: &[u8], at: Opti
             } else {
                 host.write(out_fd, data)
             }
+        }
+        Target::Pipe(ref end) => {
+            if at.is_some() {
+                return ESPIPE;
+            }
+            let mut b = end.buffer.borrow_mut();
+            if b.readers == 0 {
+                drop(b);
+                drop(d);
+                p.signal_self(SIGPIPE);
+                return EPIPE;
+            }
+            let room = pipe::CAPACITY - b.data.len();
+            let blocking = d.flags & O_NONBLOCK == 0;
+            if room == 0 {
+                return if blocking { PIPE_FULL } else { EAGAIN };
+            }
+            let n = room.min(data.len());
+            b.data.extend(&data[..n]);
+            if blocking && n < data.len() {
+                // Wait for the reader, then write the rest.
+                drop(b);
+                drop(d);
+                p.write_progress += n;
+                return PIPE_FULL;
+            }
+            n as i64
         }
         Target::Node(ino) => {
             let append = d.flags & O_APPEND != 0;
@@ -684,12 +758,19 @@ fn ioctl(p: &mut Process, host: &mut dyn Host, fd: i32, request: u64, arg: u64) 
             let winsize = [rows, cols, 0, 0].map(u16::to_le_bytes).concat();
             write_or_fault(p, arg, &winsize, 0)
         }
-        TIOCGPGRP => write_or_fault(p, arg, &(PID as u32).to_le_bytes(), 0),
+        TIOCGPGRP => write_or_fault(p, arg, &p.tty_pgrp.to_le_bytes(), 0),
         FIONREAD => {
             let n = p.tty.available() as u32;
             write_or_fault(p, arg, &n.to_le_bytes(), 0)
         }
-        TIOCSWINSZ | TIOCSPGRP | TCXONC => 0,
+        TIOCSPGRP => match read_guest(p, arg, 4) {
+            Ok(b) => {
+                p.tty_pgrp = u32::from_le_bytes(b.try_into().unwrap());
+                0
+            }
+            Err(e) => e,
+        },
+        TIOCSWINSZ | TCXONC => 0,
         _ => ENOTTY,
     }
 }
@@ -937,6 +1018,17 @@ fn stat_bytes(f: StatFields) -> [u8; 128] {
 fn stat_fd(p: &Process, host: &mut dyn Host, fd: i32) -> Result<[u8; 128], i64> {
     match p.fds.get(fd).ok_or(EBADF)?.borrow().target {
         Target::Node(ino) => Ok(stat_node(p, ino)),
+        Target::Pipe(_) => Ok(stat_bytes(StatFields {
+            ino: 0,
+            mode: S_IFIFO | 0o600,
+            nlink: 1,
+            uid: UID as u32,
+            gid: UID as u32,
+            rdev: 0,
+            size: 0,
+            blocks: 0,
+            times: [p.fs.now; 3],
+        })),
         Target::Host(host_fd) => {
             let tty = host.is_tty(host_fd);
             let (mode, rdev) = if tty {
@@ -948,8 +1040,8 @@ fn stat_fd(p: &Process, host: &mut dyn Host, fd: i32) -> Result<[u8; 128], i64> 
                 ino: 0,
                 mode,
                 nlink: 1,
-                uid: PID as u32,
-                gid: PID as u32,
+                uid: UID as u32,
+                gid: UID as u32,
                 rdev,
                 size: 0,
                 blocks: 0,
@@ -1017,5 +1109,178 @@ pub(crate) fn file_contents(p: &Process, fd: i32) -> Result<Vec<u8>, i64> {
     match &p.fs.node(ino).kind {
         NodeKind::File(data) => Ok(data.clone()),
         _ => Err(ENODEV),
+    }
+}
+
+/// `pipe2(fds, flags)`: a pipe's read end at `fds[0]`, write end at `fds[1]`.
+fn pipe2(p: &mut Process, fds: u64, flags: u32) -> i64 {
+    if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
+        return EINVAL;
+    }
+    let (read_end, write_end) = pipe::new();
+    let status = flags & O_NONBLOCK;
+    let cloexec = flags & O_CLOEXEC != 0;
+    let r = Rc::new(RefCell::new(Description::new(
+        Target::Pipe(Rc::new(read_end)),
+        status,
+    )));
+    let w = Rc::new(RefCell::new(Description::new(
+        Target::Pipe(Rc::new(write_end)),
+        O_WRONLY | status,
+    )));
+    let Some(rfd) = p.fds.alloc(r, cloexec, 0) else {
+        return EMFILE;
+    };
+    let Some(wfd) = p.fds.alloc(w, cloexec, 0) else {
+        p.fds.close(rfd);
+        return EMFILE;
+    };
+    let pair = [rfd.to_le_bytes(), wfd.to_le_bytes()].concat();
+    if p.mem.write(fds, &pair).is_err() {
+        p.fds.close(rfd);
+        p.fds.close(wfd);
+        return EFAULT;
+    }
+    0
+}
+
+// poll events.
+const POLLIN: i16 = 0x1;
+const POLLOUT: i16 = 0x4;
+const POLLERR: i16 = 0x8;
+const POLLHUP: i16 = 0x10;
+const POLLNVAL: i16 = 0x20;
+
+/// `ppoll(fds, nfds, timeout, sigmask)`: which descriptors are ready. Files
+/// always are; pipes when they have data, room, or no other end; the
+/// terminal when a `read` would not wait (keystrokes are pulled from the
+/// host to find out).
+fn ppoll(p: &mut Process, host: &mut dyn Host, fds: u64, nfds: u64, timeout: u64) -> Result<i64, SyscallResult> {
+    if nfds > 1024 {
+        return Err(EINVAL.into());
+    }
+    let mut entries = read_guest(p, fds, nfds * 8)?;
+    let mut ready = 0;
+    let mut waits_for_host = false;
+    for entry in entries.as_chunks_mut::<8>().0 {
+        let fd = i32::from_le_bytes(entry[0..4].try_into().unwrap());
+        let events = i16::from_le_bytes(entry[4..6].try_into().unwrap());
+        let revents = if fd < 0 {
+            0
+        } else {
+            match p.fds.get(fd) {
+                None => POLLNVAL,
+                Some(description) => {
+                    let target = description.borrow().target.clone();
+                    match target {
+                        Target::Node(_) => events & (POLLIN | POLLOUT),
+                        Target::Pipe(end) => {
+                            let b = end.buffer.borrow();
+                            if end.write {
+                                if b.readers == 0 {
+                                    POLLERR
+                                } else if b.data.len() < pipe::CAPACITY {
+                                    events & POLLOUT
+                                } else {
+                                    0
+                                }
+                            } else if !b.data.is_empty() {
+                                events & POLLIN
+                            } else if b.writers == 0 {
+                                POLLHUP
+                            } else {
+                                0
+                            }
+                        }
+                        Target::Host(host_fd) => {
+                            let mut r = events & POLLOUT;
+                            if events & POLLIN != 0 {
+                                if !host.is_tty(host_fd) || tty_ready(p, host)? {
+                                    r |= POLLIN;
+                                } else {
+                                    waits_for_host = true;
+                                }
+                            }
+                            r
+                        }
+                    }
+                }
+            }
+        };
+        entry[6..8].copy_from_slice(&revents.to_le_bytes());
+        if revents != 0 {
+            ready += 1;
+        }
+    }
+    let wait_ns = if timeout == 0 {
+        None
+    } else {
+        let ts = read_guest(p, timeout, 16)?;
+        let sec = i64::from_le_bytes(ts[0..8].try_into().unwrap());
+        let nsec = i64::from_le_bytes(ts[8..16].try_into().unwrap());
+        Some(i128::from(sec) * 1_000_000_000 + i128::from(nsec))
+    };
+    if ready > 0 || wait_ns == Some(0) {
+        p.sleep_until = None;
+        return Ok(write_or_fault(p, fds, &entries, ready));
+    }
+    if let Some(ns) = wait_ns {
+        // A finite timeout: give up once it has passed.
+        if let SyscallResult::Return(_) = p.sys_sleep(host, ns, false) {
+            return Ok(write_or_fault(p, fds, &entries, 0));
+        }
+    }
+    Err(SyscallResult::Block(if waits_for_host {
+        BlockReason::HostInput
+    } else {
+        BlockReason::Retry
+    }))
+}
+
+/// Whether the terminal has input a `read` would return now, pulling
+/// keystrokes from the host to find out.
+fn tty_ready(p: &mut Process, host: &mut dyn Host) -> Result<bool, SyscallResult> {
+    loop {
+        if p.tty.available() > 0 {
+            return Ok(true);
+        }
+        let mut raw = [0u8; 4096];
+        match host.read(0, &mut raw) {
+            WOULD_BLOCK => return Ok(false),
+            0 => return Ok(true), // end of input: a read returns 0
+            n if n < 0 => return Err(n.into()),
+            n => {
+                let mut echo = Vec::new();
+                let signal = p.tty.input(&raw[..n as usize], &mut echo);
+                if !echo.is_empty() {
+                    host.write(1, &echo);
+                }
+                if let Some(signal) = signal {
+                    p.signal_group(p.tty_pgrp, signal.number() as u8);
+                    return Ok(false);
+                }
+            }
+        }
+    }
+}
+
+/// Moves keystrokes the host has into the terminal, so Ctrl-C reaches the
+/// foreground processes even when none of them is reading. Only for hosts
+/// whose terminal `read` returns [`WOULD_BLOCK`] instead of waiting.
+pub(crate) fn pump_tty(p: &mut Process, host: &mut dyn Host) {
+    loop {
+        let mut raw = [0u8; 4096];
+        let n = host.read(0, &mut raw);
+        if n == WOULD_BLOCK || n <= 0 {
+            return;
+        }
+        let mut echo = Vec::new();
+        let signal = p.tty.input(&raw[..n as usize], &mut echo);
+        if !echo.is_empty() {
+            host.write(1, &echo);
+        }
+        if let Some(signal) = signal {
+            p.signal_group(p.tty_pgrp, signal.number() as u8);
+        }
     }
 }

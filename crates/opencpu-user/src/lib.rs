@@ -31,8 +31,10 @@
 //! symbolic and hard links and device files, which can be loaded from a tar
 //! archive.
 //!
-//! Not yet: dynamically linked programs, `fork`/`exec`, pipes, threads and
-//! signal handlers.
+//! Programs can start others (`fork`, `vfork`, `execve`, `wait4`), talk
+//! through pipes and handle signals; a round-robin scheduler runs them in
+//! turn. Not yet: dynamically linked programs, threads and job control
+//! stops.
 
 #![forbid(unsafe_code)]
 
@@ -43,7 +45,9 @@ mod files;
 mod fs;
 mod host;
 mod memory;
+mod pipe;
 mod process;
+mod signal;
 mod syscall;
 mod tar;
 mod tty;
@@ -52,5 +56,5 @@ pub use elf::{LoadError, LoadedElf};
 pub use fs::{Device, Fs, Ino, Node, NodeKind, ROOT, Timespec};
 pub use host::{Host, WOULD_BLOCK};
 pub use memory::{GuestMemory, PAGE_SIZE};
-pub use process::{Exit, Process, Signal, StepStatus};
+pub use process::{Exit, Pid, Process, Signal, StepStatus};
 pub use tar::TarError;

@@ -56,6 +56,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "libc"
+version = "0.2.191"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -77,6 +83,8 @@ version = "0.0.0"
 name = "opencpu-cli"
 version = "0.0.0"
 dependencies = [
+ "libc",
+ "opencpu-interp",
  "opencpu-user",
 ]
 
