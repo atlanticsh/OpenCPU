@@ -70,7 +70,8 @@ fn python_matches_linux() {
     let mut fs = Fs::new();
     fs.extract_tar(&std::fs::read(path).expect("read python.tar"))
         .expect("unpack python.tar");
-    fs.write_file(b"/opt/t.py", SCRIPT.as_bytes(), 0o644).unwrap();
+    fs.write_file(b"/opt/t.py", SCRIPT.as_bytes(), 0o644)
+        .unwrap();
     let tmp = fs.lookup(ROOT, b"/tmp", true).unwrap();
     let python = fs.read_file(b"/usr/bin/python3.14").unwrap().to_vec();
     let mut process = Process::load_with_fs(

@@ -242,10 +242,16 @@ pub fn pop_frame(mem: &mut GuestMemory, regs: &mut RegFile, pc: &mut u64) -> Opt
     };
     *pc = get(UC_MCONTEXT);
     for i in 1..32u8 {
-        regs.set(reg_id(Reg::new(i).unwrap()), u128::from(get(UC_MCONTEXT + u64::from(i) * 8)));
+        regs.set(
+            reg_id(Reg::new(i).unwrap()),
+            u128::from(get(UC_MCONTEXT + u64::from(i) * 8)),
+        );
     }
     for i in 0..32u8 {
-        regs.set(freg_id(FReg::new(i).unwrap()), u128::from(get(FP_STATE + u64::from(i) * 8)));
+        regs.set(
+            freg_id(FReg::new(i).unwrap()),
+            u128::from(get(FP_STATE + u64::from(i) * 8)),
+        );
     }
     regs.set(FCSR, u128::from(get(FP_STATE + 32 * 8)));
     Some(get(UC_SIGMASK))
@@ -254,10 +260,37 @@ pub fn pop_frame(mem: &mut GuestMemory, regs: &mut RegFile, pc: &mut u64) -> Opt
 /// The name of a signal (`SIGTERM`…), or `None` for an unnamed number.
 pub fn name(sig: u8) -> Option<&'static str> {
     const NAMES: [&str; 31] = [
-        "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS", "SIGFPE",
-        "SIGKILL", "SIGUSR1", "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGSTKFLT",
-        "SIGCHLD", "SIGCONT", "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGURG", "SIGXCPU",
-        "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGIO", "SIGPWR", "SIGSYS",
+        "SIGHUP",
+        "SIGINT",
+        "SIGQUIT",
+        "SIGILL",
+        "SIGTRAP",
+        "SIGABRT",
+        "SIGBUS",
+        "SIGFPE",
+        "SIGKILL",
+        "SIGUSR1",
+        "SIGSEGV",
+        "SIGUSR2",
+        "SIGPIPE",
+        "SIGALRM",
+        "SIGTERM",
+        "SIGSTKFLT",
+        "SIGCHLD",
+        "SIGCONT",
+        "SIGSTOP",
+        "SIGTSTP",
+        "SIGTTIN",
+        "SIGTTOU",
+        "SIGURG",
+        "SIGXCPU",
+        "SIGXFSZ",
+        "SIGVTALRM",
+        "SIGPROF",
+        "SIGWINCH",
+        "SIGIO",
+        "SIGPWR",
+        "SIGSYS",
     ];
     NAMES.get(usize::from(sig).checked_sub(1)?).copied()
 }

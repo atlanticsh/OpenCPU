@@ -2,9 +2,9 @@
 
 use std::fmt;
 
-use opencpu_interp::Memory;
+use std::rc::Rc;
 
-use crate::memory::{GuestMemory, page_ceil};
+use crate::memory::{Backing, GuestMemory, Prot, page_ceil, page_floor};
 
 /// Why an executable could not be loaded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,14 +74,15 @@ pub(crate) const PIE_BASE: u64 = 0x10_0000_0000;
 /// stack.
 pub(crate) const INTERP_BASE: u64 = 0x30_0000_0000;
 
-/// Maps the executable's `PT_LOAD` segments into `mem`.
-pub fn load(elf: &[u8], mem: &mut GuestMemory) -> Result<LoadedElf, LoadError> {
-    load_at(elf, mem, PIE_BASE)
-}
-
-/// Maps an ELF file's `PT_LOAD` segments into `mem`, placing a
-/// position-independent one (`ET_DYN`) at `dyn_base`.
-pub(crate) fn load_at(elf: &[u8], mem: &mut GuestMemory, dyn_base: u64) -> Result<LoadedElf, LoadError> {
+/// Maps an ELF file's `PT_LOAD` segments into `mem` with their
+/// permissions, placing a position-independent one (`ET_DYN`) at
+/// `dyn_base`. `name` names the areas in `/proc/self/maps`.
+pub(crate) fn load_at(
+    elf: &[u8],
+    mem: &mut GuestMemory,
+    dyn_base: u64,
+    name: Rc<[u8]>,
+) -> Result<LoadedElf, LoadError> {
     let bytes = |o: usize, n: usize| {
         o.checked_add(n)
             .and_then(|end| elf.get(o..end))
@@ -114,9 +115,14 @@ pub(crate) fn load_at(elf: &[u8], mem: &mut GuestMemory, dyn_base: u64) -> Resul
     let mut phdr = 0;
     let mut end = 0;
     let mut interp = None;
+    // Segments are mapped first and filled afterwards, so that a page two
+    // segments share keeps both segments' bytes.
+    let mut contents = Vec::new();
+    let mut last: Option<(u64, Prot)> = None;
     for i in 0..phnum as usize {
         let ph = phoff + i * phent as usize;
         let kind = u32_at(ph)?;
+        let flags = u32_at(ph + 4)?;
         let offset = u64_at(ph + 8)?;
         let vaddr = u64_at(ph + 16)?;
         let vaddr_loaded = base.wrapping_add(vaddr);
@@ -139,9 +145,31 @@ pub(crate) fn load_at(elf: &[u8], mem: &mut GuestMemory, dyn_base: u64) -> Resul
                     .zip(usize::try_from(filesz).ok())
                     .and_then(|(o, n)| elf.get(o..o.checked_add(n)?))
                     .ok_or(LoadError::BadSegment)?;
-                mem.map(vaddr_loaded, memsz.max(filesz));
-                mem.write(vaddr_loaded, data)
-                    .map_err(|_| LoadError::BadSegment)?;
+                // PF_X = 1, PF_W = 2, PF_R = 4.
+                let prot = Prot(
+                    (if flags & 4 != 0 { Prot::READ } else { 0 })
+                        | (if flags & 2 != 0 { Prot::WRITE } else { 0 })
+                        | (if flags & 1 != 0 { Prot::EXEC } else { 0 }),
+                );
+                let start = page_floor(vaddr_loaded);
+                let seg_end = vaddr_loaded
+                    .checked_add(memsz.max(filesz))
+                    .and_then(page_ceil)
+                    .ok_or(LoadError::BadSegment)?;
+                let mut from = start;
+                if let Some((prev_end, prev_prot)) = last
+                    && start < prev_end
+                {
+                    // The previous segment's last page: allow both.
+                    from = prev_end.min(seg_end);
+                    mem.protect(start, from - start, Prot(prev_prot.0 | prot.0))
+                        .map_err(|_| LoadError::BadSegment)?;
+                }
+                if from < seg_end {
+                    mem.map_area(from, seg_end, prot, false, Backing::Anonymous, name.clone());
+                }
+                last = Some((seg_end, prot));
+                contents.push((vaddr_loaded, data));
                 // Program headers inside this segment: their guest address.
                 let ph_bytes = phent * phnum;
                 if phdr == 0
@@ -150,14 +178,13 @@ pub(crate) fn load_at(elf: &[u8], mem: &mut GuestMemory, dyn_base: u64) -> Resul
                 {
                     phdr = vaddr_loaded + (phoff as u64 - offset);
                 }
-                let seg_end = vaddr_loaded
-                    .checked_add(memsz)
-                    .and_then(page_ceil)
-                    .ok_or(LoadError::BadSegment)?;
                 end = end.max(seg_end);
             }
             _ => {}
         }
+    }
+    for (at, data) in contents {
+        mem.poke(at, data).map_err(|_| LoadError::BadSegment)?;
     }
     Ok(LoadedElf {
         entry,

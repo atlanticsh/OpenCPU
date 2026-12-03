@@ -11,9 +11,19 @@ randomness) is reached only through the `Host` trait, which the CLI
 implements with the real terminal and a browser can implement with a
 terminal widget.
 
-- Guest memory: 4 KiB pages mapped on demand; `brk` and anonymous `mmap`.
+- Guest memory: areas (VMAs) with permissions, where each 4 KiB page gets
+  memory on first touch (zeroed or from the mapped file), so reserving
+  gigabytes costs nothing. `brk`, `mmap` (anonymous and file, private and
+  shared, `MAP_FIXED`, `MAP_FIXED_NOREPLACE`), `munmap`, `mprotect`
+  (read-only, `PROT_NONE` and non-executable pages fault), `mremap`,
+  `msync` (shared file pages are written back), `madvise(MADV_DONTNEED)`
+  and `/proc/self/maps`. `fork` shares private pages until one side writes
+  (copy-on-write); `MAP_SHARED` pages stay shared. A software TLB in front
+  of the page table makes loads and stores cheap. Not yet: shared mappings
+  of one file by unrelated processes see each other's writes only through
+  the file (after `msync`, `munmap` or exit).
 - System calls: what C programs need to start, print and exit
-  (`write`, `writev`, `read`, `ioctl`, `mmap`, `brk`, `clock_gettime`,
+  (`write`, `writev`, `read`, `ioctl`, `clock_gettime`,
   `uname`, `getrandom`, `exit_group`…). Unknown ones return `-ENOSYS`.
 - A terminal line discipline, like the kernel's: canonical mode with line
   editing (Backspace, Ctrl-U, Ctrl-W, Ctrl-D), echo, raw mode through
@@ -45,7 +55,7 @@ terminal widget.
   program names (`PT_INTERP`, musl's `ld-musl-riscv64.so.1`) is mapped
   from the file system and loads the shared libraries itself through
   `openat` and file-backed `mmap`. PIEs and the loader go at fixed bases.
-- A minimal `/proc`: `cpuinfo`, `meminfo`, `version`, and `readlink` of
+- A minimal `/proc`: `cpuinfo`, `meminfo`, `version`, `self/maps`, and `readlink` of
   `/proc/self/exe` and `/proc/self/fd/N`; `sysinfo`,
   `sched_getaffinity`.
 - Faults end the process with the signal Linux would send (`SIGSEGV`,

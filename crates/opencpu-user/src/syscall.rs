@@ -10,7 +10,7 @@ use opencpu_interp::Memory;
 use crate::errno::*;
 use crate::files;
 use crate::host::Host;
-use crate::memory::{PAGE_SIZE, page_ceil, page_floor};
+use crate::mm;
 use crate::process::{Process, STACK_SIZE, UID};
 use crate::signal::{self, Sigaction, UNBLOCKABLE};
 
@@ -120,10 +120,16 @@ pub(crate) mod nr {
     pub const GETTID: u64 = 178;
     pub const BRK: u64 = 214;
     pub const MUNMAP: u64 = 215;
+    pub const MREMAP: u64 = 216;
     pub const CLONE: u64 = 220;
     pub const EXECVE: u64 = 221;
     pub const MMAP: u64 = 222;
     pub const MPROTECT: u64 = 226;
+    pub const MSYNC: u64 = 227;
+    pub const MLOCK: u64 = 228;
+    pub const MUNLOCK: u64 = 229;
+    pub const MLOCKALL: u64 = 230;
+    pub const MUNLOCKALL: u64 = 231;
     pub const MADVISE: u64 = 233;
     pub const WAIT4: u64 = 260;
     pub const PRLIMIT64: u64 = 261;
@@ -133,13 +139,6 @@ pub(crate) mod nr {
     pub const CLOSE_RANGE: u64 = 436;
     pub const FACCESSAT2: u64 = 439;
 }
-
-// mmap flags.
-const MAP_FIXED: u64 = 0x10;
-const MAP_ANONYMOUS: u64 = 0x20;
-
-/// Largest heap `brk` may grow to.
-const BRK_LIMIT: u64 = 1 << 30;
 
 pub(crate) fn dispatch(
     p: &mut Process,
@@ -172,7 +171,13 @@ pub(crate) fn dispatch(
             Ok(m) => return p.sys_sigsuspend(u64::from_le_bytes(m.try_into().unwrap())),
             Err(e) => e,
         },
-        nr::SIGALTSTACK => write_if_nonnull(p, a[1], &[0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        nr::SIGALTSTACK => write_if_nonnull(
+            p,
+            a[1],
+            &[
+                0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
         nr::SETPGID => p.sys_setpgid(a[0], a[1]),
         nr::GETPGID => p.sys_get_group(a[0], false),
         nr::GETSID => p.sys_get_group(a[0], true),
@@ -204,7 +209,7 @@ pub(crate) fn dispatch(
                 Err(e) => e,
             }
         }
-        nr::SET_ROBUST_LIST | nr::SCHED_YIELD | nr::MPROTECT | nr::MADVISE => 0,
+        nr::SET_ROBUST_LIST | nr::SCHED_YIELD => 0,
         nr::FUTEX => match a[1] & 0x7f {
             0 => EAGAIN, // FUTEX_WAIT: no other thread can change the value.
             1 => 0,      // FUTEX_WAKE: nobody is waiting.
@@ -239,17 +244,14 @@ pub(crate) fn dispatch(
             info[104..108].copy_from_slice(&1u32.to_le_bytes());
             write_or_fault(p, a[0], &info, 0)
         }
-        nr::BRK => brk(p, a[0]) as i64,
-        nr::MMAP => mmap(p, a[0], a[1], a[3], a[4] as i32, a[5]),
-        nr::MUNMAP => {
-            if !a[0].is_multiple_of(PAGE_SIZE) || a[1] == 0 {
-                EINVAL
-            } else {
-                p.mem.unmap(a[0], a[1]);
-                p.flush_translations();
-                0
-            }
-        }
+        nr::BRK => mm::brk(p, a[0]) as i64,
+        nr::MMAP => mm::mmap(p, a[0], a[1], a[2], a[3], a[4] as i32, a[5]),
+        nr::MUNMAP => mm::munmap(p, a[0], a[1]),
+        nr::MPROTECT => mm::mprotect(p, a[0], a[1], a[2]),
+        nr::MREMAP => mm::mremap(p, a[0], a[1], a[2], a[3], a[4]),
+        nr::MSYNC => mm::msync(p, a[0], a[1]),
+        nr::MADVISE => mm::madvise(p, a[0], a[1], a[2]),
+        nr::MLOCK | nr::MUNLOCK | nr::MLOCKALL | nr::MUNLOCKALL => 0,
         nr::PRLIMIT64 => {
             // Unlimited, except the stack (8 MiB) and open files (1024).
             let (cur, max) = match a[1] {
@@ -293,75 +295,6 @@ pub(crate) fn write_if_nonnull(p: &mut Process, addr: u64, data: &[u8]) -> i64 {
     }
 }
 
-/// `brk(addr)`: grows or shrinks the heap and returns the new break, or the
-/// current one if the request is invalid (Linux returns the old break on
-/// failure).
-fn brk(p: &mut Process, addr: u64) -> u64 {
-    if addr < p.brk_start || addr > p.brk_start + BRK_LIMIT {
-        return p.brk;
-    }
-    let (Some(old_end), Some(new_end)) = (page_ceil(p.brk), page_ceil(addr)) else {
-        return p.brk;
-    };
-    if new_end > old_end {
-        if !p.mem.is_free(old_end, new_end - old_end) {
-            return p.brk;
-        }
-        p.mem.map(old_end, new_end - old_end);
-    } else if new_end < old_end {
-        p.mem.unmap(new_end, old_end - new_end);
-        p.flush_translations();
-    }
-    p.brk = addr;
-    addr
-}
-
-/// `mmap`: anonymous memory, or a private copy of a file's contents.
-/// Changes to a shared file mapping are not written back to the file.
-fn mmap(p: &mut Process, addr: u64, len: u64, flags: u64, fd: i32, offset: u64) -> i64 {
-    let contents = if flags & MAP_ANONYMOUS == 0 {
-        match files::file_contents(p, fd) {
-            Ok(data) => Some(data),
-            Err(e) => return e,
-        }
-    } else {
-        None
-    };
-    let Some(map_len) = page_ceil(len).filter(|&l| l > 0) else {
-        return EINVAL;
-    };
-    let start = if flags & MAP_FIXED != 0 {
-        if !addr.is_multiple_of(PAGE_SIZE) {
-            return EINVAL;
-        }
-        // Replaces whatever was there with zeroed pages.
-        p.mem.unmap(addr, map_len);
-        p.mem.map(addr, map_len);
-        p.flush_translations();
-        addr
-    } else {
-        // Top-down search for a free range below the last one handed out.
-        let mut start = page_floor(p.mmap_next.saturating_sub(map_len));
-        loop {
-            if start < p.brk_start + BRK_LIMIT {
-                return ENOMEM;
-            }
-            if p.mem.is_free(start, map_len) {
-                p.mem.map(start, map_len);
-                p.mmap_next = start;
-                break start;
-            }
-            start -= PAGE_SIZE;
-        }
-    };
-    if let Some(data) = contents {
-        let from = (offset as usize).min(data.len());
-        let to = (from + len as usize).min(data.len());
-        p.mem.write(start, &data[from..to]).expect("just mapped");
-    }
-    start as i64
-}
-
 /// `struct utsname`: six 65-byte NUL-padded fields.
 fn utsname() -> [u8; 390] {
     let mut u = [0u8; 390];
@@ -396,7 +329,9 @@ fn rt_sigaction(p: &mut Process, sig: u64, act: u64, old: u64) -> i64 {
             Err(e) => return e,
         };
         p.sig.actions[idx] = new;
-        if new.handler == 1 || (new.handler == 0 && signal::default_action(sig) == signal::Default::Ignore) {
+        if new.handler == 1
+            || (new.handler == 0 && signal::default_action(sig) == signal::Default::Ignore)
+        {
             // Setting SIG_IGN discards a pending one.
             p.sig.pending &= !signal::bit(sig);
         }

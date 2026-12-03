@@ -3,13 +3,15 @@
 # come from running them under qemu-riscv64.
 #
 # args.s and illegal.s: static RV64IC executables without libc (clang, ld.lld).
-# hello.c, interact.c, fstest.c and proctest.c: static, linked against musl. Set MUSL to an unpacked Alpine
+# hello.c, interact.c, fstest.c, proctest.c and memtest.c: static, linked against musl. Set MUSL to an unpacked Alpine
 # riscv64 musl-dev package and COMPILER_RT to libclang_rt.builtins-riscv64.a
 # from Alpine's compiler-rt package; without them the C programs are kept as
 # they are. interact.elf needs a terminal, so it has no recorded output.
 set -eu
 cd "$(dirname "$0")"
 QEMU=${QEMU:-qemu-riscv64-static}
+# memtest crashes children on purpose: no core files.
+ulimit -c 0
 
 for src in args illegal; do
     clang --target=riscv64-linux-gnu -march=rv64ic -mabi=lp64 -c "$src.s" -o "$src.o"
@@ -19,7 +21,7 @@ done
 
 if [ -n "${MUSL:-}" ] && [ -n "${COMPILER_RT:-}" ]; then
     lib="$MUSL/usr/lib"
-    for c in hello interact fstest proctest; do
+    for c in hello interact fstest proctest memtest; do
         clang --target=riscv64-linux-musl -march=rv64gc -mabi=lp64d -O2 \
             -nostdlib -static -fuse-ld=lld -isystem "$MUSL/usr/include" \
             "$lib/crt1.o" "$lib/crti.o" "$c.c" "$lib/libc.a" "$COMPILER_RT" "$lib/crtn.o" \
@@ -51,3 +53,7 @@ status=0
 "$QEMU" "$PWD/proctest.elf" > proctest.out 2> proctest.err || status=$?
 echo "$status" > proctest.status
 rm -f proctest.err
+status=0
+"$QEMU" ./memtest.elf > memtest.out 2> memtest.err || status=$?
+echo "$status" > memtest.status
+rm -f memtest.err

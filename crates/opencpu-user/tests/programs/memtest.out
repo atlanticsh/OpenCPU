@@ -1,0 +1,27 @@
+reserve 8 GiB: ok
+reserved page reads: signal 11
+mprotect piece: ok
+piece: az, next page: signal 11
+1 GiB sparse: sum 120
+write read-only: signal 11
+execute data: signal 11
+read PROT_NONE: signal 11, neighbor reads: 0
+after mprotect rw: 7
+mprotect unmapped: Out of memory
+mmap length 0: Invalid argument
+MAP_FIXED_NOREPLACE over a mapping: File exists
+hole: signal 11, ends: 0 0
+grow blocked in place: Out of memory
+grow by moving: ok, moved 1, kept "remap me", old: signal 11
+shrink: same 1, tail: signal 11
+fixed: at target 1, kept "remap me"
+after child writes: private 1, shared 2
+private file map: abcde ... hij, past end: 0
+private write leaves the file: abcde, map: Xbcde
+madvise DONTNEED rereads the file: abcde
+msync: ok
+shared write reaches the file: aSHARED, child's: #, size 4196
+maps: file mapping 1, stack 1
+shared writable map of read-only fd: Permission denied
+generated code: 42 43
+brk: grew 12288, last byte 5, beyond: signal 11

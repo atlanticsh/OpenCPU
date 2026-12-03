@@ -59,8 +59,13 @@ fn image(busybox: &[u8]) -> Fs {
     for applet in [
         "sh", "ls", "grep", "cat", "sort", "head", "wc", "sleep", "false",
     ] {
-        fs.create(bin, applet.as_bytes(), NodeKind::Symlink(b"busybox".to_vec()), 0o777)
-            .unwrap();
+        fs.create(
+            bin,
+            applet.as_bytes(),
+            NodeKind::Symlink(b"busybox".to_vec()),
+            0o777,
+        )
+        .unwrap();
     }
     let work = fs.lookup(ROOT, b"/work", true).unwrap();
     fs.create(work, b"link", NodeKind::Symlink(b"text".to_vec()), 0o777)
@@ -244,7 +249,9 @@ fn interactive_shell_survives_ctrl_c() {
         for _ in 0..200 {
             match process.step(term, 10_000).unwrap() {
                 StepStatus::Exited(exit) => return Some(exit),
-                StepStatus::Blocked if term.keys.is_empty() && process.timer_deadline().is_none() => {
+                StepStatus::Blocked
+                    if term.keys.is_empty() && process.timer_deadline().is_none() =>
+                {
                     return None;
                 }
                 _ => {}
@@ -256,7 +263,12 @@ fn interactive_shell_survives_ctrl_c() {
     settle(&mut process, &mut term, b"echo hi | cat\r");
     // A long sleep, interrupted by Ctrl-C: only the child dies.
     settle(&mut process, &mut term, b"sleep 50; echo NOT\r");
-    assert_eq!(process.process_count(), 2, "sleep is running: {:?}", String::from_utf8_lossy(&term.screen));
+    assert_eq!(
+        process.process_count(),
+        2,
+        "sleep is running: {:?}",
+        String::from_utf8_lossy(&term.screen)
+    );
     settle(&mut process, &mut term, b"\x03");
     settle(&mut process, &mut term, b"echo alive $?\r");
     let exit = settle(&mut process, &mut term, b"exit 7\r");

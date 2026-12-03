@@ -15,8 +15,8 @@ use crate::errno::*;
 use crate::fd::*;
 use crate::fs::{Device, Ino, NodeKind, PATH_MAX, S_IFCHR, Timespec};
 use crate::host::{Host, WOULD_BLOCK};
-use crate::process::{Process, UID};
 use crate::pipe;
+use crate::process::{Process, UID};
 use crate::signal::SIGPIPE;
 use crate::syscall::{BlockReason, SyscallResult, nr, read_guest, write_or_fault};
 use crate::tty::TERMIOS_SIZE;
@@ -337,13 +337,14 @@ fn openat(
                 return EISDIR;
             }
             let perm = mode & 0o7777 & !p.umask;
-            match p.fs.create(dir, &name, NodeKind::File(Vec::new()), perm) {
+            match p.fs.create(dir, &name, NodeKind::File(Rc::default()), perm) {
                 Ok(ino) => ino,
                 Err(e) => return e,
             }
         }
         Err(e) => return e,
     };
+    let ino = proc_file(p, ino);
 
     let node = p.fs.node(ino);
     let access = flags & O_ACCMODE;
@@ -417,7 +418,13 @@ fn write_all(
         PIPE_FULL => Err(SyscallResult::Block(BlockReason::Retry)),
         n => {
             p.write_progress = 0;
-            Ok(if n < 0 && done > 0 { done as i64 } else if n < 0 { n } else { done as i64 + n })
+            Ok(if n < 0 && done > 0 {
+                done as i64
+            } else if n < 0 {
+                n
+            } else {
+                done as i64 + n
+            })
         }
     }
 }
@@ -630,6 +637,7 @@ fn write_fd(p: &mut Process, host: &mut dyn Host, fd: i32, data: &[u8], at: Opti
             let node = p.fs.node_mut(ino);
             match &mut node.kind {
                 NodeKind::File(contents) => {
+                    let contents = Rc::make_mut(contents);
                     let offset = match at {
                         Some(off) => off as usize,
                         None if append => contents.len(),
@@ -878,6 +886,19 @@ fn readlinkat(p: &mut Process, dirfd: i32, path: u64, buf: u64, size: u64) -> i6
     write_or_fault(p, buf, &target, n as i64)
 }
 
+/// The file to open for `ino`: for the files of `/proc/self` that depend
+/// on the opener (`maps`), a fresh unnamed file with the opener's view.
+fn proc_file(p: &mut Process, ino: Ino) -> Ino {
+    let NodeKind::File(data) = &p.fs.node(ino).kind else {
+        return ino;
+    };
+    if !data.is_empty() || p.fs.path_of_node(ino) != b"/proc/self/maps" {
+        return ino;
+    }
+    let text = p.mem.maps();
+    p.fs.create_unnamed(NodeKind::File(Rc::new(text)), 0o444)
+}
+
 /// The links of `/proc/self` (or `/proc/PID` of the caller): `exe` and
 /// `fd/N`.
 fn proc_link(p: &Process, path: &[u8]) -> Option<Vec<u8>> {
@@ -890,13 +911,20 @@ fn proc_link(p: &Process, path: &[u8]) -> Option<Vec<u8>> {
     if what == b"exe" {
         return Some(p.exe.clone());
     }
-    let fd: i32 = std::str::from_utf8(what.strip_prefix(b"fd/")?).ok()?.parse().ok()?;
+    let fd: i32 = std::str::from_utf8(what.strip_prefix(b"fd/")?)
+        .ok()?
+        .parse()
+        .ok()?;
     let description = p.fds.get(fd)?;
     let target = description.borrow().target.clone();
     Some(match target {
         Target::Node(ino) => p.fs.path_of_node(ino),
         Target::Host(n) => format!("/dev/pts/{n}").into_bytes(),
-        Target::Pipe(end) => format!("pipe:[{}]", std::rc::Rc::as_ptr(&end.buffer) as usize % 100_000).into_bytes(),
+        Target::Pipe(end) => format!(
+            "pipe:[{}]",
+            std::rc::Rc::as_ptr(&end.buffer) as usize % 100_000
+        )
+        .into_bytes(),
     })
 }
 
@@ -925,7 +953,7 @@ fn truncate(p: &mut Process, ino: Ino, len: u64) -> i64 {
     let node = p.fs.node_mut(ino);
     match &mut node.kind {
         NodeKind::File(contents) => {
-            contents.resize(len as usize, 0);
+            Rc::make_mut(contents).resize(len as usize, 0);
             node.mtime = now;
             node.ctime = now;
             0
@@ -1134,13 +1162,37 @@ fn statfs() -> [u8; 120] {
     s
 }
 
-/// The contents of a regular file open on `fd`, for file mappings.
-pub(crate) fn file_contents(p: &Process, fd: i32) -> Result<Vec<u8>, i64> {
-    let ino = node_of(p, fd).map_err(|_| EBADF)?;
+/// What `fd` refers to, for `mmap`.
+pub(crate) fn mmap_source(p: &Process, fd: i32) -> Result<MmapSource, i64> {
+    let description = p.fds.get(fd).ok_or(EBADF)?.clone();
+    let d = description.borrow();
+    let Target::Node(ino) = d.target else {
+        return Err(ENODEV);
+    };
+    if !d.readable() {
+        return Err(EACCES);
+    }
     match &p.fs.node(ino).kind {
-        NodeKind::File(data) => Ok(data.clone()),
+        NodeKind::File(data) => Ok(MmapSource::File {
+            ino,
+            data: data.clone(),
+            writable: d.writable(),
+        }),
+        // Mapping /dev/zero gives zeroed memory.
+        NodeKind::Device(Device::Zero) => Ok(MmapSource::Zero),
         _ => Err(ENODEV),
     }
+}
+
+/// What an `mmap` of a descriptor maps.
+pub(crate) enum MmapSource {
+    File {
+        ino: Ino,
+        data: Rc<Vec<u8>>,
+        /// Opened for writing: shared writable mappings are allowed.
+        writable: bool,
+    },
+    Zero,
 }
 
 /// `pipe2(fds, flags)`: a pipe's read end at `fds[0]`, write end at `fds[1]`.
@@ -1186,7 +1238,13 @@ const POLLNVAL: i16 = 0x20;
 /// always are; pipes when they have data, room, or no other end; the
 /// terminal when a `read` would not wait (keystrokes are pulled from the
 /// host to find out).
-fn ppoll(p: &mut Process, host: &mut dyn Host, fds: u64, nfds: u64, timeout: u64) -> Result<i64, SyscallResult> {
+fn ppoll(
+    p: &mut Process,
+    host: &mut dyn Host,
+    fds: u64,
+    nfds: u64,
+    timeout: u64,
+) -> Result<i64, SyscallResult> {
     if nfds > 1024 {
         return Err(EINVAL.into());
     }

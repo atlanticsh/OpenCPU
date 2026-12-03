@@ -11,10 +11,14 @@ qemu-riscv64. `build.sh` rebuilds them.
 - `proctest.c`: processes, pipes and signals: `fork`, `vfork` + `execve`
   (of itself), `wait`, `dup2`, `SIGPIPE`, handlers, masks, `sigsuspend`,
   `EINTR`, `SIGCHLD`, process groups.
+- `memtest.c`: memory: an 8 GiB reservation, sparse use of 1 GiB,
+  permission faults, `mprotect`, `mremap`, private and shared memory across
+  `fork`, private and shared file mappings, `msync`, `madvise`,
+  `/proc/self/maps`, code written at run time, `brk`.
 
 ## Third-party code in `hello.elf`
 
-`hello.elf`, `interact.elf`, `fstest.elf` and `proctest.elf` are statically linked with:
+`hello.elf`, `interact.elf`, `fstest.elf`, `proctest.elf` and `memtest.elf` are statically linked with:
 
 - **musl libc** 1.2.6 (Alpine package `musl-dev` 1.2.6-r3), MIT license:
   Copyright © 2005-2020 Rich Felker, et al. See

@@ -10,6 +10,7 @@
 //! everything.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use crate::errno::*;
 
@@ -54,7 +55,9 @@ impl Device {
 /// What an inode is.
 #[derive(Clone, Debug)]
 pub enum NodeKind {
-    File(Vec<u8>),
+    /// Shared with the `mmap`s of the file, and copied when written while
+    /// mapped.
+    File(Rc<Vec<u8>>),
     Dir {
         entries: BTreeMap<Vec<u8>, Ino>,
         parent: Ino,
@@ -99,7 +102,8 @@ impl Node {
     /// `st_size`.
     pub fn size(&self) -> u64 {
         match &self.kind {
-            NodeKind::File(data) | NodeKind::Symlink(data) => data.len() as u64,
+            NodeKind::File(data) => data.len() as u64,
+            NodeKind::Symlink(data) => data.len() as u64,
             // As tmpfs reports it: 20 bytes per entry, counting . and ..
             NodeKind::Dir { entries, .. } => (entries.len() as u64 + 2) * 20,
             NodeKind::Device(_) => 0,
@@ -168,8 +172,8 @@ impl Fs {
 
     /// The minimal tree every process gets: `/dev` with `null`, `zero`,
     /// `random`, `urandom` and `tty`, a world-writable `/tmp`, `/home`, and
-    /// `/proc` with `cpuinfo`, `meminfo` and `version` (`/proc/self/exe`
-    /// and `/proc/self/fd/N` are answered by `readlink`).
+    /// `/proc` with `cpuinfo`, `meminfo`, `version` and `self/maps`
+    /// (`/proc/self/exe` and `/proc/self/fd/N` are answered by `readlink`).
     pub fn new() -> Fs {
         let mut fs = Fs::empty();
         let dev = fs.mkdir(ROOT, b"dev", 0o755).expect("fresh tree");
@@ -191,10 +195,13 @@ impl Fs {
             (b"meminfo", b"MemTotal:        2097152 kB\nMemFree:         1048576 kB\nMemAvailable:    1048576 kB\nBuffers:               0 kB\nCached:                0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n"),
             (b"version", b"Linux version 6.6.0 (opencpu) #1 OpenCPU\n"),
         ] {
-            fs.create(proc, name, NodeKind::File(text.to_vec()), 0o444)
+            fs.create(proc, name, NodeKind::File(Rc::new(text.to_vec())), 0o444)
                 .expect("fresh tree");
         }
-        fs.mkdir(proc, b"self", 0o555).expect("fresh tree");
+        let me = fs.mkdir(proc, b"self", 0o555).expect("fresh tree");
+        // Opening it gives the opener's map (see `files::openat`).
+        fs.create(me, b"maps", NodeKind::File(Rc::default()), 0o444)
+            .expect("fresh tree");
         fs
     }
 
@@ -274,6 +281,23 @@ impl Fs {
         }
         self.touch(dir);
         Ok(ino)
+    }
+
+    /// Adds a new inode with no name, such as a file that is only reachable
+    /// through the descriptor that opens it.
+    pub(crate) fn create_unnamed(&mut self, kind: NodeKind, perm: u32) -> Ino {
+        let node = Node {
+            kind,
+            perm: perm & 0o7777,
+            uid: 0,
+            gid: 0,
+            nlink: 0,
+            atime: self.now,
+            mtime: self.now,
+            ctime: self.now,
+        };
+        self.nodes.push(Some(node));
+        self.nodes.len() - 1
     }
 
     /// Creates a directory `name` in `dir`.
@@ -485,7 +509,9 @@ impl Fs {
         // Files do not know their directory: search the tree.
         let mut dirs = vec![ROOT];
         while let Some(dir) = dirs.pop() {
-            let Ok(entries) = self.entries(dir) else { continue };
+            let Ok(entries) = self.entries(dir) else {
+                continue;
+            };
             for (name, &child) in entries.iter() {
                 if child == ino {
                     let mut path = self.path_of(dir);
@@ -551,11 +577,11 @@ impl Fs {
         let dir = self.mkdir_all(dir_path, 0o755)?;
         match self.entries(dir)?.get(name) {
             Some(&ino) => {
-                self.node_mut(ino).kind = NodeKind::File(data.to_vec());
+                self.node_mut(ino).kind = NodeKind::File(Rc::new(data.to_vec()));
                 self.node_mut(ino).perm = perm;
                 Ok(ino)
             }
-            None => self.create(dir, name, NodeKind::File(data.to_vec()), perm),
+            None => self.create(dir, name, NodeKind::File(Rc::new(data.to_vec())), perm),
         }
     }
 
