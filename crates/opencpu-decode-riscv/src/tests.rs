@@ -1,0 +1,267 @@
+use crate::*;
+
+/// Encodings and text produced by `llvm-mc -triple=riscv64 -mattr=+zifencei
+/// -M no-aliases -show-encoding` (LLVM 23).
+const LLVM_REFERENCE: &[([u8; 4], &str)] = &[
+    ([0x37, 0x55, 0x34, 0x12], "lui a0, 74565"),
+    ([0x37, 0xf5, 0xff, 0xff], "lui a0, 1048575"),
+    ([0x97, 0x02, 0x01, 0x00], "auipc t0, 16"),
+    ([0xef, 0xf0, 0x9f, 0xff], "jal ra, -8"),
+    ([0xe7, 0x00, 0x45, 0x00], "jalr ra, 4(a0)"),
+    ([0x63, 0x08, 0xb5, 0x00], "beq a0, a1, 16"),
+    ([0x63, 0x70, 0xb5, 0x80], "bgeu a0, a1, -4096"),
+    ([0x03, 0x05, 0xf1, 0xff], "lb a0, -1(sp)"),
+    ([0x83, 0x30, 0x81, 0x00], "ld ra, 8(sp)"),
+    ([0x03, 0x63, 0xf4, 0x7f], "lwu t1, 2047(s0)"),
+    ([0x23, 0x30, 0x11, 0x80], "sd ra, -2048(sp)"),
+    ([0x13, 0x05, 0xf5, 0xff], "addi a0, a0, -1"),
+    ([0x13, 0xa5, 0x35, 0x00], "slti a0, a1, 3"),
+    ([0x13, 0xb5, 0x35, 0x00], "sltiu a0, a1, 3"),
+    ([0x13, 0xc5, 0xf5, 0xff], "xori a0, a1, -1"),
+    ([0x13, 0x15, 0xf5, 0x03], "slli a0, a0, 63"),
+    ([0x13, 0x55, 0x15, 0x00], "srli a0, a0, 1"),
+    ([0x13, 0x55, 0x05, 0x42], "srai a0, a0, 32"),
+    ([0x33, 0x85, 0xc5, 0x00], "add a0, a1, a2"),
+    ([0x33, 0x85, 0xc5, 0x40], "sub a0, a1, a2"),
+    ([0x33, 0xd5, 0xc5, 0x40], "sra a0, a1, a2"),
+    ([0x1b, 0x05, 0x15, 0x00], "addiw a0, a0, 1"),
+    ([0x1b, 0x15, 0xf5, 0x01], "slliw a0, a0, 31"),
+    ([0x1b, 0x55, 0x35, 0x40], "sraiw a0, a0, 3"),
+    ([0x3b, 0x85, 0xc5, 0x40], "subw a0, a1, a2"),
+    ([0x3b, 0xd5, 0xc5, 0x40], "sraw a0, a1, a2"),
+    ([0x0f, 0x00, 0xf0, 0x0f], "fence iorw, iorw"),
+    ([0x0f, 0x00, 0x10, 0x02], "fence r, w"),
+    ([0x0f, 0x00, 0x00, 0x01], "fence w, 0"),
+    ([0x0f, 0x00, 0x30, 0x83], "fence.tso"),
+    ([0x0f, 0x10, 0x00, 0x00], "fence.i"),
+    ([0x73, 0x00, 0x00, 0x00], "ecall"),
+    ([0x73, 0x00, 0x10, 0x00], "ebreak"),
+];
+
+#[test]
+fn matches_llvm_reference() {
+    for (bytes, text) in LLVM_REFERENCE {
+        let (inst, len) = decode(bytes).unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert_eq!(len, 4, "{text}");
+        assert_eq!(inst.to_string(), *text, "{bytes:02x?}");
+    }
+}
+
+#[test]
+fn decodes_fields() {
+    let word = |b: [u8; 4]| decode_word(u32::from_le_bytes(b)).unwrap();
+    assert_eq!(
+        word([0x37, 0xf5, 0xff, 0xff]),
+        Inst::Lui {
+            rd: Reg::A0,
+            imm: -4096
+        }
+    );
+    assert_eq!(
+        word([0x63, 0x70, 0xb5, 0x80]),
+        Inst::Branch {
+            op: BranchOp::Bgeu,
+            rs1: Reg::A0,
+            rs2: Reg::A1,
+            offset: -4096
+        }
+    );
+    assert_eq!(
+        word([0x23, 0x30, 0x11, 0x80]),
+        Inst::Store {
+            op: StoreOp::Sd,
+            rs1: Reg::SP,
+            rs2: Reg::RA,
+            offset: -2048
+        }
+    );
+    assert_eq!(
+        word([0xef, 0xf0, 0x9f, 0xff]),
+        Inst::Jal {
+            rd: Reg::RA,
+            offset: -8
+        }
+    );
+    assert_eq!(
+        word([0x13, 0x55, 0x05, 0x42]),
+        Inst::OpImm {
+            op: OpImmOp::Srai,
+            rd: Reg::A0,
+            rs1: Reg::A0,
+            imm: 32
+        }
+    );
+}
+
+#[test]
+fn branch_and_jump_offset_extremes() {
+    // beq zero, zero, 4094 / -4096
+    assert_eq!(
+        decode_word(0x7e00_0fe3).unwrap(),
+        Inst::Branch {
+            op: BranchOp::Beq,
+            rs1: Reg::ZERO,
+            rs2: Reg::ZERO,
+            offset: 4094
+        }
+    );
+    assert_eq!(
+        decode_word(0x8000_0063).unwrap(),
+        Inst::Branch {
+            op: BranchOp::Beq,
+            rs1: Reg::ZERO,
+            rs2: Reg::ZERO,
+            offset: -4096
+        }
+    );
+    // jal zero, 1048574 / -1048576
+    assert_eq!(
+        decode_word(0x7fff_f06f).unwrap(),
+        Inst::Jal {
+            rd: Reg::ZERO,
+            offset: 1_048_574
+        }
+    );
+    assert_eq!(
+        decode_word(0x8000_006f).unwrap(),
+        Inst::Jal {
+            rd: Reg::ZERO,
+            offset: -1_048_576
+        }
+    );
+}
+
+#[test]
+fn reserved_fence_fields_are_ignored() {
+    // fm = 0001 (reserved), rd = a0, rs1 = a1: still a normal fence rw, rw.
+    let word = 0x1330_050f | (11 << 15);
+    assert_eq!(
+        decode_word(word).unwrap(),
+        Inst::Fence {
+            pred: FenceSet::RW,
+            succ: FenceSet::RW
+        }
+    );
+}
+
+#[test]
+fn reports_compressed_and_long_encodings() {
+    // c.addi a0, 1
+    assert_eq!(
+        decode(&[0x05, 0x05]),
+        Err(DecodeError::Compressed { half: 0x0505 })
+    );
+    // Low bits 11111: 48-bit or longer.
+    assert_eq!(
+        decode(&[0x1f, 0x00, 0x00, 0x00, 0x00, 0x00]),
+        Err(DecodeError::UnsupportedLength { half: 0x001f })
+    );
+    // All ones is illegal; its low bits already mark a long encoding.
+    assert_eq!(
+        decode_word(0xffff_ffff),
+        Err(DecodeError::UnsupportedLength { half: 0xffff })
+    );
+    assert_eq!(instruction_len(0x0505), Some(2));
+    assert_eq!(instruction_len(0x0513), Some(4));
+    assert_eq!(instruction_len(0x003f), None);
+}
+
+#[test]
+fn reports_truncation() {
+    assert_eq!(
+        decode(&[]),
+        Err(DecodeError::Truncated {
+            needed: 2,
+            available: 0
+        })
+    );
+    assert_eq!(
+        decode(&[0x13]),
+        Err(DecodeError::Truncated {
+            needed: 2,
+            available: 1
+        })
+    );
+    assert_eq!(
+        decode(&[0x13, 0x05, 0xf5]),
+        Err(DecodeError::Truncated {
+            needed: 4,
+            available: 3
+        })
+    );
+    // A compressed parcel is recognized from two bytes alone.
+    assert_eq!(
+        decode(&[0x05, 0x05]),
+        Err(DecodeError::Compressed { half: 0x0505 })
+    );
+}
+
+#[test]
+fn reads_only_the_instruction() {
+    let (inst, len) = decode(&[0x73, 0x00, 0x00, 0x00, 0xff, 0xff]).unwrap();
+    assert_eq!((inst, len), (Inst::Ecall, 4));
+}
+
+#[test]
+fn rejects_illegal_words() {
+    let illegal = [
+        0x0000_0000,                // all zeros: illegal even as a compressed parcel
+        0x0000_7003,                // load funct3 111
+        0x0000_4023,                // store funct3 100
+        0x0000_2063,                // branch funct3 010
+        0x0000_1067,                // jalr funct3 001
+        0x0200_0033,                // mul (M extension)
+        0x4000_1033,                // OP funct7 0100000 with sll
+        0x8000_1013,                // slli with bits 31:26 set
+        0x0200_101b,                // slliw with shamt bit 5 set
+        0x0000_6033 | (0x20 << 25), // OP funct7 0100000 with or
+        0x0000_200f,                // MISC-MEM funct3 010
+        0x0000_1073,                // csrrw (Zicsr)
+        0x1050_0073,                // wfi (privileged)
+        0x0000_0573,                // ecall with rd != 0 (reserved)
+        0x0000_0007,                // LOAD-FP (F extension)
+        0x0000_002f,                // AMO (A extension)
+    ];
+    for word in illegal {
+        assert_eq!(
+            decode_word(word),
+            Err(DecodeError::Illegal { word }),
+            "{word:#010x}"
+        );
+    }
+}
+
+#[test]
+fn ends_block() {
+    assert!(
+        Inst::Jal {
+            rd: Reg::ZERO,
+            offset: 0
+        }
+        .ends_block()
+    );
+    assert!(Inst::Ecall.ends_block());
+    assert!(Inst::FenceI.ends_block());
+    assert!(
+        !Inst::Fence {
+            pred: FenceSet::RW,
+            succ: FenceSet::RW
+        }
+        .ends_block()
+    );
+    assert!(
+        !Inst::Lui {
+            rd: Reg::A0,
+            imm: 0
+        }
+        .ends_block()
+    );
+}
+
+#[test]
+fn registers() {
+    assert_eq!(Reg::new(8).unwrap().to_string(), "s0");
+    assert_eq!(Reg::T6.index(), 31);
+    assert!(Reg::ZERO.is_zero());
+    assert_eq!(Reg::new(32), None);
+}
