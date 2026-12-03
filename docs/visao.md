@@ -86,7 +86,7 @@ Um runtime para **playground, ensino e sandbox**, concorrente direto do
 
 | | WebContainers | Wemux |
 |---|---|---|
-| Linguagens | Node.js (reimplementado no navegador) | As principais: Node, Python, Go, Ruby, PHP, Java, Rust, C/C++… |
+| Linguagens | Node.js (reimplementado no navegador) | As principais: Node (no V8 do navegador, ligado aos nossos processos e arquivos), Python, Go, Ruby, PHP, Java, Rust, C/C++… |
 | Como roda | Runtime Node próprio, sem binários nativos | Binários Linux **sem modificação**, traduzidos pelo OpenCPU |
 | Extensões nativas | Não (só Wasm/JS) | Sim (`numpy`, `sharp`, `bcrypt`, drivers de banco…) |
 
@@ -262,3 +262,5 @@ Hipótese de modelo **open core**:
    testados das linguagens são x86-64 e AArch64. Quando migrar?
 
 Detalhes técnicos de CPU para o design da IR: [requisitos-cpu.md](requisitos-cpu.md).
+Roadmap detalhado do modo usuário, do estado atual até todas as linguagens:
+[roadmap.md](roadmap.md).

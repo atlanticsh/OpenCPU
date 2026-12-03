@@ -1,0 +1,181 @@
+# Roadmap do modo usuário
+
+Do estado atual até o **modelo leve** (`opencpu-user`) rodar as principais
+linguagens por completo: interpretador, gerenciador de pacotes, testes e
+servidores de desenvolvimento. É o detalhamento das fases 1, 2a e 3 do
+[roteiro em visao.md](visao.md#roteiro), só do lado do modo usuário. O modelo
+completo (modo sistema) tem roadmap próprio.
+
+Regra que vale para tudo abaixo: **arquitetura geral, entrega vertical**. Cada
+etapa termina com um programa real funcionando e um teste que compara a saída
+com a de um Linux de verdade (qemu-riscv64), como já fazemos.
+
+## Onde estamos (2026-12-03)
+
+| Área | Estado |
+|---|---|
+| CPU | RV64GC completo (I, M, A, F, D, C, Zicsr, Zifencei). Decoder validado contra o `llvm-mc`; riscv-tests oficiais passando |
+| Execução | Interpretador da IR: ~12-15 M instruções/s, cerca de **40-90× mais lento que o qemu** (que tem JIT) |
+| Binários | ELF estático, static-pie e **dinâmico** (`ld-musl` + `.so`) |
+| Processos | `fork`/`vfork`, `execve` (ELF e `#!`), `wait4`, grupos e sessões, escalonador round-robin |
+| Sinais | Handlers, máscaras, `sigsuspend`, `SA_RESTART`/`EINTR`, `SIGCHLD`, `SIGPIPE`, Ctrl-C no grupo em primeiro plano |
+| Arquivos | Sistema de arquivos em memória (tar), pipes, `ppoll`, `/dev`, `/proc` mínimo, terminal com disciplina de linha |
+| Programas reais | BusyBox (applets e `sh` interativo), C com musl, **Python 3.14 do Alpine** (sqlite, zlib, ctypes, subprocess) |
+| Navegador | Wasm + Web Worker + terminal React rodando programas C interativos |
+
+Falta para "completo", em uma frase: **threads, E/S por eventos, rede,
+memória sob demanda, fidelidade fina de Linux, integração com o navegador e
+velocidade (JIT)**.
+
+## Decisões que moldam o roadmap
+
+1. **Node.js roda no V8 do navegador**, não emulado. Emular o binário `node`
+   seria um interpretador emulando um motor JIT, o pior caso de desempenho. O
+   JavaScript roda direto no V8; as APIs do Node (`fs`, `child_process`,
+   `process`, `net`) são uma camada em JS ligada ao **mesmo** sistema de
+   arquivos e à **mesma** tabela de processos do `opencpu-user`. Um `sh`
+   emulado que roda `node` cai nessa camada, e um `child_process.spawn("python3")`
+   cai no emulador. Limitação: addons nativos (`.node`) só em versão Wasm, como
+   no WebContainers.
+2. **Mesma regra para outras linguagens com JIT próprio** (Java, .NET): rodar
+   em modo interpretado (`-Xint`) serve para compatibilidade, mas o produto
+   só fica bom com o nosso JIT ou com uma alternativa nativa do navegador
+   (ex.: Java via CheerpJ-like, fora de escopo por enquanto).
+3. **Threads do guest sem paralelismo real no início.** As threads de um
+   processo são tarefas do nosso escalonador, num único Web Worker. É simples,
+   determinístico e não exige `SharedArrayBuffer`. Paralelismo real (um
+   Worker por thread, memória compartilhada) vem depois do JIT, se medir que
+   compensa.
+4. **Imagens do Alpine (musl) em riscv64.** Pacotes reais, sem recompilar. A
+   troca para AArch64/x86-64 é outra frente (ver visao.md, questões em aberto).
+
+## As frentes de trabalho
+
+Cada frente tem entregas pequenas (U = modo usuário, B = navegador, N = Node,
+P = desempenho, I = imagens). Tamanho: **P** (dias), **M** (1-2 semanas),
+**G** (semanas). Não são datas: servem para ordenar.
+
+### U — Compatibilidade de Linux
+
+| # | Entrega | Destrava | Tam. |
+|---|---|---|---|
+| U1 | ✅ Linkagem dinâmica, `/proc` mínimo, `sysinfo`, `sched_getaffinity` | Python e quase todo pacote do Alpine | — |
+| U2 | **Memória sob demanda (VMAs)**: `mmap` só reserva; a página nasce no primeiro acesso. Permissões por página (`PROT_NONE`, só leitura, execução), `mprotect` real, `mremap`, `MAP_SHARED` gravando no arquivo, `madvise(DONTNEED)`, `/proc/self/maps` | Go e Java (reservam GBs de endereço), guard pages, programas que detectam W^X | M |
+| U3 | **Threads**: `clone` com `CLONE_VM`/`CLONE_THREAD`/`CLONE_SETTLS`/`CLONE_CHILD_CLEARTID`, espaço de endereçamento compartilhado entre tarefas, `futex` (wait/wake/requeue, bitset, timeout), `set_tid_address`, `exit` de thread, `tgkill`, sinais por thread, `exit_group` matando todas | Ruby, Go, Java, Rust, Python com `threading`, OpenSSL/sqlite com threads, `make -j` | G |
+| U4 | **E/S por eventos e timers**: `epoll`, `eventfd`, `timerfd`, `signalfd`, `select`/`pselect6`, `poll` em todo tipo de fd, `alarm`/`setitimer`/`timer_create`, `O_NONBLOCK` coerente em tudo | Event loops (asyncio, libuv, Go netpoller, Ruby, PHP-FPM), `timeout`, `watch` | M |
+| U5 | **Sinais completos**: handlers para falhas (`SIGSEGV`/`SIGBUS`/`SIGFPE` com `si_addr`), `sigaltstack` real, `SA_ONSTACK`, `SA_SIGINFO` com `si_pid`/`si_status`, preempção por sinal (`SIGURG` do Go) | Go (nil pointer vira panic), JVM, programas que tratam falhas | M |
+| U6 | **Job control e PTYs**: `SIGTSTP`/`SIGCONT`/`SIGTTIN`, estados parado/continuado no `wait4` (`WUNTRACED`), `fg`/`bg`/`jobs`; `/dev/ptmx` e `/dev/pts` para programas que abrem terminais (`script`, `tmux`, `vim :terminal`, `expect`) | Shell interativo completo, editores | M |
+| U7 | **Rede local**: `socket` AF_UNIX (stream, dgram, `socketpair`, passagem de fds) e AF_INET/AF_INET6 em loopback (`bind`/`listen`/`accept`/`connect`/`getsockopt`…) dentro do sistema | Servidores e clientes no mesmo sandbox, bancos (sqlite já vai; Postgres/Redis precisam), testes de apps web | G |
+| U8 | **Rede externa**: saída HTTP/HTTPS por um proxy (WebSocket ou `fetch` com CORS), DNS (`/etc/hosts` + resolução pelo proxy), portas do guest expostas ao navegador (Service Worker que encaminha `localhost:PORT` da aba ao servidor guest) | `pip install`, `gem install`, `go get`, `cargo fetch`, abrir o app de desenvolvimento numa aba | G |
+| U9 | **Fidelidade de arquivos**: permissões e donos (root e usuário), `flock`/`fcntl` locks, `/etc/passwd`/`group`, `inotify` (para hot reload), `statfs`, `fallocate`, `copy_file_range`/`sendfile`, `/proc` ampliado (`self/stat`, `self/status`, `mounts`, `loadavg`, `uptime`) | Gerenciadores de pacotes (`apk`, `pip`, `npm` com locks), ferramentas de build, watchers | M |
+| U10 | **Recursos e contabilidade**: `getrusage`/`times`/`clock_gettime(CPUTIME)` com valores reais, rlimits aplicados, `prctl` básico, `getcpu`, limites de memória por processo | `time`, benchmarks, programas que se autoajustam | P |
+
+### P — Desempenho
+
+Sem isso o produto não é viável: Python leva ~8 s só para abrir.
+
+| # | Entrega | Ganho esperado | Tam. |
+|---|---|---|---|
+| P1 | Memória rápida: tabela de páginas plana (ou TLB de software) no lugar do `BTreeMap`, acessos alinhados sem cópia | 1,5-2× no interpretador | P |
+| P2 | Encadeamento de blocos e cache de tradução por página, invalidação fina (SMC, `munmap`, `mprotect`) | Menos despachos; base para o JIT | M |
+| P3 | Otimizações da IR (`opencpu-opt`): propagação de constantes, eliminação de código morto, flags de FP só quando lidas, fusão de extensões 32 bits | 1,5-3× | M |
+| P4 | **JIT para Wasm** (`opencpu-backend-wasm`, fase C): blocos quentes viram módulos Wasm instanciados em tempo de execução, regiões maiores (traces) depois | 10-30×: meta de ficar a 2-5× do qemu | G |
+| P5 | Cranelift para o CLI nativo | Paridade com qemu fora do navegador | M |
+| P6 | Snapshot e restauração (fase 3): `Process` serializável, memória copy-on-write a partir da imagem | Python pronto em milissegundos, sem pagar os 100 M instruções de inicialização | M |
+
+### B — Navegador
+
+| # | Entrega | Tam. |
+|---|---|---|
+| B5 | `busybox sh` no terminal React: imagem tar baixada, sistema de arquivos montado no worker, Ctrl-C, redimensionamento, timers | P |
+| B6 | Sistema de arquivos persistente: rootfs somente leitura baixado sob demanda (range requests, formato tipo erofs) + overlay gravável em OPFS | M |
+| B7 | SDK JS (`@opencpu/...`): API para montar arquivos, rodar comandos, ler saída, expor portas; base do produto (Wemux) | M |
+| B8 | Várias abas/terminais sobre a mesma máquina; editor de arquivos ligado ao sistema de arquivos | P |
+
+### N — Node.js no V8
+
+| # | Entrega | Tam. |
+|---|---|---|
+| N1 | Runtime JS com módulos (`require`/ESM), `process`, `fs` (síncrono e assíncrono) e `path` sobre o sistema de arquivos do `opencpu-user` | M |
+| N2 | `child_process` ligado à tabela de processos (Node chama `sh`, `python3`; o `sh` emulado chama `node`), stdio por pipes compartilhados | M |
+| N3 | `net`/`http` sobre os sockets do U7, portas expostas pelo U8 | M |
+| N4 | `npm install` (registro via proxy do U8), `npx`, Vite/Next em modo dev | G |
+
+### I — Imagens e linguagens
+
+Cada imagem é um rootfs do Alpine riscv64 com a linguagem e as ferramentas
+dela, congelado depois de aquecido (P6). O critério de pronto de cada uma
+vira teste automatizado comparando com o qemu.
+
+| Linguagem | Como roda | Depende de | Critério de pronto |
+|---|---|---|---|
+| Shell, coreutils, Lua, Perl, SQLite, jq | Binários Alpine | U1 ✅ | Scripts reais e o testsuite do BusyBox |
+| **Python** | CPython do Alpine | U1 ✅, U4, U9; U8 para `pip install`; U3 para `threading` | REPL, `pip install` de pacote puro e de wheel nativa (`numpy`), subconjunto do testsuite do CPython |
+| **C/C++** | `tcc` (rápido) e `gcc`/`clang` do Alpine | U1 ✅, U2 (o `cc1`/`clang` usam muita memória) | Compilar e rodar um projeto com `make`; `clang` depois do JIT |
+| **PHP** | `php-cli` do Alpine | U1 ✅, U4; U7/U8 para `php -S` | `composer install` e um app servido no navegador |
+| **Ruby** | MRI do Alpine | U3 (cria threads), U4 | `irb`, `bundle install`, `rails new` em modo leve |
+| **Go** | Toolchain Go do Alpine | U2, U3, U4, U5 | `go run`, `go build` e `go test` de um módulo; servidor HTTP exposto |
+| **Rust** | `rustc`/`cargo` do Alpine | U2, U3, U9; P4 (o LLVM é pesado demais interpretado) | `cargo build` de um projeto pequeno com dependências locais |
+| **Java** | OpenJDK em `-Xint` | U2, U3, U5; P4 | `javac` + `java` de um projeto Maven offline |
+| **Node.js** | V8 do navegador (N1-N4) | U7, U8 para a rede | `npm install` + `npm run dev` com Vite, igual ao WebContainers |
+
+## Ordem proposta
+
+```mermaid
+flowchart LR
+    U1[U1 dinâmico ✅] --> B5[B5 sh no navegador]
+    U1 --> P1[P1 memória rápida]
+    P1 --> U2[U2 memória sob demanda]
+    U2 --> U3[U3 threads]
+    U3 --> U4[U4 epoll/timers]
+    U4 --> U5[U5 sinais completos]
+    U4 --> U7[U7 sockets locais]
+    U7 --> U8[U8 rede externa]
+    B5 --> B6[B6 FS persistente]
+    P1 --> P2[P2 cache/encadeamento] --> P3[P3 otimizações] --> P4[P4 JIT Wasm]
+    P4 --> P6[P6 snapshots]
+    U8 --> N1[N1-N4 Node no V8]
+    B6 --> B7[B7 SDK]
+```
+
+Em marcos, cada um com uma demonstração:
+
+1. **Marco 1: Python e shell no navegador.** B5, P1, U9 parcial. Demo: abrir a
+   página e ter `sh` e `python3` interativos, com arquivos.
+2. **Marco 2: linguagens com threads.** U2, U3, U4, U5. Demo: Ruby e Go
+   rodando (lentos), Python com `threading` e `asyncio`.
+3. **Marco 3: velocidade.** P2, P3, P4. Demo: Python abrindo em menos de 1 s
+   sem snapshot; tabela de benchmarks a 2-5× do qemu.
+4. **Marco 4: rede.** U7, U8. Demo: `pip install requests`, `go get`,
+   `php -S` aberto numa aba.
+5. **Marco 5: produto.** P6, B6, B7, N1-N4, U6, U10. Demo: playground com
+   Python, Node, Go, Ruby, PHP e C, abrindo em milissegundos a partir de
+   imagens congeladas, embutível por terceiros.
+
+O JIT pode começar em paralelo a qualquer momento depois do P1: ele não
+depende das frentes U, e as frentes U não dependem dele (só ficam mais
+lentas de testar).
+
+## Como validamos
+
+- **Contra Linux real**: todo teste novo roda o mesmo binário no qemu-riscv64
+  e compara stdout, stderr e status, como hoje (`tests/run.rs`,
+  `tests/busybox.rs`, `tests/python.rs`).
+- **Suítes externas**, em subconjuntos crescentes: `libc-test` (musl), testes
+  de syscalls do LTP, testsuite do BusyBox, testsuite do CPython, `go test`
+  da biblioteca padrão.
+- **Benchmarks** (`bench/`): cada marco de desempenho atualiza a tabela contra
+  nativo e qemu.
+- **Pacotes grandes fora do repositório**: como BusyBox e Python, baixados por
+  scripts (`tests/*/fetch.sh`) e ativados por variável de ambiente, por
+  licença e tamanho.
+
+## Riscos específicos
+
+| Risco | Mitigação |
+|---|---|
+| Memória do Wasm32 (4 GiB no total) | U2 (só aloca o que é tocado), imagens enxutas, Memory64 quando os navegadores estabilizarem |
+| Threads sem paralelismo deixam Go/Java lentos | Aceitável para playground; Workers com memória compartilhada depois do JIT |
+| Rede no navegador depende de proxy (sem sockets diretos) | Proxy próprio como parte do produto; cache de pacotes (PyPI, npm) |
+| Linguagens com JIT próprio (JVM) dentro do emulador | `-Xint` para compatibilidade; avaliar alternativa por linguagem |
+| Escopo enorme | Um marco por vez, cada um com demonstração e testes |
