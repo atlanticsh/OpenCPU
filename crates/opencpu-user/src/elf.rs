@@ -1,4 +1,4 @@
-//! Loading static RISC-V ELF64 executables.
+//! Loading RISC-V ELF64 executables and their dynamic loader.
 
 use std::fmt;
 
@@ -13,8 +13,9 @@ pub enum LoadError {
     NotElf,
     /// An ELF file, but not a 64-bit little-endian RISC-V executable.
     WrongArchitecture,
-    /// Needs a dynamic loader (`PT_INTERP`), which is not supported yet.
-    Dynamic,
+    /// The dynamic loader the executable names (`PT_INTERP`) is missing or
+    /// is not a static ELF itself.
+    Interpreter(Vec<u8>),
     /// Not an executable (`ET_EXEC` or a static `ET_DYN`).
     NotExecutable,
     /// A segment's bytes lie outside the file.
@@ -26,8 +27,12 @@ impl fmt::Display for LoadError {
         f.write_str(match self {
             LoadError::NotElf => "not an ELF file",
             LoadError::WrongArchitecture => "not a 64-bit little-endian RISC-V executable",
-            LoadError::Dynamic => {
-                "dynamically linked executables are not supported yet (link with -static)"
+            LoadError::Interpreter(path) => {
+                return write!(
+                    f,
+                    "cannot load the dynamic loader {}",
+                    String::from_utf8_lossy(path)
+                );
             }
             LoadError::NotExecutable => "not an executable",
             LoadError::BadSegment => "a program segment lies outside the file",
@@ -38,7 +43,7 @@ impl fmt::Display for LoadError {
 impl std::error::Error for LoadError {}
 
 /// What the loader learned about the executable, for the initial stack.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedElf {
     /// Entry point.
     pub entry: u64,
@@ -50,6 +55,10 @@ pub struct LoadedElf {
     pub phnum: u64,
     /// First page after the highest segment: where the heap (`brk`) starts.
     pub end: u64,
+    /// Where an `ET_DYN` file was placed (0 for `ET_EXEC`).
+    pub base: u64,
+    /// The dynamic loader it asks for (`PT_INTERP`), if any.
+    pub interp: Option<Vec<u8>>,
 }
 
 const PT_LOAD: u32 = 1;
@@ -61,8 +70,18 @@ const EM_RISCV: u16 = 243;
 /// Where position-independent executables are loaded.
 pub(crate) const PIE_BASE: u64 = 0x10_0000_0000;
 
+/// Where the dynamic loader is placed: above the `mmap` area, below the
+/// stack.
+pub(crate) const INTERP_BASE: u64 = 0x30_0000_0000;
+
 /// Maps the executable's `PT_LOAD` segments into `mem`.
 pub fn load(elf: &[u8], mem: &mut GuestMemory) -> Result<LoadedElf, LoadError> {
+    load_at(elf, mem, PIE_BASE)
+}
+
+/// Maps an ELF file's `PT_LOAD` segments into `mem`, placing a
+/// position-independent one (`ET_DYN`) at `dyn_base`.
+pub(crate) fn load_at(elf: &[u8], mem: &mut GuestMemory, dyn_base: u64) -> Result<LoadedElf, LoadError> {
     let bytes = |o: usize, n: usize| {
         o.checked_add(n)
             .and_then(|end| elf.get(o..end))
@@ -83,9 +102,9 @@ pub fn load(elf: &[u8], mem: &mut GuestMemory) -> Result<LoadedElf, LoadError> {
     if !matches!(elf_type, ET_EXEC | ET_DYN) {
         return Err(LoadError::NotExecutable);
     }
-    // Position-independent executables (static-pie) are placed at a fixed
-    // base, as the kernel places them at ELF_ET_DYN_BASE.
-    let base = if elf_type == ET_DYN { PIE_BASE } else { 0 };
+    // Position-independent files are placed at a fixed base, as the kernel
+    // places them at ELF_ET_DYN_BASE.
+    let base = if elf_type == ET_DYN { dyn_base } else { 0 };
 
     let entry = base + u64_at(24)?;
     let phoff = u64_at(32)? as usize;
@@ -94,6 +113,7 @@ pub fn load(elf: &[u8], mem: &mut GuestMemory) -> Result<LoadedElf, LoadError> {
 
     let mut phdr = 0;
     let mut end = 0;
+    let mut interp = None;
     for i in 0..phnum as usize {
         let ph = phoff + i * phent as usize;
         let kind = u32_at(ph)?;
@@ -103,7 +123,15 @@ pub fn load(elf: &[u8], mem: &mut GuestMemory) -> Result<LoadedElf, LoadError> {
         let filesz = u64_at(ph + 32)?;
         let memsz = u64_at(ph + 40)?;
         match kind {
-            PT_INTERP => return Err(LoadError::Dynamic),
+            PT_INTERP => {
+                let path = usize::try_from(offset)
+                    .ok()
+                    .zip(usize::try_from(filesz).ok())
+                    .and_then(|(o, n)| elf.get(o..o.checked_add(n)?))
+                    .ok_or(LoadError::BadSegment)?;
+                let len = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+                interp = Some(path[..len].to_vec());
+            }
             PT_PHDR => phdr = base + vaddr,
             PT_LOAD => {
                 let data = usize::try_from(offset)
@@ -137,5 +165,7 @@ pub fn load(elf: &[u8], mem: &mut GuestMemory) -> Result<LoadedElf, LoadError> {
         phent,
         phnum,
         end,
+        base,
+        interp,
     })
 }

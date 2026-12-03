@@ -37,12 +37,13 @@ runtimes for playgrounds, teaching and sandboxes, ship under their own names.
 ## Status
 
 Early development. The RISC-V path works end to end: RV64GC user-mode
-programs (static, musl or BusyBox) run through the decoder, lifter, IR and
-interpreter, and the official riscv-tests suites `rv64ui`, `rv64um`,
+programs run through the decoder, lifter, IR and interpreter: static musl C
+programs, BusyBox's shell with pipes, processes and signals, and Alpine's
+dynamically linked `python3`. The official riscv-tests suites `rv64ui`, `rv64um`,
 `rv64ua`, `rv64uf`, `rv64ud` and `rv64uc` pass.
 The Wasm and Cranelift backends are not written yet.
 
-Run a static RISC-V Linux executable:
+Run a RISC-V Linux executable:
 
 ```sh
 cargo run --release -p opencpu-cli -- run program.elf [args...]

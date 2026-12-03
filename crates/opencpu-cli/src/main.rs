@@ -16,9 +16,10 @@ use opencpu_user::{Exit, Fs, Host, Process, ROOT, StepStatus, WOULD_BLOCK};
 const USAGE: &str = "\
 Usage: opencpu run [OPTIONS] PROGRAM [ARGS...]
 
-Runs a static RISC-V 64-bit Linux executable (RV64GC) through the OpenCPU
+Runs a RISC-V 64-bit Linux executable (RV64GC) through the OpenCPU
 translator and interpreter. The program sees an in-memory file system with
-/dev, /tmp and /home, plus the contents of --image if given.
+/dev, /tmp, /home and /proc, plus the contents of --image if given. A
+dynamically linked program needs its loader and libraries in the image.
 
 Options:
   --image FILE.tar  fill the file system from a tar archive; PROGRAM may then
@@ -256,6 +257,34 @@ fn syscall_name(nr: u64) -> String {
         226 => "mprotect",
         261 => "prlimit64",
         278 => "getrandom",
+        23 => "dup",
+        24 => "dup3",
+        25 => "fcntl",
+        34 => "mkdirat",
+        35 => "unlinkat",
+        49 => "chdir",
+        59 => "pipe2",
+        61 => "getdents64",
+        67 => "pread64",
+        73 => "ppoll",
+        78 => "readlinkat",
+        101 => "nanosleep",
+        115 => "clock_nanosleep",
+        123 => "sched_getaffinity",
+        129 => "kill",
+        131 => "tgkill",
+        133 => "rt_sigsuspend",
+        139 => "rt_sigreturn",
+        154 => "setpgid",
+        155 => "getpgid",
+        157 => "setsid",
+        173 => "getppid",
+        174 => "getuid",
+        179 => "sysinfo",
+        220 => "clone",
+        221 => "execve",
+        260 => "wait4",
+        291 => "statx",
         _ => return format!("syscall_{nr}"),
     };
     name.to_owned()
@@ -263,8 +292,13 @@ fn syscall_name(nr: u64) -> String {
 
 fn arg_count(nr: u64) -> usize {
     match nr {
-        93 | 94 | 96 | 160 | 214 => 1,
+        93 | 94 | 96 | 160 | 214 | 23 | 49 | 155 | 179 | 133 => 1,
         57 => 1,
+        59 | 129 | 154 | 101 => 2,
+        24 | 25 | 34 | 35 | 61 | 123 | 131 | 221 => 3,
+        67 | 73 | 78 | 115 | 260 => 4,
+        220 | 291 => 5,
+        139 | 157 | 173 | 174 => 0,
         17 | 113 | 215 | 99 => 2,
         29 | 63 | 64 | 65 | 66 | 62 | 278 | 226 => 3,
         134 | 135 | 261 => 4,

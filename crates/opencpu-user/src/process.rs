@@ -182,6 +182,7 @@ struct Task {
     umask: u32,
     cache: HashMap<u64, Block>,
     pid: Pid,
+    exe: Vec<u8>,
     ppid: Pid,
     pgid: Pid,
     sid: Pid,
@@ -192,7 +193,7 @@ struct Task {
     write_progress: usize,
 }
 
-/// A guest process loaded from a static Linux RV64 executable, with every
+/// A guest process loaded from a Linux RV64 executable, with every
 /// process it starts.
 pub struct Process {
     // The running process.
@@ -207,6 +208,8 @@ pub struct Process {
     pub(crate) umask: u32,
     cache: HashMap<u64, Block>,
     pub(crate) pid: Pid,
+    /// The running program's path (`/proc/self/exe`).
+    pub(crate) exe: Vec<u8>,
     pub(crate) ppid: Pid,
     pub(crate) pgid: Pid,
     pub(crate) sid: Pid,
@@ -257,7 +260,7 @@ impl Process {
         envp: &[&[u8]],
         random: [u8; 16],
     ) -> Result<Process, LoadError> {
-        let image = load_image(elf, argv, envp, random)?;
+        let image = load_image(&fs, cwd, elf, argv, envp, random)?;
         let pid = FIRST_PID;
         Ok(Process {
             mem: image.mem,
@@ -271,6 +274,7 @@ impl Process {
             umask: 0o022,
             cache: HashMap::new(),
             pid,
+            exe: absolute(&fs, cwd, argv.first().copied().unwrap_or(b"")),
             ppid: 1,
             pgid: pid,
             sid: pid,
@@ -509,6 +513,7 @@ impl Process {
             umask,
             cache,
             pid,
+            exe,
             ppid,
             pgid,
             sid,
@@ -778,6 +783,7 @@ impl Process {
             umask: self.umask,
             cache: self.cache.clone(),
             pid: child_pid,
+            exe: self.exe.clone(),
             ppid: self.pid,
             pgid: self.pgid,
             sid: self.sid,
@@ -855,7 +861,7 @@ impl Process {
     }
 
     /// `execve(path, argv, envp)`: replaces the running program. Supports
-    /// static ELF executables and `#!` scripts.
+    /// ELF executables (static or dynamic) and `#!` scripts.
     pub(crate) fn sys_execve(&mut self, host: &mut dyn Host, path: u64, argv: u64, envp: u64) -> SyscallResult {
         let r = (|| {
             let path = self.mem.read_cstr(path, crate::fs::PATH_MAX).map_err(|_| EFAULT)?;
@@ -887,13 +893,15 @@ impl Process {
             host.random(&mut random);
             let argv_refs: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
             let envp_refs: Vec<&[u8]> = envp.iter().map(Vec::as_slice).collect();
-            let image = load_image(&program, &argv_refs, &envp_refs, random).map_err(|_| ENOEXEC)?;
-            Ok(image)
+            let image = load_image(&self.fs, self.cwd, &program, &argv_refs, &envp_refs, random)
+                .map_err(|e| if matches!(e, LoadError::Interpreter(_)) { ENOENT } else { ENOEXEC })?;
+            Ok((image, path))
         })();
-        let image = match r {
-            Ok(image) => image,
+        let (image, path) = match r {
+            Ok(r) => r,
             Err(e) => return SyscallResult::Return(e),
         };
+        self.exe = absolute(&self.fs, self.cwd, &path);
         self.mem = image.mem;
         self.regs = image.regs;
         self.pc = image.entry;
@@ -1057,6 +1065,19 @@ impl Process {
     }
 }
 
+/// `path` made absolute against `cwd`.
+fn absolute(fs: &Fs, cwd: Ino, path: &[u8]) -> Vec<u8> {
+    if path.starts_with(b"/") {
+        return path.to_vec();
+    }
+    let mut full = fs.path_of(cwd);
+    if full != b"/" {
+        full.push(b'/');
+    }
+    full.extend_from_slice(path);
+    full
+}
+
 /// A loaded program: its address space, registers and layout.
 struct Image {
     mem: GuestMemory,
@@ -1067,21 +1088,48 @@ struct Image {
 
 /// Loads an executable and builds its initial stack and the signal
 /// trampoline.
-fn load_image(elf: &[u8], argv: &[&[u8]], envp: &[&[u8]], random: [u8; 16]) -> Result<Image, LoadError> {
+///
+/// A dynamically linked executable names its loader (`PT_INTERP`, such as
+/// `/lib/ld-musl-riscv64.so.1`): it is read from `fs` and mapped at
+/// [`INTERP_BASE`](elf::INTERP_BASE), and runs first; it finds the
+/// program through the auxiliary vector and loads its libraries itself.
+fn load_image(
+    fs: &Fs,
+    cwd: Ino,
+    elf: &[u8],
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    random: [u8; 16],
+) -> Result<Image, LoadError> {
     let mut mem = GuestMemory::new();
     let loaded = elf::load(elf, &mut mem)?;
+    let mut start = loaded.entry;
+    let mut interp_base = 0;
+    if let Some(path) = &loaded.interp {
+        let missing = || LoadError::Interpreter(path.clone());
+        let ino = fs.lookup(cwd, path, true).map_err(|_| missing())?;
+        let NodeKind::File(data) = &fs.node(ino).kind else {
+            return Err(missing());
+        };
+        let interp = elf::load_at(data, &mut mem, elf::INTERP_BASE).map_err(|_| missing())?;
+        if interp.interp.is_some() {
+            return Err(missing());
+        }
+        start = interp.entry;
+        interp_base = interp.base;
+    }
     mem.map(STACK_TOP - STACK_SIZE, STACK_SIZE);
     mem.map(SIGRETURN_TRAMPOLINE, PAGE_SIZE);
     // li a7, 139 (rt_sigreturn); ecall
     mem.write(SIGRETURN_TRAMPOLINE, &[0x93, 0x08, 0xb0, 0x08, 0x73, 0x00, 0x00, 0x00])
         .expect("just mapped");
-    let sp = build_stack(&mut mem, &loaded, argv, envp, random);
+    let sp = build_stack(&mut mem, &loaded, interp_base, argv, envp, random);
     let mut regs = RegFile::new(&REGS);
     regs.set(reg_id(Reg::SP), u128::from(sp));
     Ok(Image {
         mem,
         regs,
-        entry: loaded.entry,
+        entry: start,
         end: loaded.end,
     })
 }
@@ -1127,6 +1175,7 @@ const fn hwcap_bit(letter: u8) -> u64 {
 fn build_stack(
     mem: &mut GuestMemory,
     elf: &LoadedElf,
+    interp_base: u64,
     argv: &[&[u8]],
     envp: &[&[u8]],
     random: [u8; 16],
@@ -1151,7 +1200,7 @@ fn build_stack(
         (AT_PHENT, elf.phent),
         (AT_PHNUM, elf.phnum),
         (AT_PAGESZ, PAGE_SIZE),
-        (AT_BASE, 0),
+        (AT_BASE, interp_base),
         (AT_FLAGS, 0),
         (AT_ENTRY, elf.entry),
         (AT_UID, UID),
