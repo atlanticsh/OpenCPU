@@ -28,7 +28,9 @@ runtimes for playgrounds, teaching and sandboxes, ship under their own names.
 | `opencpu-interp` | Reference IR interpreter |
 | `opencpu-backend-wasm` | IR to WebAssembly |
 | `opencpu-backend-cranelift` | IR to native code via Cranelift |
-| `opencpu-runtime` | Dispatcher, translation cache, guest memory, syscall interface |
+| `opencpu-runtime` | Dispatcher, translation cache, guest memory interface (shared by both modes) |
+| `opencpu-user` | User mode: ELF loader, Linux syscall layer, process snapshots |
+| `opencpu-system` | System mode: privileged CPU, soft-MMU, devices, full-machine snapshots |
 
 ## Status
 

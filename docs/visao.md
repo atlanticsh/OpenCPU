@@ -11,7 +11,8 @@ de uma CPU para outra, com WebAssembly como alvo de primeira classe.**
 **O nome OpenCPU se refere só ao núcleo.** Os produtos construídos sobre ele têm
 nomes e marcas próprios. O primeiro (nome provisório **Wemux**) é um runtime
 para rodar as principais linguagens de programação inteiramente no dispositivo
-do usuário, dentro do navegador, concorrendo diretamente com o WebContainers.
+do usuário, dentro do navegador, em dois modelos: um leve, sem kernel
+(concorrente direto do WebContainers), e um completo, com Linux inteiro.
 
 ## O problema
 
@@ -31,10 +32,15 @@ garantido pelo sandbox do próprio navegador.
 ```
 ┌──────────────── Produtos (marcas próprias, fora do OpenCPU) ──────┐
 │  Wemux (provisório): imagens congeladas por linguagem + SDK JS     │
-└───────────────────────────────┬──────────────────────────────────┘
-                                │
+└───────────────┬──────────────────────────────────┬───────────────┘
+                │                                  │
+┌──── Modo usuário (opencpu-user) ────┐ ┌── Modo sistema (opencpu-system) ──┐
+│ loader ELF · camada de syscalls ·   │ │ CPU privilegiada · soft-MMU ·     │
+│ FS virtual · snapshot de processo   │ │ dispositivos · snapshot da máquina│
+└───────────────┬─────────────────────┘ └─────────────────┬─────────────────┘
+                └──────────────────┬──────────────────────┘
 ┌──────────────────────── Runtime (opencpu-runtime) ───────────────┐
-│  dispatcher · cache de blocos · memória guest · camada de syscall │
+│  dispatcher · cache de blocos · interface de memória guest        │
 └───────────────────────────────┬──────────────────────────────────┘
                                 │
 ┌──────────────────────── Núcleo de tradução ──────────────────────┐
@@ -61,7 +67,9 @@ M backends em vez de N×M tradutores).
 | `opencpu-interp` | Interpretador da IR: referência de corretude e fallback |
 | `opencpu-backend-wasm` | IR → módulos WebAssembly (alvo principal) |
 | `opencpu-backend-cranelift` | IR → código nativo (hosts x86-64, ARM64, RISC-V) |
-| `opencpu-runtime` | Dispatcher, cache de blocos, memória guest, interface de syscalls |
+| `opencpu-runtime` | Comum aos dois modos: dispatcher, cache de blocos, interface de memória guest |
+| `opencpu-user` | Modo usuário: loader ELF, camada de syscalls Linux, snapshot de processo |
+| `opencpu-system` | Modo sistema: CPU privilegiada, soft-MMU, dispositivos, snapshot da máquina |
 
 Todos os nomes acima existem no workspace (`crates/`) como placeholders `0.0.0`,
 prontos para publicação no crates.io para reservá-los.
@@ -82,64 +90,104 @@ Um runtime para **playground, ensino e sandbox**, concorrente direto do
 | Como roda | Runtime Node próprio, sem binários nativos | Binários Linux **sem modificação**, traduzidos pelo OpenCPU |
 | Extensões nativas | Não (só Wasm/JS) | Sim (`numpy`, `sharp`, `bcrypt`, drivers de banco…) |
 
+### Dois modelos de execução
+
+O produto terá **dois modelos**, construídos sobre o mesmo núcleo. Isso serve a
+dois mercados e permite medir, com benchmarks lado a lado, o custo e o ganho de
+cada abordagem.
+
+| | **Modelo leve** (modo usuário, `opencpu-user`) | **Modelo completo** (modo sistema, `opencpu-system`) |
+|---|---|---|
+| O que roda | Só o processo da linguagem, sobre uma camada de syscalls própria (estilo `qemu-user`) | Uma máquina virtual inteira com o **Linux oficial** sem modificação |
+| Quem atende syscalls | A camada do OpenCPU, em Rust/Wasm | O kernel Linux guest, sobre hardware emulado |
+| Compatibilidade | Parcial: o que os runtimes usam de fato | Total: systemd, `/proc`, cgroups, bancos de dados, Docker-like |
+| Peso | Imagem e snapshot pequenos, abertura quase instantânea | Imagem e snapshot maiores (kernel + RAM), syscalls mais caras |
+| Mercado | Playgrounds, ensino, documentação interativa, sandboxes embutidas | Ambientes de desenvolvimento completos, cursos de Linux/DevOps, apps que precisam de um sistema real |
+| Concorre com | WebContainers | WebVM/CheerpX, v86, container2wasm |
+
+O **modelo completo** emula uma placa de referência (começando por RISC-V
+`virt`: CPU com modos M/S/U, MMU Sv39/Sv48, CLINT/ACLINT, PLIC, UART 16550 e
+dispositivos virtio) e boota OpenSBI + Linux oficial. Compilar o kernel para Wasm
+(abordagem do unkernel) fica descartado por enquanto: manter um porte do kernel
+é um projeto à parte.
+
+O que é **compartilhado** entre os dois: decoders, lifters, IR, otimizações,
+backends, dispatcher e cache de blocos. O que é **específico**:
+
+- Modo usuário: loader ELF, camada de syscalls, sistema de arquivos virtual, `fork`/`execve` emulados.
+- Modo sistema: instruções privilegiadas e CSRs no lifter (P2 em
+  [requisitos-cpu.md](requisitos-cpu.md)), soft-MMU com TLB, interrupções,
+  dispositivos e firmware.
+
+Para isso funcionar, o núcleo precisa desde o início de uma **interface de
+memória trocável** (base + offset no modo usuário, soft-MMU no modo sistema) e
+de um **cache de blocos indexado por `(pc, modo, privilégio)`**.
+
+Pontos que a camada de syscalls do modelo leve terá de resolver cedo, porque os
+runtimes dependem deles: múltiplos processos (`fork`/`execve` para `npm`, `pip`
+e shells), threads (Node, Go, Java), `epoll`/`poll`, sockets (servidores de dev
+em `localhost`, expostos ao navegador) e um sistema de arquivos virtual.
+
 ### Imagens especializadas e congeladas
 
-Em vez de bootar um Linux completo, cada linguagem tem uma **imagem mínima,
-pré-configurada e congelada**, como uma microVM restaurada de um snapshot
-(o modelo do Firecracker): ela abre **já inicializada**, sem boot.
+Nos dois modelos, cada linguagem tem uma **imagem pré-configurada e congelada**,
+como uma microVM restaurada de um snapshot (o modelo do Firecracker): ela abre
+**já inicializada**, sem boot e sem esperar o runtime carregar.
 
 ```
 build (CI, uma vez por versão)                 execução (navegador do usuário)
 ──────────────────────────────                 ───────────────────────────────
 rootfs mínimo da linguagem                     baixa snapshot + rootfs (CDN, cache)
-  └─► sobe o runtime (node, python…)           restaura memória + CPU + fds
+  └─► sobe o runtime (node, python…)           restaura o estado congelado
   └─► aquece (imports, cache de módulos)  ──►  overlay gravável (memória / OPFS)
   └─► congela: snapshot do estado              pronto em milissegundos
 ```
 
-Cada imagem é composta por:
+| Parte da imagem | Modelo leve | Modelo completo |
+|---|---|---|
+| Sistema de arquivos | rootfs só com o runtime da linguagem | Disco com distro mínima + runtime |
+| Snapshot | Processo: memória, registradores, fds, cwd, ambiente | Máquina: RAM inteira, CPU(s), estado dos dispositivos |
+| Overlay gravável | Alterações do usuário, em memória ou OPFS | Idem, como disco virtio |
 
-- **rootfs somente leitura**: só o runtime da linguagem e suas dependências, em
-  formato que permite baixar sob demanda por range requests (estilo
-  erofs/squashfs), com cache no navegador.
-- **snapshot do processo**: memória guest, registradores e estado das syscalls
-  (fds, diretório atual, variáveis de ambiente) logo após a inicialização.
-- **overlay gravável**: as alterações do usuário, em memória ou persistidas em OPFS.
+O rootfs/disco é somente leitura, em formato que permite baixar sob demanda por
+range requests (estilo erofs/squashfs), com cache no navegador.
 
 Consequências para o núcleo e o runtime:
 
 1. **O estado de execução precisa ser serializável e portável**: `CpuState`,
-   memória guest e estado da camada de syscalls. O cache de código traduzido
-   **não** entra no snapshot: é regenerado no destino (ou distribuído à parte,
-   pré-traduzido, como otimização futura).
+   memória guest e o estado da camada de syscalls ou dos dispositivos. O cache
+   de código traduzido **não** entra no snapshot: é regenerado no destino (ou
+   distribuído à parte, pré-traduzido, como otimização futura).
 2. **Restaurar tem que ser barato**: memória guest mapeada sob demanda
    (copy-on-write a partir do snapshot) em vez de copiar tudo na abertura.
 3. **Determinismo no build**: a imagem gerada em CI precisa ser reproduzível.
 
+### Benchmarks
+
+A mesma imagem de linguagem, nos dois modelos, medida contra referências
+externas. Ter os dois modelos é o que torna essa comparação possível.
+
+| Métrica | O que mede |
+|---|---|
+| Tempo até pronto | Abrir a página → prompt/REPL utilizável (com e sem cache) |
+| Download | Bytes baixados até ficar pronto (imagem + snapshot + núcleo) |
+| Memória | Pico de memória da aba |
+| Syscalls | Latência de `getppid`, `read` de 64 B, `write`+`read` em pipe |
+| Processos | `fork` + `exit` + `wait`; `execve` de um binário pequeno |
+| CPU | Loop no shell, `sort`, CoreMark ou equivalente, SHA-256/AES em OpenSSL |
+| Fluxo real | `npm install` de um projeto pequeno, `pip install` de um pacote puro, testes de um app exemplo |
+
+Referências de comparação: execução nativa, `qemu-user`, `qemu-system`,
+WebContainers (só Node) e, quando possível, unkernel e WebVM. Medir sempre no
+Node e em pelo menos dois navegadores (Chromium e Firefox).
+
 ### Primeira ISA guest
 
-**RISC-V (RV64GC)** para validar o núcleo: o formato é o mais simples, e Debian
+**RISC-V (RV64GC)** para validar o núcleo: o formato é o mais simples, a
+arquitetura privilegiada e a placa `virt` são as mais fáceis de emular, e Debian
 (desde o 13) e Alpine têm portes oficiais em riscv64. Isso dá pacotes reais sem
 precisar de x86 logo de início. AArch64 vem em seguida pelo tamanho do
 ecossistema; x86-64 por último, pela complexidade.
-
-### Quem responde as syscalls — **direção: camada própria**
-
-Como não vamos rodar um Linux inteiro, a direção é uma **camada de syscalls
-própria** (estilo `qemu-user`), cobrindo o que os runtimes das linguagens
-realmente usam. As imagens congeladas ajudam aqui: como cada imagem é conhecida,
-dá para medir exatamente quais syscalls cada runtime chama e priorizar.
-
-| Opção | Prós | Contras |
-|---|---|---|
-| **Camada de syscalls própria** (escolhida) | Leve, rápida, snapshots pequenos, controle total do sandbox | Cobertura parcial do Linux; reimplementar `fork`/`execve`, sinais, `/proc`, threads |
-| Emular a máquina inteira e bootar o Linux oficial | Fidelidade total | Cada syscall passa por hardware emulado: lento; snapshot inclui o kernel inteiro |
-| Kernel Linux compilado para Wasm (abordagem do unkernel) | Fidelidade + syscalls em velocidade Wasm | Manter um porte do kernel é um projeto enorme |
-
-Pontos que a camada própria terá de resolver cedo, porque os runtimes dependem
-deles: múltiplos processos (`fork`/`execve` para `npm`, `pip` e shells),
-threads (Node, Go, Java), `epoll`/`poll`, sockets (servidores de dev em
-`localhost`, exposto ao navegador) e um sistema de arquivos virtual.
 
 ## Cenário e diferencial
 
@@ -197,10 +245,12 @@ Hipótese de modelo **open core**:
 |---|---|---|
 | 0 | `opencpu-decode-riscv` + `opencpu-ir` + `opencpu-lift-riscv` + `opencpu-interp` | Testes do decoder batem com `objdump`; riscv-tests passando no interpretador |
 | 1 | `opencpu-backend-wasm` + `opencpu-runtime` | "Hello world" RV64 estático rodando no Node e no navegador |
-| 2 | Camada de syscalls, loader ELF, sistema de arquivos virtual | Shell busybox interativo no navegador |
-| 3 | Snapshot/restore + primeira imagem congelada (Python ou Node) | Imagem abre já inicializada no navegador, sem boot |
-| 4 | SDK JS do produto + playground público | Página que roda Node e Python, embutível por terceiros |
-| 5 | Mais imagens (Go, Ruby, PHP, Java…), Cranelift, AArch64, x86-64 | Conforme a demanda dos usuários |
+| 2a | Modelo leve: camada de syscalls, loader ELF, sistema de arquivos virtual | Shell busybox interativo no navegador, sem kernel |
+| 2b | Modelo completo: modos M/S/U, soft-MMU Sv39, CLINT, PLIC, UART, virtio-blk | OpenSBI + Linux oficial bootando até o shell no navegador |
+| 3 | Snapshot/restore nos dois modelos + primeira imagem congelada (Python ou Node) | A mesma imagem abre já inicializada nos dois modelos |
+| 4 | Suíte de benchmarks | Tabela comparativa dos dois modelos contra nativo, QEMU e WebContainers |
+| 5 | SDK JS do produto + playground público | Página que roda Node e Python, embutível por terceiros, com escolha do modelo |
+| 6 | Mais imagens (Go, Ruby, PHP, Java…), Cranelift, AArch64, x86-64 | Conforme a demanda dos usuários |
 
 ## Questões em aberto
 

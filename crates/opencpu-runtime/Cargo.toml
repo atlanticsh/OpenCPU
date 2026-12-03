@@ -1,6 +1,6 @@
 [package]
 name = "opencpu-runtime"
-description = "OpenCPU runtime: dispatcher, translation cache, guest memory and syscall interface."
+description = "OpenCPU runtime shared by user and system modes: dispatcher, translation cache and guest memory interface."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
