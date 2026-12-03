@@ -1,0 +1,91 @@
+mkdir("d", 0777) = 0
+stat d: dir mode 755 size 40 nlink 2
+mkdir("d", 0777) = -1 errno 17
+fd = 3
+write(fd, "hello\n", 6) = 6
+close(fd) = 0
+write(fd, "world\n", 6) = 6
+close(fd) = 0
+cat d/a.txt: [hello
+world
+]
+stat d/a.txt: file mode 644 size 12 nlink 1
+lseek(fd, 2, SEEK_SET) = 2
+read(fd, buf, 3) = 3
+read [llo]
+lseek(fd, 0, SEEK_END) = 12
+lseek(fd, -3, SEEK_CUR) = 9
+pread(fd, buf, 5, 6) = 5
+pread [world]
+lseek(fd, 0, SEEK_CUR) = 9
+lseek(fd2, 1, SEEK_SET) = 1
+lseek(fd, 0, SEEK_CUR) = 1
+fcntl(fd, F_GETFL) & O_ACCMODE = 2
+fcntl(fd2, F_GETFD) = 0
+fcntl(fd2, F_SETFD, FD_CLOEXEC) = 0
+fcntl(fd2, F_GETFD) = 1
+close(fd2) = 0
+pwrite(fd, "HE", 2, 0) = 2
+close(fd) = 0
+cat d/a.txt: [HEllo
+world
+]
+link("d/a.txt", "d/b.txt") = 0
+stat d/a.txt: file mode 644 size 12 nlink 2
+symlink("a.txt", "d/c") = 0
+stat d/c: symlink mode 777 size 5 nlink 1
+stat d/c: file mode 644 size 12 nlink 2
+n = 5
+readlink [a.txt]
+readlink("d/a.txt", buf, sizeof buf) = -1 errno 22
+rename("d/b.txt", "d/e.txt") = 0
+access("d/e.txt", F_OK) = 0
+access("d/b.txt", F_OK) = -1 errno 2
+ls d: . .. a.txt c e.txt
+truncate("d/a.txt", 3) = 0
+cat d/c: [HEl]
+stat d/e.txt: file mode 644 size 3 nlink 2
+unlink("d/a.txt") = 0
+read(fd, buf, 3) = 3
+after unlink [HEl]
+close(fd) = 0
+cat d/c: errno 2
+stat d/e.txt: file mode 644 size 3 nlink 1
+open("d/e.txt", O_CREAT | O_EXCL | O_WRONLY, 0600) = -1 errno 17
+open("d/nope", O_RDONLY) = -1 errno 2
+open("d", O_WRONLY) = -1 errno 21
+open("d/e.txt/x", O_RDONLY) = -1 errno 20
+open("d/e.txt", O_RDONLY | O_DIRECTORY) = -1 errno 20
+mkdir("d/sub/deeper", 0755) = -1 errno 2
+rmdir("d") = -1 errno 39
+rmdir("d/e.txt") = -1 errno 20
+unlink("d") = -1 errno 21
+mkdir("d/sub", 0700) = 0
+chdir("d/sub") = 0
+getcwd(buf, sizeof buf) != NULL = 1
+cwd ends with [/sub]
+read(fd, buf, 3) = 3
+close(fd) = 0
+chdir("../..") = 0
+stat d/sub: dir mode 700 size 40 nlink 2
+chmod("d/e.txt", 0600) = 0
+stat d/e.txt: file mode 600 size 3 nlink 1
+utimensat(AT_FDCWD, "d/e.txt", times, 0) = 0
+times 1000000 2000000 500
+fgets [line 1
+]fgets [line 2
+]write(fd, "xyz", 3) = 3
+read(fd, buf, 3) = 0
+close(fd) = 0
+read(fd, buf, 4) = 4
+zero 0000
+close(fd) = 0
+stat /dev/null: chardev mode 666 size 0 nlink 1
+ls d: . .. c e.txt notes sub
+ls d/sub: . ..
+unlink("d/c") = 0
+unlink("d/e.txt") = 0
+unlink("d/notes") = 0
+rmdir("d/sub") = 0
+rmdir("d") = 0
+stat d: errno 2

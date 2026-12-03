@@ -10,22 +10,86 @@ use std::io::{IsTerminal, Read, Write};
 use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use opencpu_user::{Exit, Host, Process};
+use opencpu_user::{Exit, Fs, Host, Process, ROOT};
 
 const USAGE: &str = "\
-Usage: opencpu run [--strace] PROGRAM [ARGS...]
+Usage: opencpu run [OPTIONS] PROGRAM [ARGS...]
 
-Runs a static RISC-V 64-bit Linux executable (RV64IMAC) through the OpenCPU
-translator and interpreter.
+Runs a static RISC-V 64-bit Linux executable (RV64GC) through the OpenCPU
+translator and interpreter. The program sees an in-memory file system with
+/dev, /tmp and /home, plus the contents of --image if given.
 
 Options:
-  --strace    print every system call the program makes to stderr
-  -h, --help  print this help
+  --image FILE.tar  fill the file system from a tar archive; PROGRAM may then
+                    be a path inside it (/bin/busybox)
+  --cwd DIR         start in DIR of the guest file system (default /)
+  --strace          print every system call the program makes to stderr
+  --stats           print instructions run, blocks and speed at exit
+  -h, --help        print this help
   -V, --version";
+
+/// While alive, the real terminal is in raw mode: keystrokes reach the
+/// guest unprocessed (its own line discipline handles editing, echo and
+/// Ctrl-C) and output is not translated. Dropping it restores the terminal.
+#[cfg(unix)]
+struct RawTerminal {
+    saved: libc::termios,
+}
+
+#[cfg(unix)]
+impl RawTerminal {
+    /// Puts stdin's terminal in raw mode, or `None` if stdin is not one.
+    fn enable() -> Option<RawTerminal> {
+        if !std::io::stdin().is_terminal() {
+            return None;
+        }
+        // SAFETY: tcgetattr/tcsetattr on fd 0 with a properly sized struct.
+        unsafe {
+            let mut saved: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(0, &mut saved) != 0 {
+                return None;
+            }
+            let mut raw = saved;
+            libc::cfmakeraw(&mut raw);
+            if libc::tcsetattr(0, libc::TCSANOW, &raw) != 0 {
+                return None;
+            }
+            Some(RawTerminal { saved })
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RawTerminal {
+    fn drop(&mut self) {
+        // SAFETY: restores the settings read in `enable`.
+        unsafe {
+            libc::tcsetattr(0, libc::TCSANOW, &self.saved);
+        }
+    }
+}
+
+/// The terminal size of stdout as (rows, columns).
+#[cfg(unix)]
+fn terminal_size() -> Option<(u16, u16)> {
+    // SAFETY: TIOCGWINSZ fills a winsize struct.
+    unsafe {
+        let mut ws: libc::winsize = std::mem::zeroed();
+        (libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0)
+            .then_some((ws.ws_row, ws.ws_col))
+    }
+}
+
+#[cfg(not(unix))]
+fn terminal_size() -> Option<(u16, u16)> {
+    None
+}
 
 /// The real terminal, clock and randomness of this machine.
 struct LocalHost {
     strace: bool,
+    /// The terminal is in raw mode: `\n` alone does not return the cursor.
+    raw: bool,
     start: Instant,
     random: RandomState,
     random_counter: u64,
@@ -65,6 +129,10 @@ impl Host for LocalHost {
         }
     }
 
+    fn window_size(&mut self) -> (u16, u16) {
+        terminal_size().unwrap_or((24, 80))
+    }
+
     fn clock(&mut self, clock_id: i32) -> Option<(i64, i64)> {
         let duration = match clock_id {
             // CLOCK_REALTIME, CLOCK_REALTIME_COARSE
@@ -96,7 +164,8 @@ impl Host for LocalHost {
             let name = syscall_name(nr);
             let shown = &args[..arg_count(nr)];
             let args: Vec<String> = shown.iter().map(|a| format!("{a:#x}")).collect();
-            eprintln!("[strace] {name}({}) = {result}", args.join(", "));
+            let end = if self.raw { "\r\n" } else { "\n" };
+            eprint!("[strace] {name}({}) = {result}{end}", args.join(", "));
         }
     }
 }
@@ -153,6 +222,7 @@ fn arg_count(nr: u64) -> usize {
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let mut strace = false;
+    let mut stats = false;
     match args.next().as_deref().and_then(|a| a.to_str()) {
         Some("run") => {}
         Some("-h" | "--help") => {
@@ -170,14 +240,29 @@ fn main() -> ExitCode {
     }
 
     let mut program = None;
+    let mut image = None;
+    let mut cwd = b"/".to_vec();
     let mut guest_args = Vec::new();
-    for arg in args {
-        if program.is_none() && arg == "--strace" {
-            strace = true;
-        } else if program.is_none() {
-            program = Some(arg);
-        } else {
+    while let Some(arg) = args.next() {
+        if program.is_some() {
             guest_args.push(arg);
+            continue;
+        }
+        match arg.to_str() {
+            Some("--strace") => strace = true,
+            Some("--stats") => stats = true,
+            Some("--image") | Some("--cwd") => {
+                let Some(value) = args.next() else {
+                    eprintln!("opencpu: {} needs a value", arg.to_string_lossy());
+                    return ExitCode::from(2);
+                };
+                if arg == "--image" {
+                    image = Some(value);
+                } else {
+                    cwd = value.as_encoded_bytes().to_vec();
+                }
+            }
+            _ => program = Some(arg),
         }
     }
     let Some(program) = program else {
@@ -185,7 +270,39 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
-    let elf = match std::fs::read(&program) {
+    let fs = match &image {
+        None => Fs::new(),
+        Some(path) => match std::fs::read(path).map(|tar| Fs::from_tar(&tar)) {
+            Ok(Ok(fs)) => fs,
+            Ok(Err(e)) => {
+                eprintln!("opencpu: {}: {e}", path.to_string_lossy());
+                return ExitCode::from(2);
+            }
+            Err(e) => {
+                eprintln!("opencpu: {}: {e}", path.to_string_lossy());
+                return ExitCode::from(2);
+            }
+        },
+    };
+    let cwd = match fs.lookup(ROOT, &cwd, true) {
+        Ok(ino) if fs.node(ino).is_dir() => ino,
+        _ => {
+            eprintln!("opencpu: --cwd: no such directory in the guest");
+            return ExitCode::from(2);
+        }
+    };
+
+    // The program comes from the image when it is there, else from this
+    // machine.
+    let in_image = image
+        .is_some()
+        .then(|| {
+            fs.read_file(program.as_encoded_bytes())
+                .ok()
+                .map(<[u8]>::to_vec)
+        })
+        .flatten();
+    let elf = match in_image.map_or_else(|| std::fs::read(&program), Ok) {
         Ok(elf) => elf,
         Err(e) => {
             eprintln!("opencpu: {}: {e}", program.to_string_lossy());
@@ -210,6 +327,7 @@ fn main() -> ExitCode {
 
     let mut host = LocalHost {
         strace,
+        raw: false,
         start: Instant::now(),
         random: RandomState::new(),
         random_counter: 0,
@@ -217,14 +335,36 @@ fn main() -> ExitCode {
     let mut seed = [0u8; 16];
     host.random(&mut seed);
 
-    let mut process = match Process::load(&elf, &argv, &envp, seed) {
+    let mut process = match Process::load_with_fs(fs, cwd, &elf, &argv, &envp, seed) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("opencpu: {}: {e}", program.to_string_lossy());
             return ExitCode::from(126);
         }
     };
-    match process.run(&mut host) {
+    #[cfg(unix)]
+    let raw_terminal = RawTerminal::enable();
+    #[cfg(unix)]
+    {
+        host.raw = raw_terminal.is_some();
+    }
+    let started = Instant::now();
+    let result = process.run(&mut host);
+    let elapsed = started.elapsed();
+    #[cfg(unix)]
+    drop(raw_terminal);
+    if stats {
+        let insts = process.instructions_executed();
+        let secs = elapsed.as_secs_f64();
+        eprintln!(
+            "opencpu: {insts} guest instructions in {} blocks ({} translated), \
+             {secs:.3} s, {:.1} M instructions/s",
+            process.blocks_executed(),
+            process.blocks_translated(),
+            insts as f64 / secs / 1e6
+        );
+    }
+    match result {
         Ok(exit) => {
             if let Exit::Signal { .. } = exit {
                 eprintln!("opencpu: {}: {exit}", program.to_string_lossy());

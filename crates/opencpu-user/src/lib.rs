@@ -27,18 +27,30 @@
 //! println!("{exit}");
 //! ```
 //!
-//! Not yet: dynamically linked programs, files, `fork`/`exec`, threads and
+//! Files live in an in-memory [`Fs`]: a directory tree with files,
+//! symbolic and hard links and device files, which can be loaded from a tar
+//! archive.
+//!
+//! Not yet: dynamically linked programs, `fork`/`exec`, pipes, threads and
 //! signal handlers.
 
 #![forbid(unsafe_code)]
 
 mod elf;
+mod errno;
+mod fd;
+mod files;
+mod fs;
 mod host;
 mod memory;
 mod process;
 mod syscall;
+mod tar;
+mod tty;
 
 pub use elf::{LoadError, LoadedElf};
-pub use host::Host;
+pub use fs::{Device, Fs, Ino, Node, NodeKind, ROOT, Timespec};
+pub use host::{Host, WOULD_BLOCK};
 pub use memory::{GuestMemory, PAGE_SIZE};
-pub use process::{Exit, Process, Signal};
+pub use process::{Exit, Process, Signal, StepStatus};
+pub use tar::TarError;

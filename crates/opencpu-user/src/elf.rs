@@ -58,6 +58,8 @@ const PT_PHDR: u32 = 6;
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 const EM_RISCV: u16 = 243;
+/// Where position-independent executables are loaded.
+pub(crate) const PIE_BASE: u64 = 0x10_0000_0000;
 
 /// Maps the executable's `PT_LOAD` segments into `mem`.
 pub fn load(elf: &[u8], mem: &mut GuestMemory) -> Result<LoadedElf, LoadError> {
@@ -77,11 +79,15 @@ pub fn load(elf: &[u8], mem: &mut GuestMemory) -> Result<LoadedElf, LoadError> {
     if bytes(4, 2)? != [2, 1] || u16_at(18)? != EM_RISCV {
         return Err(LoadError::WrongArchitecture);
     }
-    if !matches!(u16_at(16)?, ET_EXEC | ET_DYN) {
+    let elf_type = u16_at(16)?;
+    if !matches!(elf_type, ET_EXEC | ET_DYN) {
         return Err(LoadError::NotExecutable);
     }
+    // Position-independent executables (static-pie) are placed at a fixed
+    // base, as the kernel places them at ELF_ET_DYN_BASE.
+    let base = if elf_type == ET_DYN { PIE_BASE } else { 0 };
 
-    let entry = u64_at(24)?;
+    let entry = base + u64_at(24)?;
     let phoff = u64_at(32)? as usize;
     let phent = u64::from(u16_at(54)?);
     let phnum = u64::from(u16_at(56)?);
@@ -93,28 +99,30 @@ pub fn load(elf: &[u8], mem: &mut GuestMemory) -> Result<LoadedElf, LoadError> {
         let kind = u32_at(ph)?;
         let offset = u64_at(ph + 8)?;
         let vaddr = u64_at(ph + 16)?;
+        let vaddr_loaded = base.wrapping_add(vaddr);
         let filesz = u64_at(ph + 32)?;
         let memsz = u64_at(ph + 40)?;
         match kind {
             PT_INTERP => return Err(LoadError::Dynamic),
-            PT_PHDR => phdr = vaddr,
+            PT_PHDR => phdr = base + vaddr,
             PT_LOAD => {
                 let data = usize::try_from(offset)
                     .ok()
                     .zip(usize::try_from(filesz).ok())
                     .and_then(|(o, n)| elf.get(o..o.checked_add(n)?))
                     .ok_or(LoadError::BadSegment)?;
-                mem.map(vaddr, memsz.max(filesz));
-                mem.write(vaddr, data).map_err(|_| LoadError::BadSegment)?;
+                mem.map(vaddr_loaded, memsz.max(filesz));
+                mem.write(vaddr_loaded, data)
+                    .map_err(|_| LoadError::BadSegment)?;
                 // Program headers inside this segment: their guest address.
                 let ph_bytes = phent * phnum;
                 if phdr == 0
                     && (phoff as u64) >= offset
                     && phoff as u64 + ph_bytes <= offset + filesz
                 {
-                    phdr = vaddr + (phoff as u64 - offset);
+                    phdr = vaddr_loaded + (phoff as u64 - offset);
                 }
-                let seg_end = vaddr
+                let seg_end = vaddr_loaded
                     .checked_add(memsz)
                     .and_then(page_ceil)
                     .ok_or(LoadError::BadSegment)?;

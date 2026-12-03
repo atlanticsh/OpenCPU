@@ -2,28 +2,38 @@
 //! the browser (or Node), on the user's own machine.
 //!
 //! ```js
-//! import init, { GuestProcess } from './opencpu_wasm.js'
+//! import init, { GuestProcess, StepResult } from './opencpu_wasm.js'
 //!
 //! await init()
 //! const elf = new Uint8Array(await (await fetch('/hello.elf')).arrayBuffer())
 //! const p = new GuestProcess(elf, ['hello'], ['HOME=/'], (fd, bytes) => {
 //!   console.log(fd, new TextDecoder().decode(bytes))
 //! })
-//! while (!p.step(100_000)) {}  // in a Web Worker, yield between steps
+//! let status
+//! while ((status = p.step(100_000)) !== StepResult.Exited) {
+//!   // In a Web Worker: yield between slices; on StepResult.Blocked, wait for
+//!   // keystrokes and pass them to p.push_input(bytes).
+//! }
 //! console.log(p.exit_description)
 //! ```
 //!
 //! The program runs in slices (`step`), so a Web Worker can interleave it
 //! with messages from the page. Output reaches JavaScript through the
-//! callback; there is no input yet (reads see end of file).
+//! callback; keyboard input goes in with `push_input`, and the guest's
+//! terminal line discipline handles echo, line editing and Ctrl-C.
+
+use std::collections::VecDeque;
 
 use js_sys::{Function, Reflect, Uint8Array};
-use opencpu_user::{Exit, Host, Process};
+use opencpu_user::{Exit, Host, Process, StepStatus, WOULD_BLOCK};
 use wasm_bindgen::prelude::*;
 
-/// The browser side of the guest: output callback, clocks, randomness.
+/// The browser side of the guest: output callback, keyboard input, terminal
+/// size, clocks, randomness.
 struct JsHost {
     on_output: Function,
+    input: VecDeque<u8>,
+    size: (u16, u16),
 }
 
 impl JsHost {
@@ -50,8 +60,22 @@ impl Host for JsHost {
         }
     }
 
-    fn read(&mut self, _fd: i32, _buf: &mut [u8]) -> i64 {
-        0
+    fn read(&mut self, fd: i32, buf: &mut [u8]) -> i64 {
+        if fd != 0 {
+            return -9; // EBADF
+        }
+        if self.input.is_empty() {
+            return WOULD_BLOCK;
+        }
+        let n = buf.len().min(self.input.len());
+        for (dst, src) in buf.iter_mut().zip(self.input.drain(..n)) {
+            *dst = src;
+        }
+        n as i64
+    }
+
+    fn window_size(&mut self) -> (u16, u16) {
+        self.size
     }
 
     fn is_tty(&mut self, fd: i32) -> bool {
@@ -90,6 +114,18 @@ impl Host for JsHost {
     }
 }
 
+/// What [`GuestProcess::step`] stopped on.
+#[wasm_bindgen]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepResult {
+    /// Ran its whole budget; call `step` again.
+    Running = 0,
+    /// Waiting for keyboard input: call `push_input`, then `step`.
+    Blocked = 1,
+    /// The program has exited.
+    Exited = 2,
+}
+
 /// A RISC-V Linux program running in the browser.
 #[wasm_bindgen]
 pub struct GuestProcess {
@@ -109,7 +145,11 @@ impl GuestProcess {
         envp: Vec<String>,
         on_output: Function,
     ) -> Result<GuestProcess, JsError> {
-        let mut host = JsHost { on_output };
+        let mut host = JsHost {
+            on_output,
+            input: VecDeque::new(),
+            size: (24, 80),
+        };
         let mut seed = [0u8; 16];
         host.random(&mut seed);
         let argv: Vec<&[u8]> = argv.iter().map(|s| s.as_bytes()).collect();
@@ -122,16 +162,35 @@ impl GuestProcess {
         })
     }
 
-    /// Runs at most `max_blocks` translated blocks. Returns `true` once the
-    /// program has exited.
-    pub fn step(&mut self, max_blocks: u32) -> Result<bool, JsError> {
-        if self.exit.is_none() {
-            self.exit = self
-                .process
-                .step(&mut self.host, u64::from(max_blocks))
-                .map_err(|e| JsError::new(&format!("internal error: {e}")))?;
+    /// Runs at most `max_blocks` translated blocks, stopping early if the
+    /// program exits or waits for keyboard input.
+    pub fn step(&mut self, max_blocks: u32) -> Result<StepResult, JsError> {
+        if self.exit.is_some() {
+            return Ok(StepResult::Exited);
         }
-        Ok(self.exit.is_some())
+        let status = self
+            .process
+            .step(&mut self.host, u64::from(max_blocks))
+            .map_err(|e| JsError::new(&format!("internal error: {e}")))?;
+        Ok(match status {
+            StepStatus::Running => StepResult::Running,
+            StepStatus::Blocked => StepResult::Blocked,
+            StepStatus::Exited(exit) => {
+                self.exit = Some(exit);
+                StepResult::Exited
+            }
+        })
+    }
+
+    /// Queues keystrokes as a terminal emulator sends them (xterm.js
+    /// `onData`): `\r` for Enter, `0x7f` for Backspace, `0x03` for Ctrl-C.
+    pub fn push_input(&mut self, bytes: &[u8]) {
+        self.host.input.extend(bytes);
+    }
+
+    /// Sets the terminal size the program sees (`TIOCGWINSZ`).
+    pub fn set_window_size(&mut self, rows: u16, cols: u16) {
+        self.host.size = (rows, cols);
     }
 
     /// The exit status a shell would show (128 + signal when killed), once

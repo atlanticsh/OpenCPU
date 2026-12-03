@@ -1,13 +1,20 @@
 //! Runs real executables through `Process` and checks their output against
 //! qemu-riscv64's (recorded by the `build.sh` scripts).
 
-use opencpu_user::{Exit, Host, Process, Signal};
+use std::collections::VecDeque;
 
-/// Collects stdout and stderr; no input, a fixed clock and fixed randomness.
+use opencpu_user::{Exit, Fs, Host, Process, ROOT, Signal, StepStatus, WOULD_BLOCK};
+
+/// Collects stdout and stderr, with a fixed clock and fixed randomness.
+/// As a terminal (`tty`), it hands out queued keystrokes and reports
+/// `WOULD_BLOCK` when there are none, like a browser does; otherwise stdin
+/// is empty.
 #[derive(Default)]
 struct TestHost {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    tty: bool,
+    input: VecDeque<u8>,
 }
 
 impl Host for TestHost {
@@ -20,12 +27,26 @@ impl Host for TestHost {
         data.len() as i64
     }
 
-    fn read(&mut self, _fd: i32, _buf: &mut [u8]) -> i64 {
-        0
+    fn read(&mut self, _fd: i32, buf: &mut [u8]) -> i64 {
+        if !self.tty {
+            return 0;
+        }
+        if self.input.is_empty() {
+            return WOULD_BLOCK;
+        }
+        let n = buf.len().min(self.input.len());
+        for (dst, src) in buf.iter_mut().zip(self.input.drain(..n)) {
+            *dst = src;
+        }
+        n as i64
     }
 
     fn is_tty(&mut self, _fd: i32) -> bool {
-        false
+        self.tty
+    }
+
+    fn window_size(&mut self) -> (u16, u16) {
+        (30, 100)
     }
 
     fn clock(&mut self, _clock_id: i32) -> Option<(i64, i64)> {
@@ -105,4 +126,105 @@ fn rejects_non_executables() {
     let mut x86 = read("tests/programs/args.elf");
     x86[18] = 62; // EM_X86_64
     assert_eq!(err(&x86), Some(LoadError::WrongArchitecture));
+}
+
+/// Runs until the process waits for input or exits.
+fn step_until_blocked(process: &mut Process, host: &mut TestHost) -> StepStatus {
+    loop {
+        match process.step(host, 10_000).expect("interpreter error") {
+            StepStatus::Running => continue,
+            status => return status,
+        }
+    }
+}
+
+#[test]
+fn interactive_terminal_program() {
+    let mut host = TestHost {
+        tty: true,
+        ..TestHost::default()
+    };
+    let elf = read("tests/programs/interact.elf");
+    let mut process = Process::load(&elf, &[b"interact"], &[], [7; 16]).unwrap();
+
+    // Waits at the prompt until there is input.
+    assert_eq!(
+        step_until_blocked(&mut process, &mut host),
+        StepStatus::Blocked
+    );
+    assert_eq!(host.stdout, b"terminal 100x30\r\nname? ");
+
+    // A typo fixed with Backspace, then Enter.
+    host.input.extend(b"Ana\x7fn\r");
+    assert_eq!(
+        step_until_blocked(&mut process, &mut host),
+        StepStatus::Blocked
+    );
+    // Raw mode: keys arrive one by one, without echo.
+    host.input.extend(b"ab");
+    assert_eq!(
+        step_until_blocked(&mut process, &mut host),
+        StepStatus::Blocked
+    );
+    host.input.extend(b"q");
+    assert_eq!(
+        step_until_blocked(&mut process, &mut host),
+        StepStatus::Exited(Exit::Code(0))
+    );
+
+    let expected = "terminal 100x30\r\nname? Ana\x08 \x08n\r\nhello, Ann!\r\n\
+                    press keys, q to quit\r\nkey 97\r\nkey 98\r\nbye\r\n";
+    assert_eq!(String::from_utf8_lossy(&host.stdout), expected);
+}
+
+#[test]
+fn ctrl_c_interrupts_a_read() {
+    let mut host = TestHost {
+        tty: true,
+        input: b"An\x03".iter().copied().collect(),
+        ..TestHost::default()
+    };
+    let elf = read("tests/programs/interact.elf");
+    let mut process = Process::load(&elf, &[b"interact"], &[], [7; 16]).unwrap();
+    let status = step_until_blocked(&mut process, &mut host);
+    let StepStatus::Exited(exit) = status else {
+        panic!("{status:?}");
+    };
+    assert!(matches!(
+        exit,
+        Exit::Signal {
+            signal: Signal::Int,
+            ..
+        }
+    ));
+    assert_eq!(exit.status(), 130);
+    assert!(host.stdout.ends_with(b"name? An^C\r\n"));
+}
+
+#[test]
+fn piped_stdin_is_not_a_terminal() {
+    // No terminal: no echo, no line discipline, and stdin is empty.
+    let (exit, host) = run(&read("tests/programs/interact.elf"), &[b"interact"]);
+    assert_eq!(exit, Exit::Code(1));
+    assert_eq!(host.stdout, b"name? \nno input\n");
+}
+
+#[test]
+fn file_system_matches_linux() {
+    // fstest works in its current directory; under qemu it ran in an empty
+    // temporary directory, here it runs in /tmp.
+    let fs = Fs::new();
+    let tmp = fs.lookup(ROOT, b"/tmp", true).unwrap();
+    let elf = read("tests/programs/fstest.elf");
+    let mut process = Process::load_with_fs(fs, tmp, &elf, &[b"fstest"], &[], [7; 16]).unwrap();
+    let mut host = TestHost::default();
+    let exit = process.run(&mut host).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&host.stdout),
+        String::from_utf8_lossy(&read("tests/programs/fstest.out"))
+    );
+    let status = String::from_utf8(read("tests/programs/fstest.status")).unwrap();
+    assert_eq!(exit.status().to_string(), status.trim());
+    // It cleaned up after itself.
+    assert!(process.fs().list(tmp).unwrap().is_empty());
 }

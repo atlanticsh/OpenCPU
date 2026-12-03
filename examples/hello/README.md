@@ -1,8 +1,14 @@
 # OpenCPU · hello
 
-A RISC-V Linux program running in the browser: `hello.elf`, a C program
-compiled for RV64 and linked against musl, is executed by OpenCPU compiled to
-WebAssembly, inside a Web Worker. Its output appears in an xterm.js terminal.
+RISC-V Linux programs running in the browser: C programs compiled for RV64
+and linked against musl, executed by OpenCPU compiled to WebAssembly inside a
+Web Worker, with an xterm.js terminal.
+
+- `hello`: stdio, `malloc`, strings and 64-bit arithmetic.
+- `interact`: reads a line (with line editing and Ctrl-C), then single keys in
+  raw mode. The terminal handling (echo, editing, `termios`, signals) is
+  OpenCPU's line discipline; xterm.js only displays bytes and sends keys.
+
 You can also pick your own static RV64 Linux executable.
 
 ## Run
@@ -16,7 +22,7 @@ bun run dev        # builds the Wasm package, then starts Vite on :3000
 ```
 
 `bun run wasm` alone rebuilds `opencpu/` (the generated JavaScript package)
-and copies `hello.elf` into `public/`; both are generated, not committed.
+and copies the programs into `public/`; both are generated, not committed.
 
 ## How it fits together
 
@@ -24,7 +30,7 @@ and copies `hello.elf` into `public/`; both are generated, not committed.
   It loads the ELF, runs it in slices (`step`), and calls back with every
   write to stdout and stderr.
 - `src/opencpu/worker.ts`: runs a program in a Web Worker, yielding between
-  slices.
+  slices and sleeping while the program waits for the keyboard.
 - `src/opencpu/run.ts`: starts a worker per run and streams its output.
 - `src/components/Terminal.tsx`: the xterm.js terminal.
 - `src/routes/index.tsx`: the page.
