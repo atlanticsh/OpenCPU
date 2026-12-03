@@ -29,6 +29,9 @@ version = "0.0.0"
 [[package]]
 name = "opencpu-interp"
 version = "0.0.0"
+dependencies = [
+ "opencpu-ir",
+]
 
 [[package]]
 name = "opencpu-ir"
@@ -41,6 +44,11 @@ version = "0.0.0"
 [[package]]
 name = "opencpu-lift-riscv"
 version = "0.0.0"
+dependencies = [
+ "opencpu-decode-riscv",
+ "opencpu-interp",
+ "opencpu-ir",
+]
 
 [[package]]
 name = "opencpu-lift-x86"

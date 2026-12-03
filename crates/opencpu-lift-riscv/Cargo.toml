@@ -11,3 +11,8 @@ categories.workspace = true
 readme = "README.md"
 
 [dependencies]
+opencpu-decode-riscv.workspace = true
+opencpu-ir.workspace = true
+
+[dev-dependencies]
+opencpu-interp.workspace = true

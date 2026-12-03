@@ -26,3 +26,9 @@ repository = "https://github.com/atlanticsh/OpenCPU"
 homepage = "https://github.com/atlanticsh/OpenCPU"
 keywords = ["emulator", "wasm", "binary-translation", "jit", "cpu"]
 categories = ["emulators", "wasm", "compilers"]
+
+[workspace.dependencies]
+opencpu-ir = { path = "crates/opencpu-ir", version = "0.0.0" }
+opencpu-decode-riscv = { path = "crates/opencpu-decode-riscv", version = "0.0.0" }
+opencpu-lift-riscv = { path = "crates/opencpu-lift-riscv", version = "0.0.0" }
+opencpu-interp = { path = "crates/opencpu-interp", version = "0.0.0" }
