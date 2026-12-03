@@ -1,0 +1,39 @@
+#!/bin/sh
+# Builds the official riscv-tests ISA suites that OpenCPU supports (rv64ui,
+# rv64uc) as static Linux user-mode executables, using env/riscv_test.h
+# instead of the machine-mode environment.
+#
+# Usage: build.sh [path to a riscv-tests checkout]
+# Without a path, the pinned commit is fetched into a temporary directory.
+# Needs git, clang and ld.lld with the RISC-V target.
+set -eu
+COMMIT=9117a35d5a906a1380d50d4d6b87be5e6d29be82
+HERE=$(cd "$(dirname "$0")" && pwd)
+
+if [ $# -ge 1 ]; then
+    SRC=$(cd "$1" && pwd)
+else
+    SRC=$(mktemp -d)
+    trap 'rm -rf "$SRC"' EXIT
+    git -C "$SRC" init -q
+    git -C "$SRC" fetch -q --depth 1 https://github.com/riscv-software-src/riscv-tests.git "$COMMIT"
+    git -C "$SRC" checkout -q FETCH_HEAD
+fi
+
+rm -f "$HERE"/*.elf
+build() { # suite, test, march
+    obj=$(mktemp)
+    clang --target=riscv64-linux-gnu -march="$3" -mabi=lp64 -c \
+        -I "$HERE/env" -I "$SRC/isa/macros/scalar" \
+        "$SRC/isa/$1/$2.S" -o "$obj"
+    # --omagic: one writable, executable segment. rvc writes into .text and
+    # fence_i runs code it wrote into .data.
+    ld.lld -static -nostdlib --omagic -e _start "$obj" -o "$HERE/$1-$2.elf"
+    rm "$obj"
+}
+
+for t in $(sed -n '/_sc_tests = /,/^$/p' "$SRC/isa/rv64ui/Makefrag" | tr -d '\\' | tail -n +2); do
+    build rv64ui "$t" rv64i_zifencei
+done
+build rv64uc rvc rv64ic_zifencei
+echo "built $(ls "$HERE"/*.elf | wc -l) tests from riscv-tests $COMMIT"

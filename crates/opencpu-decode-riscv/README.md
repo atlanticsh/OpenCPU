@@ -7,8 +7,11 @@ It turns machine code into a structured `Inst` and back into assembly text. It
 describes what an instruction is, not what it does: semantics live in the
 lifter.
 
-- **Supported ISA:** RV64I and Zifencei. Compressed instructions (C) are
-  reported as `DecodeError::Compressed`; other extensions as `DecodeError::Illegal`.
+- **Supported ISA:** RV64I, C (compressed 16-bit instructions, except the
+  floating-point loads and stores) and Zifencei. Other extensions decode as
+  `DecodeError::Illegal`.
+- Compressed instructions decode to the base instruction they expand to,
+  with length 2 (`c.addi a0, 1` is `addi a0, a0, 1`).
 - `no_std`, no dependencies, no `unsafe`; builds for `wasm32-unknown-unknown`.
 - Disassembly matches `llvm-mc --disassemble -M no-aliases`.
 
@@ -24,9 +27,14 @@ assert_eq!(inst.to_string(), "addi a0, a0, -1");
 
 ## Testing
 
-`cargo test` runs unit tests and a differential test against LLVM: 200,000
-pseudo-random words go through both this decoder and `llvm-mc`, which must
-agree on validity and on the text. The test is skipped when `llvm-mc` is not
+`cargo test` runs unit tests and differential tests against LLVM:
+
+- 200,000 pseudo-random 32-bit words go through both this decoder and
+  `llvm-mc`, which must agree on validity and on the text.
+- Every one of the 49,152 compressed parcels is checked: LLVM's expansion of
+  it, reassembled as a 32-bit instruction, must equal this decoder's.
+
+The tests are skipped when `llvm-mc` is not
 installed, unless `OPENCPU_REQUIRE_LLVM_MC` is set. `OPENCPU_DIFF_WORDS` changes
 the number of words.
 

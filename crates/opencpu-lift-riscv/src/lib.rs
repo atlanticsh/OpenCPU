@@ -5,15 +5,18 @@
 //! (jump, branch, `ecall`, `ebreak`, `fence.i`), an undecodable instruction, or
 //! the instruction limit.
 //!
-//! Supported ISA: RV64I and Zifencei, in user mode.
+//! Supported ISA: RV64I, C (without floating-point loads and stores) and
+//! Zifencei, in user mode.
 //!
 //! Guest registers are the IR registers `RegId(0)` to `RegId(31)` of
 //! [`REGS`], 8 bytes each. `x0` is in the table so that indices match, but the
 //! lifter never reads it (it is the constant 0) or writes it (writes are
 //! dropped).
 //!
-//! Not modeled yet: misaligned jump targets (they need the C extension decided
-//! first) and misaligned memory accesses, which the IR performs as the guest
+//! With the C extension every jump target is 2-byte aligned (`jal` offsets are
+//! even and `jalr` clears bit 0), so instruction-address-misaligned
+//! exceptions cannot happen. Misaligned memory accesses are performed as the
+//! guest
 //! asks, as Linux does for user programs.
 
 #![no_std]
@@ -66,14 +69,14 @@ pub fn lift_block(pc: u64, max_insts: usize, mut fetch: impl FnMut(u64) -> Optio
     let mut b = BlockBuilder::new(&REGS, pc);
     let mut addr = pc;
     for _ in 0..max_insts.max(1) {
-        let inst = match fetch_inst(addr, &mut fetch) {
-            Ok(inst) => inst,
+        let (inst, len) = match fetch_inst(addr, &mut fetch) {
+            Ok(found) => found,
             Err(kind) if b.is_empty() => return b.finish(Terminator::Trap { kind, pc: addr }),
             Err(_) => break,
         };
-        b.begin_inst(addr, 4);
-        let next = addr.wrapping_add(4);
-        if let Some(term) = lift_inst(&mut b, addr, inst) {
+        b.begin_inst(addr, len);
+        let next = addr.wrapping_add(u64::from(len));
+        if let Some(term) = lift_inst(&mut b, addr, len, inst) {
             return b.finish(term);
         }
         addr = next;
@@ -84,7 +87,10 @@ pub fn lift_block(pc: u64, max_insts: usize, mut fetch: impl FnMut(u64) -> Optio
     })
 }
 
-fn fetch_inst(addr: u64, fetch: &mut impl FnMut(u64) -> Option<u16>) -> Result<Inst, TrapKind> {
+fn fetch_inst(
+    addr: u64,
+    fetch: &mut impl FnMut(u64) -> Option<u16>,
+) -> Result<(Inst, u8), TrapKind> {
     let lo = fetch(addr).ok_or(TrapKind::FetchFault)?;
     let mut bytes = [0u8; 4];
     bytes[..2].copy_from_slice(&lo.to_le_bytes());
@@ -96,7 +102,7 @@ fn fetch_inst(addr: u64, fetch: &mut impl FnMut(u64) -> Option<u16>) -> Result<I
         2
     };
     match decode(&bytes[..available]) {
-        Ok((inst, _)) => Ok(inst),
+        Ok((inst, len)) => Ok((inst, len as u8)),
         Err(DecodeError::Truncated { .. }) => Err(TrapKind::FetchFault),
         Err(_) => Err(TrapKind::IllegalInstruction),
     }
@@ -124,9 +130,10 @@ fn is_link(reg: Reg) -> bool {
     reg == Reg::RA || reg == Reg::T0
 }
 
-/// Lifts one instruction. Returns the terminator if it ends the block.
-fn lift_inst(b: &mut BlockBuilder, pc: u64, inst: Inst) -> Option<Terminator> {
-    let next = pc.wrapping_add(4);
+/// Lifts one instruction of `len` bytes. Returns the terminator if it ends
+/// the block.
+fn lift_inst(b: &mut BlockBuilder, pc: u64, len: u8, inst: Inst) -> Option<Terminator> {
+    let next = pc.wrapping_add(u64::from(len));
     match inst {
         Inst::Lui { rd, imm } => {
             let v = b.iconst(Type::I64, imm.into());
@@ -310,18 +317,18 @@ fn lift_inst(b: &mut BlockBuilder, pc: u64, inst: Inst) -> Option<Terminator> {
             }
         }
         Inst::FenceTso => b.fence(FenceKind::AcqRel),
-        Inst::FenceI => return Some(exit(ExitReason::SyncInstructionCache, pc)),
-        Inst::Ecall => return Some(exit(ExitReason::Syscall, pc)),
-        Inst::Ebreak => return Some(exit(ExitReason::Breakpoint, pc)),
+        Inst::FenceI => return Some(exit(ExitReason::SyncInstructionCache, pc, next)),
+        Inst::Ecall => return Some(exit(ExitReason::Syscall, pc, next)),
+        Inst::Ebreak => return Some(exit(ExitReason::Breakpoint, pc, next)),
     }
     None
 }
 
-fn exit(reason: ExitReason, pc: u64) -> Terminator {
+fn exit(reason: ExitReason, pc: u64, next_pc: u64) -> Terminator {
     Terminator::Exit {
         reason,
         pc,
-        next_pc: pc.wrapping_add(4),
+        next_pc,
     }
 }
 

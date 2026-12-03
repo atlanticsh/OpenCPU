@@ -1,12 +1,13 @@
 //! Differential test: lifter + IR interpreter against an independent RV64I
 //! reference model written directly in Rust.
 //!
-//! Each case takes a random valid instruction, random register values and a
+//! Each case takes a random valid instruction (32-bit or compressed), random register values and a
 //! small memory, runs one instruction both ways, and compares the registers,
 //! the memory and how execution continues (next pc, exit, fault).
 
 use opencpu_decode_riscv::{
-    BranchOp, Inst, LoadOp, Op32Op, OpImm32Op, OpImmOp, OpOp, Reg, StoreOp, decode_word,
+    BranchOp, Inst, LoadOp, Op32Op, OpImm32Op, OpImmOp, OpOp, Reg, StoreOp, decode_compressed,
+    decode_word,
 };
 use opencpu_interp::{BlockExit, FlatMemory, Interpreter, Memory, RegFile};
 use opencpu_ir::{ExitReason, RegId};
@@ -24,14 +25,14 @@ enum Outcome {
 }
 
 /// The reference: RV64I semantics straight from the specification.
-fn reference(inst: Inst, pc: u64, x: &mut [u64; 32], mem: &mut FlatMemory) -> Outcome {
+fn reference(inst: Inst, pc: u64, len: u64, x: &mut [u64; 32], mem: &mut FlatMemory) -> Outcome {
     let r = |x: &[u64; 32], reg: Reg| x[reg.index() as usize];
     let set = |x: &mut [u64; 32], reg: Reg, v: u64| {
         if !reg.is_zero() {
             x[reg.index() as usize] = v;
         }
     };
-    let next = pc.wrapping_add(4);
+    let next = pc.wrapping_add(len);
     match inst {
         Inst::Lui { rd, imm } => set(x, rd, imm as i64 as u64),
         Inst::Auipc { rd, imm } => set(x, rd, pc.wrapping_add(imm as i64 as u64)),
@@ -172,10 +173,10 @@ fn reference(inst: Inst, pc: u64, x: &mut [u64; 32], mem: &mut FlatMemory) -> Ou
 }
 
 /// The system under test: lift one instruction and interpret it.
-fn lifted(word: u32, pc: u64, regs: &mut RegFile, mem: &mut FlatMemory) -> Outcome {
+fn lifted(word: u32, len: u64, pc: u64, regs: &mut RegFile, mem: &mut FlatMemory) -> Outcome {
     let block = lift_block(pc, 1, |addr| match addr.wrapping_sub(pc) {
         0 => Some(word as u16),
-        2 => Some((word >> 16) as u16),
+        2 if len == 4 => Some((word >> 16) as u16),
         _ => None,
     });
     block.validate().expect("lifter produced an invalid block");
@@ -186,7 +187,7 @@ fn lifted(word: u32, pc: u64, regs: &mut RegFile, mem: &mut FlatMemory) -> Outco
             pc: p,
             next_pc,
         } => {
-            assert_eq!((p, next_pc), (pc, pc + 4));
+            assert_eq!((p, next_pc), (pc, pc + len));
             Outcome::Exit(reason)
         }
         BlockExit::MemoryFault { pc: p, addr, write } => {
@@ -234,6 +235,7 @@ fn matches_reference_model() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let mut checked = 0;
     let mut seen = std::collections::BTreeSet::new();
+    let mut compressed = 0;
 
     while checked < cases {
         let r = rng.next();
@@ -242,8 +244,25 @@ fn matches_reference_model() {
         } else {
             (r >> 32) as u32
         };
-        let word = (fields & !0x7f) | OPCODES[(r as usize >> 8) % OPCODES.len()];
-        let Ok(inst) = decode_word(word) else {
+        // A quarter of the cases are compressed (16-bit) instructions.
+        let (word, len) = if r.is_multiple_of(4) {
+            let half = (fields >> 16) as u16;
+            if half & 0b11 == 0b11 {
+                continue;
+            }
+            (u32::from(half), 2)
+        } else {
+            (
+                (fields & !0x7f) | OPCODES[(r as usize >> 8) % OPCODES.len()],
+                4,
+            )
+        };
+        let decoded = if len == 2 {
+            decode_compressed(word as u16)
+        } else {
+            decode_word(word)
+        };
+        let Ok(inst) = decoded else {
             continue;
         };
 
@@ -260,7 +279,7 @@ fn matches_reference_model() {
             let target = DATA + rng.next() % (DATA_SIZE as u64 + 8);
             x[rs1.index() as usize] = target.wrapping_sub(offset as i64 as u64);
         }
-        let pc = CODE + (rng.next() % 1024) * 4;
+        let pc = CODE + (rng.next() % 2048) * 2;
 
         let mut mem_ref = FlatMemory::new(DATA, DATA_SIZE);
         for b in mem_ref.as_mut_slice() {
@@ -272,8 +291,8 @@ fn matches_reference_model() {
             regs.set(RegId(i as u16), u128::from(*v));
         }
 
-        let expected = reference(inst, pc, &mut x, &mut mem_ref);
-        let actual = lifted(word, pc, &mut regs, &mut mem_ir);
+        let expected = reference(inst, pc, len, &mut x, &mut mem_ref);
+        let actual = lifted(word, len, pc, &mut regs, &mut mem_ir);
 
         let ctx = || format!("{word:#010x} `{inst}` at {pc:#x}");
         assert_eq!(actual, expected, "outcome of {}", ctx());
@@ -288,9 +307,11 @@ fn matches_reference_model() {
         assert_eq!(mem_ir, mem_ref, "memory after {}", ctx());
 
         seen.insert(inst.mnemonic());
+        compressed += usize::from(len == 2);
         checked += 1;
     }
 
     // Every RV64I + Zifencei mnemonic was exercised.
     assert_eq!(seen.len(), 54, "mnemonics seen: {seen:?}");
+    assert!(compressed > cases / 8, "only {compressed} compressed cases");
 }

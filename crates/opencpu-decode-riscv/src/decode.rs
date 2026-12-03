@@ -3,6 +3,7 @@
 use core::fmt;
 
 use crate::Reg;
+use crate::compressed::decode_compressed;
 use crate::inst::{BranchOp, FenceSet, Inst, LoadOp, Op32Op, OpImm32Op, OpImmOp, OpOp, StoreOp};
 
 /// Why a byte sequence could not be decoded.
@@ -11,12 +12,14 @@ pub enum DecodeError {
     /// Fewer bytes are available than the instruction's length requires.
     /// Happens at the end of a buffer or of a mapped page.
     Truncated { needed: usize, available: usize },
-    /// A 16-bit compressed instruction (C extension), not supported yet.
+    /// A 16-bit compressed parcel given to [`decode_word`], which only takes
+    /// 32-bit instructions. Use [`decode`] or
+    /// [`decode_compressed`](crate::decode_compressed) for it.
     Compressed { half: u16 },
     /// A 48-bit or longer instruction encoding, which no ratified extension uses.
     UnsupportedLength { half: u16 },
-    /// A 32-bit word that is not a valid instruction in the supported ISA
-    /// (RV64I + Zifencei), or the all-zero 16-bit parcel (`word` = 0), which is
+    /// Not a valid instruction in the supported ISA (RV64IC + Zifencei). For
+    /// a 16-bit instruction, `word` holds the parcel; the all-zero parcel is
     /// illegal in every RISC-V configuration.
     Illegal { word: u32 },
 }
@@ -31,7 +34,7 @@ impl fmt::Display for DecodeError {
                 )
             }
             DecodeError::Compressed { half } => {
-                write!(f, "compressed instruction {half:#06x} is not supported")
+                write!(f, "{half:#06x} is a 16-bit instruction, not a 32-bit word")
             }
             DecodeError::UnsupportedLength { half } => {
                 write!(
@@ -72,7 +75,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Inst, usize), DecodeError> {
     };
     let half = u16::from_le_bytes([*b0, *b1]);
     match instruction_len(half) {
-        Some(2) => Err(compressed(half)),
+        Some(2) => decode_compressed(half).map(|inst| (inst, 2)),
         Some(_) => {
             let [b2, b3, ..] = rest else {
                 return Err(DecodeError::Truncated {
