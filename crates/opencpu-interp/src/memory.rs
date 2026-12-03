@@ -17,6 +17,19 @@ pub trait Memory {
     fn read(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), MemoryFault>;
     /// Writes `data` at `addr`.
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), MemoryFault>;
+
+    /// Reads a little-endian value of `size` bytes (1 to 8), zero-extended.
+    /// Implementations can override it with a faster path than [`read`](Memory::read).
+    fn load(&mut self, addr: u64, size: usize) -> Result<u64, MemoryFault> {
+        let mut buf = [0u8; 8];
+        self.read(addr, &mut buf[..size])?;
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    /// Writes the low `size` bytes (1 to 8) of `value`, little-endian.
+    fn store(&mut self, addr: u64, size: usize, value: u64) -> Result<(), MemoryFault> {
+        self.write(addr, &value.to_le_bytes()[..size])
+    }
 }
 
 /// One contiguous, readable and writable region of guest memory starting at
@@ -88,6 +101,14 @@ pub(crate) fn load(
     flags: MemFlags,
 ) -> Result<u128, MemoryFault> {
     let len = usize::from(ty.bytes().expect("load of an integer type"));
+    if len <= 8 {
+        let x = mem.load(addr, len)?;
+        return Ok(u128::from(if flags.endian == Endian::Big {
+            x.swap_bytes() >> (64 - 8 * len)
+        } else {
+            x
+        }));
+    }
     let mut buf = [0u8; 16];
     mem.read(addr, &mut buf[..len])?;
     if flags.endian == Endian::Big {
@@ -104,6 +125,15 @@ pub(crate) fn store(
     flags: MemFlags,
 ) -> Result<(), MemoryFault> {
     let len = usize::from(ty.bytes().expect("store of an integer type"));
+    if len <= 8 {
+        let x = value as u64;
+        let x = if flags.endian == Endian::Big {
+            x.swap_bytes() >> (64 - 8 * len)
+        } else {
+            x
+        };
+        return mem.store(addr, len, x);
+    }
     let mut buf = value.to_le_bytes();
     if flags.endian == Endian::Big {
         buf[..len].reverse();

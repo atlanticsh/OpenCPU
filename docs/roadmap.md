@@ -15,17 +15,17 @@ com a de um Linux de verdade (qemu-riscv64), como já fazemos.
 | Área | Estado |
 |---|---|
 | CPU | RV64GC completo (I, M, A, F, D, C, Zicsr, Zifencei). Decoder validado contra o `llvm-mc`; riscv-tests oficiais passando |
-| Execução | Interpretador da IR: ~12-15 M instruções/s, cerca de **40-90× mais lento que o qemu** (que tem JIT) |
+| Execução | Interpretador da IR: ~13-16 M instruções/s, **dezenas de vezes mais lento que o qemu** (que tem JIT): 40-90× antes do P1, cerca de 20% menos depois |
 | Binários | ELF estático, static-pie e **dinâmico** (`ld-musl` + `.so`) |
 | Processos | `fork`/`vfork`, `execve` (ELF e `#!`), `wait4`, grupos e sessões, escalonador round-robin |
 | Sinais | Handlers, máscaras, `sigsuspend`, `SA_RESTART`/`EINTR`, `SIGCHLD`, `SIGPIPE`, Ctrl-C no grupo em primeiro plano |
+| Memória | Áreas (VMAs) com permissões e páginas criadas no primeiro acesso, `mprotect`, `mremap`, `MAP_SHARED` com escrita no arquivo, `madvise`, `/proc/self/maps`, copy-on-write no `fork`, TLB de software |
 | Arquivos | Sistema de arquivos em memória (tar), pipes, `ppoll`, `/dev`, `/proc` mínimo, terminal com disciplina de linha |
 | Programas reais | BusyBox (applets e `sh` interativo), C com musl, **Python 3.14 do Alpine** (sqlite, zlib, ctypes, subprocess) |
 | Navegador | Wasm + Web Worker + terminal React rodando programas C interativos |
 
 Falta para "completo", em uma frase: **threads, E/S por eventos, rede,
-memória sob demanda, fidelidade fina de Linux, integração com o navegador e
-velocidade (JIT)**.
+fidelidade fina de Linux, integração com o navegador e velocidade (JIT)**.
 
 ## Decisões que moldam o roadmap
 
@@ -60,7 +60,7 @@ P = desempenho, I = imagens). Tamanho: **P** (dias), **M** (1-2 semanas),
 | # | Entrega | Destrava | Tam. |
 |---|---|---|---|
 | U1 | ✅ Linkagem dinâmica, `/proc` mínimo, `sysinfo`, `sched_getaffinity` | Python e quase todo pacote do Alpine | — |
-| U2 | **Memória sob demanda (VMAs)**: `mmap` só reserva; a página nasce no primeiro acesso. Permissões por página (`PROT_NONE`, só leitura, execução), `mprotect` real, `mremap`, `MAP_SHARED` gravando no arquivo, `madvise(DONTNEED)`, `/proc/self/maps` | Go e Java (reservam GBs de endereço), guard pages, programas que detectam W^X | M |
+| U2 | ✅ **Memória sob demanda (VMAs)**: `mmap` só reserva; a página nasce no primeiro acesso. Permissões por página (`PROT_NONE`, só leitura, execução), `mprotect` real, `mremap`, `MAP_SHARED` gravando no arquivo, `madvise(DONTNEED)`, `/proc/self/maps` | Go e Java (reservam GBs de endereço), guard pages, programas que detectam W^X | M |
 | U3 | **Threads**: `clone` com `CLONE_VM`/`CLONE_THREAD`/`CLONE_SETTLS`/`CLONE_CHILD_CLEARTID`, espaço de endereçamento compartilhado entre tarefas, `futex` (wait/wake/requeue, bitset, timeout), `set_tid_address`, `exit` de thread, `tgkill`, sinais por thread, `exit_group` matando todas | Ruby, Go, Java, Rust, Python com `threading`, OpenSSL/sqlite com threads, `make -j` | G |
 | U4 | **E/S por eventos e timers**: `epoll`, `eventfd`, `timerfd`, `signalfd`, `select`/`pselect6`, `poll` em todo tipo de fd, `alarm`/`setitimer`/`timer_create`, `O_NONBLOCK` coerente em tudo | Event loops (asyncio, libuv, Go netpoller, Ruby, PHP-FPM), `timeout`, `watch` | M |
 | U5 | **Sinais completos**: handlers para falhas (`SIGSEGV`/`SIGBUS`/`SIGFPE` com `si_addr`), `sigaltstack` real, `SA_ONSTACK`, `SA_SIGINFO` com `si_pid`/`si_status`, preempção por sinal (`SIGURG` do Go) | Go (nil pointer vira panic), JVM, programas que tratam falhas | M |
@@ -76,7 +76,7 @@ Sem isso o produto não é viável: Python leva ~8 s só para abrir.
 
 | # | Entrega | Ganho esperado | Tam. |
 |---|---|---|---|
-| P1 | Memória rápida: tabela de páginas plana (ou TLB de software) no lugar do `BTreeMap`, acessos alinhados sem cópia | 1,5-2× no interpretador | P |
+| P1 | ✅ Memória rápida: TLB de software na frente de uma tabela de páginas com hash rápido, loads e stores sem passar pelo caminho genérico; hash rápido no cache de blocos. **Medido:** 6-21% nos programas que só calculam (o custo agora está no interpretador, não na memória) e 2,4× no teste do Python (de 142 s para 60 s, por não copiar arquivos inteiros a cada `mmap`) | 1,5-2× no interpretador | P |
 | P2 | Encadeamento de blocos e cache de tradução por página, invalidação fina (SMC, `munmap`, `mprotect`) | Menos despachos; base para o JIT | M |
 | P3 | Otimizações da IR (`opencpu-opt`): propagação de constantes, eliminação de código morto, flags de FP só quando lidas, fusão de extensões 32 bits | 1,5-3× | M |
 | P4 | **JIT para Wasm** (`opencpu-backend-wasm`, fase C): blocos quentes viram módulos Wasm instanciados em tempo de execução, regiões maiores (traces) depois | 10-30×: meta de ficar a 2-5× do qemu | G |

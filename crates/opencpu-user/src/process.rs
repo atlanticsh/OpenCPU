@@ -11,8 +11,9 @@
 //! The whole system ends when the first process exits; its exit is what
 //! [`Process::run`] and [`Process::step`] report.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt;
+use std::rc::Rc;
 
 use opencpu_decode_riscv::Reg;
 use opencpu_interp::{BlockExit, InterpError, Interpreter, Memory, RegFile};
@@ -23,8 +24,9 @@ use crate::elf::{self, LoadError, LoadedElf};
 use crate::errno::*;
 use crate::fd::FdTable;
 use crate::fs::{Fs, Ino, NodeKind, ROOT};
+use crate::hash::U64Map;
 use crate::host::Host;
-use crate::memory::{GuestMemory, PAGE_SIZE};
+use crate::memory::{Backing, GuestMemory, PAGE_SIZE, Prot};
 use crate::signal::{self, Delivery, Sigaction, Signals, UNBLOCKABLE};
 use crate::syscall::{self, BlockReason, SyscallResult};
 use crate::tty::Tty;
@@ -176,11 +178,10 @@ struct Task {
     pc: u64,
     brk_start: u64,
     brk: u64,
-    mmap_next: u64,
     fds: FdTable,
     cwd: Ino,
     umask: u32,
-    cache: HashMap<u64, Block>,
+    cache: U64Map<Block>,
     pid: Pid,
     exe: Vec<u8>,
     ppid: Pid,
@@ -202,11 +203,10 @@ pub struct Process {
     pub(crate) pc: u64,
     pub(crate) brk_start: u64,
     pub(crate) brk: u64,
-    pub(crate) mmap_next: u64,
     pub(crate) fds: FdTable,
     pub(crate) cwd: Ino,
     pub(crate) umask: u32,
-    cache: HashMap<u64, Block>,
+    cache: U64Map<Block>,
     pub(crate) pid: Pid,
     /// The running program's path (`/proc/self/exe`).
     pub(crate) exe: Vec<u8>,
@@ -260,7 +260,8 @@ impl Process {
         envp: &[&[u8]],
         random: [u8; 16],
     ) -> Result<Process, LoadError> {
-        let image = load_image(&fs, cwd, elf, argv, envp, random)?;
+        let exe = absolute(&fs, cwd, argv.first().copied().unwrap_or(b""));
+        let image = load_image(&fs, cwd, elf, &exe, argv, envp, random)?;
         let pid = FIRST_PID;
         Ok(Process {
             mem: image.mem,
@@ -268,13 +269,12 @@ impl Process {
             pc: image.entry,
             brk_start: image.end,
             brk: image.end,
-            mmap_next: MMAP_TOP,
             fds: FdTable::standard(),
             cwd,
             umask: 0o022,
-            cache: HashMap::new(),
+            cache: U64Map::default(),
             pid,
-            exe: absolute(&fs, cwd, argv.first().copied().unwrap_or(b"")),
+            exe,
             ppid: 1,
             pgid: pid,
             sid: pid,
@@ -330,7 +330,8 @@ impl Process {
             if let Some(exit) = self.system_exit {
                 return Ok(StepStatus::Exited(exit));
             }
-            let candidates = self.count_tasks(|t| matches!(t, State::Running | State::Blocked(BlockReason::Retry)))
+            let candidates = self
+                .count_tasks(|t| matches!(t, State::Running | State::Blocked(BlockReason::Retry)))
                 + self.signalled_waiters();
             if candidates == 0 || idle > candidates {
                 // Nobody can make progress until input arrives or a timer
@@ -439,7 +440,11 @@ impl Process {
             *state == State::Blocked(BlockReason::HostInput) && sig.next_deliverable().is_some()
         };
         usize::from(has(&self.state, &self.sig))
-            + self.others.values().filter(|t| has(&t.state, &t.sig)).count()
+            + self
+                .others
+                .values()
+                .filter(|t| has(&t.state, &t.sig))
+                .count()
     }
 
     /// Whether the running process can run now.
@@ -464,7 +469,9 @@ impl Process {
             match self.state {
                 State::Running => {}
                 State::Blocked(BlockReason::Retry) => self.state = State::Running,
-                State::Blocked(BlockReason::HostInput) | State::Vfork(_) | State::Zombie(_) => break,
+                State::Blocked(BlockReason::HostInput) | State::Vfork(_) | State::Zombie(_) => {
+                    break;
+                }
             }
             self.run_block(host)?;
             *budget -= 1;
@@ -507,7 +514,6 @@ impl Process {
             pc,
             brk_start,
             brk,
-            mmap_next,
             fds,
             cwd,
             umask,
@@ -734,6 +740,7 @@ impl Process {
         let pid = self.pid;
         // Closing the descriptors gives pipe readers their end of file.
         self.fds = FdTable::default();
+        self.sync_shared_mappings();
         self.mem = GuestMemory::new();
         self.cache.clear();
         self.state = State::Zombie(exit);
@@ -755,12 +762,26 @@ impl Process {
         }
     }
 
+    /// Writes the running process's shared file mappings back to their
+    /// files (before its address space goes away).
+    fn sync_shared_mappings(&mut self) {
+        let writebacks = self.mem.dirty_shared(None);
+        crate::mm::write_back(self, writebacks);
+    }
+
     /// `clone(flags, stack, parent_tid, tls, child_tid)`: `fork` and
     /// `vfork` (threads are not supported). The child gets a copy of the
     /// memory, even with `CLONE_VM`: a `vfork` parent waits until the child
     /// calls `execve` or exits, so it never sees the difference unless the
     /// child writes to memory first, which programs avoid.
-    pub(crate) fn sys_clone(&mut self, flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64 {
+    pub(crate) fn sys_clone(
+        &mut self,
+        flags: u64,
+        stack: u64,
+        ptid: u64,
+        tls: u64,
+        ctid: u64,
+    ) -> i64 {
         const CLONE_VFORK: u64 = 0x4000;
         const CLONE_THREAD: u64 = 0x1_0000;
         const CLONE_SETTLS: u64 = 0x8_0000;
@@ -777,7 +798,6 @@ impl Process {
             pc: self.pc,
             brk_start: self.brk_start,
             brk: self.brk,
-            mmap_next: self.mmap_next,
             fds: self.fds.clone(),
             cwd: self.cwd,
             umask: self.umask,
@@ -820,7 +840,13 @@ impl Process {
     }
 
     /// `wait4(pid, status, options, rusage)`.
-    pub(crate) fn sys_wait4(&mut self, pid: i64, status: u64, options: u64, rusage: u64) -> SyscallResult {
+    pub(crate) fn sys_wait4(
+        &mut self,
+        pid: i64,
+        status: u64,
+        options: u64,
+        rusage: u64,
+    ) -> SyscallResult {
         const WNOHANG: u64 = 1;
         let me = self.pid;
         let pgid = self.pgid;
@@ -846,7 +872,12 @@ impl Process {
             children.iter().find(|(_, s)| matches!(s, State::Zombie(_)))
         {
             self.others.remove(&child);
-            if status != 0 && self.mem.write(status, &exit.wait_status().to_le_bytes()).is_err() {
+            if status != 0
+                && self
+                    .mem
+                    .write(status, &exit.wait_status().to_le_bytes())
+                    .is_err()
+            {
                 return SyscallResult::Return(EFAULT);
             }
             if rusage != 0 {
@@ -862,9 +893,18 @@ impl Process {
 
     /// `execve(path, argv, envp)`: replaces the running program. Supports
     /// ELF executables (static or dynamic) and `#!` scripts.
-    pub(crate) fn sys_execve(&mut self, host: &mut dyn Host, path: u64, argv: u64, envp: u64) -> SyscallResult {
+    pub(crate) fn sys_execve(
+        &mut self,
+        host: &mut dyn Host,
+        path: u64,
+        argv: u64,
+        envp: u64,
+    ) -> SyscallResult {
         let r = (|| {
-            let path = self.mem.read_cstr(path, crate::fs::PATH_MAX).map_err(|_| EFAULT)?;
+            let path = self
+                .mem
+                .read_cstr(path, crate::fs::PATH_MAX)
+                .map_err(|_| EFAULT)?;
             let mut argv = self.read_string_array(argv)?;
             let envp = self.read_string_array(envp)?;
             let mut path = path;
@@ -874,7 +914,10 @@ impl Process {
                 if !program.starts_with(b"#!") {
                     break;
                 }
-                let line_end = program.iter().position(|&c| c == b'\n').unwrap_or(program.len());
+                let line_end = program
+                    .iter()
+                    .position(|&c| c == b'\n')
+                    .unwrap_or(program.len());
                 let line = String::from_utf8_lossy(&program[2..line_end.min(256)]).into_owned();
                 let mut words = line.split_ascii_whitespace();
                 let interp = words.next().ok_or(ENOEXEC)?.as_bytes().to_vec();
@@ -893,21 +936,30 @@ impl Process {
             host.random(&mut random);
             let argv_refs: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
             let envp_refs: Vec<&[u8]> = envp.iter().map(Vec::as_slice).collect();
-            let image = load_image(&self.fs, self.cwd, &program, &argv_refs, &envp_refs, random)
-                .map_err(|e| if matches!(e, LoadError::Interpreter(_)) { ENOENT } else { ENOEXEC })?;
-            Ok((image, path))
+            let exe = absolute(&self.fs, self.cwd, &path);
+            let image = load_image(
+                &self.fs, self.cwd, &program, &exe, &argv_refs, &envp_refs, random,
+            )
+            .map_err(|e| {
+                if matches!(e, LoadError::Interpreter(_)) {
+                    ENOENT
+                } else {
+                    ENOEXEC
+                }
+            })?;
+            Ok((image, exe))
         })();
-        let (image, path) = match r {
+        let (image, exe) = match r {
             Ok(r) => r,
             Err(e) => return SyscallResult::Return(e),
         };
-        self.exe = absolute(&self.fs, self.cwd, &path);
+        self.exe = exe;
+        self.sync_shared_mappings();
         self.mem = image.mem;
         self.regs = image.regs;
         self.pc = image.entry;
         self.brk_start = image.end;
         self.brk = image.end;
-        self.mmap_next = MMAP_TOP;
         self.cache.clear();
         for fd in self.fds.open_fds() {
             if self.fds.cloexec(fd) == Some(true) {
@@ -925,7 +977,7 @@ impl Process {
     }
 
     /// The contents of an executable file at `path`.
-    fn executable(&self, path: &[u8]) -> Result<Vec<u8>, i64> {
+    fn executable(&self, path: &[u8]) -> Result<Rc<Vec<u8>>, i64> {
         if path.is_empty() {
             return Err(ENOENT);
         }
@@ -1048,14 +1100,20 @@ impl Process {
 
     /// `nanosleep`/`clock_nanosleep`: waits until `deadline` (monotonic
     /// nanoseconds, computed by the caller on the first try).
-    pub(crate) fn sys_sleep(&mut self, host: &mut dyn Host, duration: i128, absolute: bool) -> SyscallResult {
+    pub(crate) fn sys_sleep(
+        &mut self,
+        host: &mut dyn Host,
+        duration: i128,
+        absolute: bool,
+    ) -> SyscallResult {
         let Some((sec, nsec)) = host.clock(1) else {
             return SyscallResult::Return(0);
         };
         let now = i128::from(sec) * 1_000_000_000 + i128::from(nsec);
-        let deadline = *self
-            .sleep_until
-            .get_or_insert(if absolute { duration } else { now + duration });
+        let deadline =
+            *self
+                .sleep_until
+                .get_or_insert(if absolute { duration } else { now + duration });
         if now >= deadline {
             self.sleep_until = None;
             SyscallResult::Return(0)
@@ -1097,12 +1155,13 @@ fn load_image(
     fs: &Fs,
     cwd: Ino,
     elf: &[u8],
+    exe: &[u8],
     argv: &[&[u8]],
     envp: &[&[u8]],
     random: [u8; 16],
 ) -> Result<Image, LoadError> {
     let mut mem = GuestMemory::new();
-    let loaded = elf::load(elf, &mut mem)?;
+    let loaded = elf::load_at(elf, &mut mem, elf::PIE_BASE, Rc::from(exe))?;
     let mut start = loaded.entry;
     let mut interp_base = 0;
     if let Some(path) = &loaded.interp {
@@ -1111,18 +1170,38 @@ fn load_image(
         let NodeKind::File(data) = &fs.node(ino).kind else {
             return Err(missing());
         };
-        let interp = elf::load_at(data, &mut mem, elf::INTERP_BASE).map_err(|_| missing())?;
+        let name = Rc::from(fs.path_of_node(ino));
+        let interp = elf::load_at(data, &mut mem, elf::INTERP_BASE, name).map_err(|_| missing())?;
         if interp.interp.is_some() {
             return Err(missing());
         }
         start = interp.entry;
         interp_base = interp.base;
     }
-    mem.map(STACK_TOP - STACK_SIZE, STACK_SIZE);
-    mem.map(SIGRETURN_TRAMPOLINE, PAGE_SIZE);
+    let anon = Backing::Anonymous;
+    mem.map_area(
+        STACK_TOP - STACK_SIZE,
+        STACK_TOP,
+        Prot::RW,
+        false,
+        anon.clone(),
+        Rc::from(&b"[stack]"[..]),
+    );
+    let trampoline_end = SIGRETURN_TRAMPOLINE + PAGE_SIZE;
+    mem.map_area(
+        SIGRETURN_TRAMPOLINE,
+        trampoline_end,
+        Prot::RX,
+        false,
+        anon,
+        Rc::from(&b"[vdso]"[..]),
+    );
     // li a7, 139 (rt_sigreturn); ecall
-    mem.write(SIGRETURN_TRAMPOLINE, &[0x93, 0x08, 0xb0, 0x08, 0x73, 0x00, 0x00, 0x00])
-        .expect("just mapped");
+    mem.poke(
+        SIGRETURN_TRAMPOLINE,
+        &[0x93, 0x08, 0xb0, 0x08, 0x73, 0x00, 0x00, 0x00],
+    )
+    .expect("just mapped");
     let sp = build_stack(&mut mem, &loaded, interp_base, argv, envp, random);
     let mut regs = RegFile::new(&REGS);
     regs.set(reg_id(Reg::SP), u128::from(sp));

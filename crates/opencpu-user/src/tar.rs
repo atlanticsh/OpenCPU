@@ -218,8 +218,13 @@ impl Fs {
                     if existing.is_some() {
                         let _ = self.unlink(dir, base, false);
                     }
-                    self.create(dir, base, NodeKind::File(data.to_vec()), perm)
-                        .or_else(|_| err("cannot create file"))?
+                    self.create(
+                        dir,
+                        base,
+                        NodeKind::File(std::rc::Rc::new(data.to_vec())),
+                        perm,
+                    )
+                    .or_else(|_| err("cannot create file"))?
                 }
                 _ => continue, // devices, FIFOs
             };
