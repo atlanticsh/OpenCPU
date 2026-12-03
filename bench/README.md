@@ -40,8 +40,7 @@ OpenCPU interpreter (no JIT yet). Median of 3 runs. Outputs were identical.
 | busybox true | — | 0.007 s | 0.028 s | 4.2× |
 | sha256sum 4 MB | — | 0.157 s | 23.764 s | 151.7× |
 | sort 50k lines | — | 0.888 s | 47.575 s | 53.6× |
-
-(The `awk` row was still running when this table was recorded.)
+| awk float loop | — | 1.535 s | 106.515 s | 69.4× |
 
 ### Reading the numbers
 
