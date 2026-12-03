@@ -3,7 +3,7 @@
 User mode for [OpenCPU](https://github.com/atlanticsh/OpenCPU): runs a Linux
 RISC-V program as a guest process.
 
-`Process` loads a static RV64 ELF executable, builds the initial stack
+`Process` loads an RV64 ELF executable (static, or dynamically linked with its loader), builds the initial stack
 (`argv`, `envp`, auxiliary vector) the way Linux does, and runs it block by
 block through the lifter and the IR interpreter. System calls are answered
 here instead of by a Linux kernel; the outside world (terminal, clock,
@@ -12,7 +12,7 @@ implements with the real terminal and a browser can implement with a
 terminal widget.
 
 - Guest memory: 4 KiB pages mapped on demand; `brk` and anonymous `mmap`.
-- System calls: what static C programs need to start, print and exit
+- System calls: what C programs need to start, print and exit
   (`write`, `writev`, `read`, `ioctl`, `mmap`, `brk`, `clock_gettime`,
   `uname`, `getrandom`, `exit_group`…). Unknown ones return `-ENOSYS`.
 - A terminal line discipline, like the kernel's: canonical mode with line
@@ -26,7 +26,7 @@ terminal widget.
   `p`/`v` variants, `lseek`, `getdents64`, `stat`/`statx`, `mkdirat`,
   `unlinkat`, `renameat2`, `linkat`, `symlinkat`, `readlinkat`, `chdir`,
   `getcwd`, `fchmodat`, `utimensat`, `ftruncate`, file-backed `mmap`…
-- Processes: `fork`/`vfork` (`clone`), `execve` (static ELFs and `#!`
+- Processes: `fork`/`vfork` (`clone`), `execve` (ELF executables and `#!`
   scripts), `exit`, `wait4`, `kill`, process groups and sessions, with the
   terminal's foreground group getting Ctrl-C. A round-robin scheduler runs
   them in turn, each with its own memory, registers, descriptors and
@@ -41,11 +41,17 @@ terminal widget.
   timer) is retried later. When every process waits, `step` returns
   `StepStatus::Blocked` and the host waits for input or until
   `Process::timer_deadline` (how the browser waits for the keyboard).
-- Static and static-pie executables (PIEs are loaded at a fixed base).
+- Static, static-pie and dynamically linked executables: the loader the
+  program names (`PT_INTERP`, musl's `ld-musl-riscv64.so.1`) is mapped
+  from the file system and loads the shared libraries itself through
+  `openat` and file-backed `mmap`. PIEs and the loader go at fixed bases.
+- A minimal `/proc`: `cpuinfo`, `meminfo`, `version`, and `readlink` of
+  `/proc/self/exe` and `/proc/self/fd/N`; `sysinfo`,
+  `sched_getaffinity`.
 - Faults end the process with the signal Linux would send (`SIGSEGV`,
   `SIGILL`, `SIGBUS`, `SIGTRAP`).
 
-Not yet: dynamically linked programs, threads, job control stops
+Not yet: threads, job control stops
 (`SIGTSTP`), handlers for faults (`SIGSEGV` always kills); no permission
 checks (one user owns every file).
 
@@ -70,3 +76,10 @@ shell.
 BusyBox is GPL-licensed and not committed: `tests/busybox/fetch.sh DIR`
 downloads Alpine's static build, and `OPENCPU_BUSYBOX=DIR/busybox` enables
 the test.
+
+`tests/python.rs` runs Alpine's dynamically linked `python3` (musl's
+dynamic loader, libpython, sqlite, zlib, libffi through `ctypes`) against
+qemu's output. `tests/python/fetch.sh DIR` downloads it into
+`DIR/python.tar`; `OPENCPU_PYTHON=DIR/python.tar cargo test --release
+--test python` runs it (about a minute: starting Python takes ~100 million
+guest instructions in the interpreter).

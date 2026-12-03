@@ -1,6 +1,7 @@
 //! OpenCPU user mode: runs a Linux RISC-V program as a guest process.
 //!
-//! [`Process`] loads a static RV64 ELF executable, builds its initial stack
+//! [`Process`] loads an RV64 ELF executable (static, or dynamically linked
+//! with its loader from the file system), builds its initial stack
 //! (`argv`, `envp`, auxiliary vector) the way Linux does, and runs it block by
 //! block through the lifter and the IR interpreter. When the program makes a
 //! system call, this crate answers it in place of a Linux kernel, reaching the
@@ -33,8 +34,7 @@
 //!
 //! Programs can start others (`fork`, `vfork`, `execve`, `wait4`), talk
 //! through pipes and handle signals; a round-robin scheduler runs them in
-//! turn. Not yet: dynamically linked programs, threads and job control
-//! stops.
+//! turn. Not yet: threads and job control stops.
 
 #![forbid(unsafe_code)]
 

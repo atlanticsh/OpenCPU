@@ -92,6 +92,7 @@ pub(crate) mod nr {
     pub const NANOSLEEP: u64 = 101;
     pub const CLOCK_NANOSLEEP: u64 = 115;
     pub const CLOCK_GETTIME: u64 = 113;
+    pub const SCHED_GETAFFINITY: u64 = 123;
     pub const SCHED_YIELD: u64 = 124;
     pub const KILL: u64 = 129;
     pub const TKILL: u64 = 130;
@@ -107,6 +108,7 @@ pub(crate) mod nr {
     pub const GETSID: u64 = 156;
     pub const SETSID: u64 = 157;
     pub const UNAME: u64 = 160;
+    pub const SYSINFO: u64 = 179;
     pub const GETRUSAGE: u64 = 165;
     pub const UMASK: u64 = 166;
     pub const GETPID: u64 = 172;
@@ -216,6 +218,27 @@ pub(crate) fn dispatch(
             None => EINVAL,
         },
         nr::UNAME => write_or_fault(p, a[0], &utsname(), 0),
+        nr::SCHED_GETAFFINITY => {
+            // One CPU: bit 0 of an 8-byte mask.
+            if a[1] < 8 {
+                EINVAL
+            } else {
+                write_or_fault(p, a[2], &1u64.to_le_bytes(), 8)
+            }
+        }
+        nr::SYSINFO => {
+            // struct sysinfo: uptime, loads[3], totalram, freeram, sharedram,
+            // bufferram, totalswap, freeswap, procs (u16), totalhigh,
+            // freehigh, mem_unit (u32). Matches /proc/meminfo.
+            let mut info = [0u8; 112];
+            let uptime = host.clock(1).map_or(0, |(sec, _)| sec);
+            info[0..8].copy_from_slice(&uptime.to_le_bytes());
+            info[32..40].copy_from_slice(&(2u64 << 30).to_le_bytes());
+            info[40..48].copy_from_slice(&(1u64 << 30).to_le_bytes());
+            info[80..82].copy_from_slice(&(p.process_count() as u16).to_le_bytes());
+            info[104..108].copy_from_slice(&1u32.to_le_bytes());
+            write_or_fault(p, a[0], &info, 0)
+        }
         nr::BRK => brk(p, a[0]) as i64,
         nr::MMAP => mmap(p, a[0], a[1], a[3], a[4] as i32, a[5]),
         nr::MUNMAP => {

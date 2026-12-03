@@ -853,6 +853,15 @@ fn linkat(p: &mut Process, olddirfd: i32, old: u64, newdirfd: i32, new: u64, fla
 }
 
 fn readlinkat(p: &mut Process, dirfd: i32, path: u64, buf: u64, size: u64) -> i64 {
+    if size == 0 {
+        return EINVAL;
+    }
+    if let Ok(name) = p.mem.read_cstr(path, PATH_MAX)
+        && let Some(target) = proc_link(p, &name)
+    {
+        let n = target.len().min(size as usize);
+        return write_or_fault(p, buf, &target[..n], n as i64);
+    }
     let ino = match lookup_at(p, dirfd, path, AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) {
         Ok(Some(ino)) => ino,
         Ok(None) => return EINVAL,
@@ -867,6 +876,28 @@ fn readlinkat(p: &mut Process, dirfd: i32, path: u64, buf: u64, size: u64) -> i6
     let n = target.len().min(size as usize);
     let target = target[..n].to_vec();
     write_or_fault(p, buf, &target, n as i64)
+}
+
+/// The links of `/proc/self` (or `/proc/PID` of the caller): `exe` and
+/// `fd/N`.
+fn proc_link(p: &Process, path: &[u8]) -> Option<Vec<u8>> {
+    let rest = path.strip_prefix(b"/proc/")?;
+    let slash = rest.iter().position(|&c| c == b'/')?;
+    let (who, what) = (&rest[..slash], &rest[slash + 1..]);
+    if who != b"self" && who != p.pid.to_string().as_bytes() {
+        return None;
+    }
+    if what == b"exe" {
+        return Some(p.exe.clone());
+    }
+    let fd: i32 = std::str::from_utf8(what.strip_prefix(b"fd/")?).ok()?.parse().ok()?;
+    let description = p.fds.get(fd)?;
+    let target = description.borrow().target.clone();
+    Some(match target {
+        Target::Node(ino) => p.fs.path_of_node(ino),
+        Target::Host(n) => format!("/dev/pts/{n}").into_bytes(),
+        Target::Pipe(end) => format!("pipe:[{}]", std::rc::Rc::as_ptr(&end.buffer) as usize % 100_000).into_bytes(),
+    })
 }
 
 fn set_perm(p: &mut Process, ino: Ino, mode: u32) {

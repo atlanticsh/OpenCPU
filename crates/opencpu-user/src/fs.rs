@@ -167,7 +167,9 @@ impl Fs {
     }
 
     /// The minimal tree every process gets: `/dev` with `null`, `zero`,
-    /// `random`, `urandom` and `tty`, a world-writable `/tmp`, and `/home`.
+    /// `random`, `urandom` and `tty`, a world-writable `/tmp`, `/home`, and
+    /// `/proc` with `cpuinfo`, `meminfo` and `version` (`/proc/self/exe`
+    /// and `/proc/self/fd/N` are answered by `readlink`).
     pub fn new() -> Fs {
         let mut fs = Fs::empty();
         let dev = fs.mkdir(ROOT, b"dev", 0o755).expect("fresh tree");
@@ -183,6 +185,16 @@ impl Fs {
         }
         fs.mkdir(ROOT, b"tmp", 0o1777).expect("fresh tree");
         fs.mkdir(ROOT, b"home", 0o755).expect("fresh tree");
+        let proc = fs.mkdir(ROOT, b"proc", 0o555).expect("fresh tree");
+        for (name, text) in [
+            (&b"cpuinfo"[..], &b"processor\t: 0\nhart\t\t: 0\nisa\t\t: rv64imafdc_zicsr_zifencei\nmmu\t\t: sv39\nuarch\t\t: opencpu\n\n"[..]),
+            (b"meminfo", b"MemTotal:        2097152 kB\nMemFree:         1048576 kB\nMemAvailable:    1048576 kB\nBuffers:               0 kB\nCached:                0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n"),
+            (b"version", b"Linux version 6.6.0 (opencpu) #1 OpenCPU\n"),
+        ] {
+            fs.create(proc, name, NodeKind::File(text.to_vec()), 0o444)
+                .expect("fresh tree");
+        }
+        fs.mkdir(proc, b"self", 0o555).expect("fresh tree");
         fs
     }
 
@@ -462,6 +474,33 @@ impl Fs {
             return Err(EEXIST); // the root
         }
         Ok((dir, name.to_vec()))
+    }
+
+    /// An absolute path of inode `ino`; for a file, the tree is searched
+    /// (with hard links, any one of its names).
+    pub fn path_of_node(&self, ino: Ino) -> Vec<u8> {
+        if self.node(ino).is_dir() {
+            return self.path_of(ino);
+        }
+        // Files do not know their directory: search the tree.
+        let mut dirs = vec![ROOT];
+        while let Some(dir) = dirs.pop() {
+            let Ok(entries) = self.entries(dir) else { continue };
+            for (name, &child) in entries.iter() {
+                if child == ino {
+                    let mut path = self.path_of(dir);
+                    if path != b"/" {
+                        path.push(b'/');
+                    }
+                    path.extend_from_slice(name);
+                    return path;
+                }
+                if self.node(child).is_dir() && name != b"." && name != b".." {
+                    dirs.push(child);
+                }
+            }
+        }
+        b"(deleted)".to_vec()
     }
 
     /// The absolute path of directory `dir`.
