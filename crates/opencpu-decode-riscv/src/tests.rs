@@ -145,10 +145,10 @@ fn reserved_fence_fields_are_ignored() {
 }
 
 #[test]
-fn reports_compressed_and_long_encodings() {
-    // c.addi a0, 1
+fn reports_compressed_parcels_and_long_encodings() {
+    // c.addi a0, 1 is not a 32-bit word.
     assert_eq!(
-        decode(&[0x05, 0x05]),
+        decode_word(0x0505),
         Err(DecodeError::Compressed { half: 0x0505 })
     );
     // Low bits 11111: 48-bit or longer.
@@ -189,11 +189,8 @@ fn reports_truncation() {
             available: 3
         })
     );
-    // A compressed parcel is recognized from two bytes alone.
-    assert_eq!(
-        decode(&[0x05, 0x05]),
-        Err(DecodeError::Compressed { half: 0x0505 })
-    );
+    // A compressed instruction needs two bytes alone.
+    assert_eq!(decode(&[0x05, 0x05]).map(|(_, len)| len), Ok(2));
 }
 
 #[test]
@@ -264,4 +261,58 @@ fn registers() {
     assert_eq!(Reg::T6.index(), 31);
     assert!(Reg::ZERO.is_zero());
     assert_eq!(Reg::new(32), None);
+}
+
+/// Compressed encodings from `llvm-mc -mattr=+c -show-encoding`, and the
+/// base instruction each one expands to.
+const COMPRESSED_REFERENCE: &[([u8; 2], &str)] = &[
+    ([0x2e, 0x85], "add a0, zero, a1"),   // c.mv a0, a1
+    ([0x2e, 0x95], "add a0, a0, a1"),     // c.add a0, a1
+    ([0x15, 0x45], "addi a0, zero, 5"),   // c.li a0, 5
+    ([0x05, 0x05], "addi a0, a0, 1"),     // c.addi a0, 1
+    ([0x01, 0x00], "addi zero, zero, 0"), // c.nop
+    ([0x82, 0x80], "jalr zero, 0(ra)"),   // c.jr ra
+    ([0x02, 0x95], "jalr ra, 0(a0)"),     // c.jalr a0
+    ([0x01, 0xa8], "jal zero, 16"),       // c.j 16
+    ([0x01, 0xc5], "beq a0, zero, 8"),    // c.beqz a0, 8
+    ([0x01, 0x25], "addiw a0, a0, 0"),    // c.addiw a0, 0
+    ([0x05, 0x61], "addi sp, sp, 32"),    // c.addi16sp sp, 32
+    ([0x28, 0x00], "addi a0, sp, 8"),     // c.addi4spn a0, sp, 8
+    ([0x05, 0x65], "lui a0, 1"),          // c.lui a0, 1
+    ([0xa2, 0x60], "ld ra, 8(sp)"),       // c.ldsp ra, 8(sp)
+    ([0x05, 0x8c], "sub s0, s0, s1"),     // c.sub s0, s1
+    ([0x02, 0x90], "ebreak"),             // c.ebreak
+    ([0x0e, 0x05], "slli a0, a0, 3"),     // c.slli a0, 3
+];
+
+#[test]
+fn expands_compressed_instructions() {
+    for (bytes, text) in COMPRESSED_REFERENCE {
+        let (inst, len) = decode(bytes).unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert_eq!(len, 2, "{text}");
+        assert_eq!(inst.to_string(), *text, "{bytes:02x?}");
+    }
+}
+
+#[test]
+fn rejects_reserved_compressed_encodings() {
+    let reserved = [
+        0x0000, // all zeros (c.addi4spn with zero immediate)
+        0x6101, // c.addi16sp with zero immediate
+        0x6501, // c.lui a0 with zero immediate
+        0x2001, // c.addiw with rd = x0
+        0x4002, // c.lwsp with rd = x0
+        0x6002, // c.ldsp with rd = x0
+        0x8002, // c.jr with rs1 = x0
+        0x9c41, // c.subw-space funct2 10 (reserved; Zcb c.mul)
+        0x8000, // quadrant 0 funct3 100 (reserved)
+        0x2000, // c.fld (D not supported)
+    ];
+    for half in reserved {
+        assert_eq!(
+            decode_compressed(half),
+            Err(DecodeError::Illegal { word: half.into() }),
+            "{half:#06x}"
+        );
+    }
 }

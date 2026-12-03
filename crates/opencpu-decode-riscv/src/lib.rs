@@ -4,9 +4,13 @@
 //! It only describes *what* an instruction is, not what it does: the semantics
 //! live in the lifter (`opencpu-lift-riscv`).
 //!
-//! Supported ISA: **RV64I** and **Zifencei** (`fence.i`). Compressed
-//! instructions (C) are reported as [`DecodeError::Compressed`]; other
+//! Supported ISA: **RV64I**, **C** (compressed 16-bit instructions, except the
+//! floating-point loads and stores) and **Zifencei** (`fence.i`). Other
 //! extensions decode as [`DecodeError::Illegal`].
+//!
+//! Compressed instructions decode to the base instruction they expand to,
+//! with length 2: `c.addi a0, 1` is `Inst::OpImm { op: Addi, .. }`, and
+//! displays as `addi a0, a0, 1`.
 //!
 //! ```
 //! use opencpu_decode_riscv::{decode, Inst, OpImmOp, Reg};
@@ -23,11 +27,13 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+mod compressed;
 mod decode;
 mod display;
 mod inst;
 mod reg;
 
+pub use compressed::decode_compressed;
 pub use decode::{DecodeError, decode, decode_word, instruction_len};
 pub use inst::{BranchOp, FenceSet, Inst, LoadOp, Op32Op, OpImm32Op, OpImmOp, OpOp, StoreOp};
 pub use reg::Reg;
