@@ -1,0 +1,19 @@
+[package]
+name = "opencpu-cli"
+description = "Command-line tool to run RISC-V Linux programs with OpenCPU."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# Not published until the CLI's name and scope are settled.
+publish = false
+
+[[bin]]
+name = "opencpu"
+path = "src/main.rs"
+
+[dependencies]
+opencpu-user.workspace = true

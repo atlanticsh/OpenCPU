@@ -1,0 +1,21 @@
+[package]
+name = "opencpu-wasm"
+description = "JavaScript bindings to run RISC-V Linux programs with OpenCPU in the browser."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# Not published until the JavaScript API settles.
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+opencpu-user.workspace = true
+# Pinned to the wasm-bindgen CLI that builds the package.
+wasm-bindgen = "=0.2.128"
+js-sys = "0.3"

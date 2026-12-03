@@ -1,0 +1,21 @@
+# opencpu-user test programs
+
+Static RV64 Linux executables run by `tests/run.rs`, with the stdout
+(`.out`), stderr (`.err`) and exit status (`.status`) they produce under
+qemu-riscv64. `build.sh` rebuilds them.
+
+- `args.s`: prints its arguments and `AT_PAGESZ`, to check the initial stack.
+- `illegal.s`: an unsupported instruction, which must end in `SIGILL`.
+- `hello.c`: C with musl's stdio, `malloc`, string functions and 64-bit
+  arithmetic.
+
+## Third-party code in `hello.elf`
+
+`hello.elf` is statically linked with:
+
+- **musl libc** 1.2.6 (Alpine package `musl-dev` 1.2.6-r3), MIT license:
+  Copyright © 2005-2020 Rich Felker, et al. See
+  <https://git.musl-libc.org/cgit/musl/tree/COPYRIGHT>.
+- **LLVM compiler-rt builtins** 22.1.3 (Alpine package `compiler-rt`
+  22.1.3-r0), Apache License 2.0 with LLVM Exceptions. See
+  <https://github.com/llvm/llvm-project/blob/main/compiler-rt/LICENSE.TXT>.

@@ -31,10 +31,29 @@ runtimes for playgrounds, teaching and sandboxes, ship under their own names.
 | `opencpu-runtime` | Dispatcher, translation cache, guest memory interface (shared by both modes) |
 | `opencpu-user` | User mode: ELF loader, Linux syscall layer, process snapshots |
 | `opencpu-system` | System mode: privileged CPU, soft-MMU, devices, full-machine snapshots |
+| `opencpu-cli` | The `opencpu` command-line tool (not published) |
+| `opencpu-wasm` | JavaScript bindings for the browser (not published) |
 
 ## Status
 
-Early design. The crates are empty placeholders. See:
+Early development. The RISC-V path works end to end: RV64IMAC user-mode
+programs run through the decoder, lifter, IR and interpreter, and the
+official riscv-tests suites `rv64ui`, `rv64um`, `rv64ua` and `rv64uc` pass.
+The Wasm and Cranelift backends are not written yet.
+
+Run a static RISC-V Linux executable:
+
+```sh
+cargo run --release -p opencpu-cli -- run program.elf [args...]
+```
+
+Add `--strace` before the program to see its system calls.
+
+Run one in the browser: [examples/hello](examples/hello) compiles OpenCPU to
+WebAssembly and runs a RISC-V C program in a Web Worker, with an xterm.js
+terminal (`cd examples/hello && bun install && bun run dev`).
+
+See also:
 
 - [docs/visao.md](docs/visao.md): project vision, layers, products and roadmap (Portuguese)
 - [docs/requisitos-cpu.md](docs/requisitos-cpu.md): what a CPU requires from the IR (Portuguese)

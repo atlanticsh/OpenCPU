@@ -1,0 +1,38 @@
+#!/bin/sh
+# Rebuilds the opencpu-user test programs and their expected results, which
+# come from running them under qemu-riscv64.
+#
+# args.s and illegal.s: static RV64IC executables without libc (clang, ld.lld).
+# hello.c: static, linked against musl. Set MUSL to an unpacked Alpine
+# riscv64 musl-dev package and COMPILER_RT to libclang_rt.builtins-riscv64.a
+# from Alpine's compiler-rt package; without them hello.elf is kept as is.
+set -eu
+cd "$(dirname "$0")"
+QEMU=${QEMU:-qemu-riscv64-static}
+
+for src in args illegal; do
+    clang --target=riscv64-linux-gnu -march=rv64ic -mabi=lp64 -c "$src.s" -o "$src.o"
+    ld.lld -static -nostdlib -e _start "$src.o" -o "$src.elf"
+    rm "$src.o"
+done
+
+if [ -n "${MUSL:-}" ] && [ -n "${COMPILER_RT:-}" ]; then
+    lib="$MUSL/usr/lib"
+    clang --target=riscv64-linux-musl -march=rv64gc -mabi=lp64d -O2 \
+        -nostdlib -static -fuse-ld=lld -isystem "$MUSL/usr/include" \
+        "$lib/crt1.o" "$lib/crti.o" hello.c "$lib/libc.a" "$COMPILER_RT" "$lib/crtn.o" \
+        -o hello.elf
+    llvm-strip hello.elf
+fi
+
+# Expected output: stdout, stderr and exit status under qemu.
+record() { # name, args...
+    name=$1
+    shift
+    status=0
+    "$QEMU" "./$name.elf" "$@" > "$name.out" 2> "$name.err" || status=$?
+    echo "$status" > "$name.status"
+}
+record args one "two words" three
+record hello a b
+rm -f args.err

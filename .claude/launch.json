@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "hello",
+      "runtimeExecutable": "sh",
+      "runtimeArgs": ["-c", "cd examples/hello && bun run dev"],
+      "port": 3000
+    }
+  ]
+}
