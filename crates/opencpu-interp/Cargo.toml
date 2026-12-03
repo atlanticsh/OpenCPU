@@ -12,3 +12,4 @@ readme = "README.md"
 
 [dependencies]
 opencpu-ir.workspace = true
+rustc_apfloat = "0.2.3"

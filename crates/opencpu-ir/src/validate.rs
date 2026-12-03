@@ -248,6 +248,16 @@ pub(crate) fn check_op(
             None
         }
         Op::Fence(_) => None,
+        Op::Float {
+            op, fmt, args, rm, ..
+        } => {
+            let want = op.operand_type(fmt);
+            for &arg in &args[..op.arity()] {
+                exact(arg, want, "the operation's operand type")?;
+            }
+            exact(rm, Type::I8, "i8")?;
+            Some(Type::I128)
+        }
         Op::AtomicRmw {
             ty: t,
             addr,

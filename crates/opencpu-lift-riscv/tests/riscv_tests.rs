@@ -1,4 +1,5 @@
-//! The official riscv-tests ISA suites (rv64ui, rv64um, rv64ua, rv64uc), built for Linux user
+//! The official riscv-tests ISA suites (rv64ui, rv64um, rv64ua, rv64uf, rv64ud,
+//! rv64uc), built for Linux user
 //! mode by `tests/riscv-tests/build.sh` and run through the lifter and the IR
 //! interpreter. Each test exits with status 0 on success, or with the number
 //! of the failing test case.
@@ -16,7 +17,7 @@ fn official_riscv_tests() {
         .filter(|p| p.extension().is_some_and(|e| e == "elf"))
         .collect();
     elfs.sort();
-    assert!(elfs.len() >= 88, "riscv-tests not built: {}", elfs.len());
+    assert!(elfs.len() >= 111, "riscv-tests not built: {}", elfs.len());
 
     let mut failures = Vec::new();
     for path in &elfs {

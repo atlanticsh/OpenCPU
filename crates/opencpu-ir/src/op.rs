@@ -76,6 +76,21 @@ pub enum Op {
         flags: MemFlags,
         order: MemOrder,
     },
+    /// A floating-point operation with IEEE 754 semantics, exact rounding in
+    /// the mode `rm` and exception flags. Floating-point values are carried
+    /// as their bit patterns in integers (`i32` for single precision, `i64`
+    /// for double); see [`FloatOp`] for each operation's operands and
+    /// result.
+    ///
+    /// The result is an `i128`: the value in the low 64 bits (zero-extended),
+    /// and the exception flags it raised in bits 64 to 68 ([`FloatFlags`]).
+    /// `rm` is an `i8` holding a [`RoundingMode`] number.
+    Float {
+        op: FloatOp,
+        fmt: FloatFormat,
+        args: [Value; 3],
+        rm: Value,
+    },
     /// Atomically reads `ty` bytes at `addr` and, if they equal `expected`,
     /// writes `new`. Defines the value read; the exchange happened if it equals
     /// `expected`. May fault like [`Op::Load`].
@@ -108,6 +123,7 @@ impl Op {
             Op::Store { .. } => "store",
             Op::Fence(_) => "fence",
             Op::AtomicRmw { .. } => "atomic_rmw",
+            Op::Float { op, .. } => op.name(),
             Op::AtomicCas { .. } => "atomic_cas",
             Op::TrapIf { .. } => "trap_if",
         }
@@ -146,6 +162,12 @@ impl Op {
                 f(value);
             }
             Op::TrapIf { cond, .. } => f(cond),
+            Op::Float { op, args, rm, .. } => {
+                for arg in &args[..op.arity()] {
+                    f(*arg);
+                }
+                f(rm);
+            }
             Op::AtomicRmw { addr, value, .. } => {
                 f(addr);
                 f(value);
@@ -339,6 +361,159 @@ named_enum! {
         UMin => "umin",
         /// Unsigned maximum.
         UMax => "umax",
+    }
+}
+
+named_enum! {
+    /// Floating-point formats.
+    FloatFormat {
+        /// IEEE 754 binary32, carried in an `i32`.
+        F32 => "f32",
+        /// IEEE 754 binary64, carried in an `i64`.
+        F64 => "f64",
+    }
+}
+
+impl FloatFormat {
+    /// The integer type that carries values of this format.
+    pub const fn carrier(self) -> Type {
+        match self {
+            FloatFormat::F32 => Type::I32,
+            FloatFormat::F64 => Type::I64,
+        }
+    }
+}
+
+named_enum! {
+    /// IEEE 754 rounding modes, by the number [`Op::Float`]'s `rm` holds
+    /// (the RISC-V `frm` encoding).
+    RoundingMode {
+        /// 0: to nearest, ties to even.
+        NearestEven => "rne",
+        /// 1: toward zero.
+        TowardZero => "rtz",
+        /// 2: toward −∞.
+        Down => "rdn",
+        /// 3: toward +∞.
+        Up => "rup",
+        /// 4: to nearest, ties away from zero.
+        NearestAway => "rmm",
+    }
+}
+
+impl RoundingMode {
+    /// The mode for an `rm` number, if it is one.
+    pub const fn from_number(n: u8) -> Option<RoundingMode> {
+        Some(match n {
+            0 => RoundingMode::NearestEven,
+            1 => RoundingMode::TowardZero,
+            2 => RoundingMode::Down,
+            3 => RoundingMode::Up,
+            4 => RoundingMode::NearestAway,
+            _ => return None,
+        })
+    }
+}
+
+/// The IEEE 754 exception flags in an [`Op::Float`] result (bits 64-68),
+/// in the order RISC-V's `fflags` uses.
+pub struct FloatFlags;
+
+impl FloatFlags {
+    /// Inexact.
+    pub const NX: u8 = 1;
+    /// Underflow (tininess detected after rounding).
+    pub const UF: u8 = 2;
+    /// Overflow.
+    pub const OF: u8 = 4;
+    /// Division by zero.
+    pub const DZ: u8 = 8;
+    /// Invalid operation.
+    pub const NV: u8 = 16;
+}
+
+named_enum! {
+    /// Operations of [`Op::Float`].
+    ///
+    /// Floating-point operands have the operation's format (as `i32` or
+    /// `i64` bits). NaN results are always the canonical quiet NaN
+    /// (`0x7fc00000`, `0x7ff8000000000000`), and signaling NaN operands
+    /// raise the invalid flag, as RISC-V and ARM (default-NaN mode) define.
+    FloatOp {
+        Add => "fadd",
+        Sub => "fsub",
+        Mul => "fmul",
+        Div => "fdiv",
+        /// One operand.
+        Sqrt => "fsqrt",
+        /// `a × b + c`, rounded once.
+        MulAdd => "fmuladd",
+        /// `a × b − c`.
+        MulSub => "fmulsub",
+        /// `−(a × b) + c`.
+        NegMulSub => "fnegmulsub",
+        /// `−(a × b) − c`.
+        NegMulAdd => "fnegmuladd",
+        /// IEEE 754-2019 minimumNumber: a NaN operand is ignored, −0 < +0.
+        Min => "fmin",
+        /// IEEE 754-2019 maximumNumber.
+        Max => "fmax",
+        /// Quiet equality: 1 or 0. Only signaling NaNs raise invalid.
+        Eq => "feq",
+        /// Signaling less-than: any NaN raises invalid.
+        Lt => "flt",
+        /// Signaling less-or-equal.
+        Le => "fle",
+        /// To a signed 32-bit integer (result sign-extended to 64 bits),
+        /// rounded by `rm`. Out of range or NaN raises invalid and
+        /// saturates; NaN gives the maximum.
+        ToI32 => "fcvt_i32",
+        /// To an unsigned 32-bit integer (result sign-extended to 64 bits).
+        ToU32 => "fcvt_u32",
+        ToI64 => "fcvt_i64",
+        ToU64 => "fcvt_u64",
+        /// From a signed integer: `a` is an `i32`.
+        FromI32 => "fcvt_from_i32",
+        /// From an unsigned integer: `a` is an `i32`.
+        FromU32 => "fcvt_from_u32",
+        /// `a` is an `i64`.
+        FromI64 => "fcvt_from_i64",
+        /// `a` is an `i64`.
+        FromU64 => "fcvt_from_u64",
+        /// From `fmt` to binary32.
+        ToF32 => "fcvt_f32",
+        /// From `fmt` to binary64.
+        ToF64 => "fcvt_f64",
+        /// The RISC-V `fclass` bit for `a` (one bit of 0-9 set).
+        Class => "fclass",
+    }
+}
+
+impl FloatOp {
+    /// How many of `args` the operation reads.
+    pub const fn arity(self) -> usize {
+        match self {
+            FloatOp::MulAdd | FloatOp::MulSub | FloatOp::NegMulSub | FloatOp::NegMulAdd => 3,
+            FloatOp::Add
+            | FloatOp::Sub
+            | FloatOp::Mul
+            | FloatOp::Div
+            | FloatOp::Min
+            | FloatOp::Max
+            | FloatOp::Eq
+            | FloatOp::Lt
+            | FloatOp::Le => 2,
+            _ => 1,
+        }
+    }
+
+    /// The type of the operands, for format `fmt`.
+    pub const fn operand_type(self, fmt: FloatFormat) -> Type {
+        match self {
+            FloatOp::FromI32 | FloatOp::FromU32 => Type::I32,
+            FloatOp::FromI64 | FloatOp::FromU64 => Type::I64,
+            _ => fmt.carrier(),
+        }
     }
 }
 

@@ -2,7 +2,7 @@
 //!
 //! - 32-bit instructions: pseudo-random words go through both this decoder
 //!   and `llvm-mc --disassemble -M no-aliases`, which must agree on which
-//!   words are valid RV64IMA + Zifencei instructions and on their text.
+//!   words are valid RV64IMAFD + Zicsr + Zifencei instructions and on their text.
 //! - Compressed instructions: every 16-bit parcel is checked, through LLVM's
 //!   own expansion of it.
 //!
@@ -20,9 +20,10 @@ use opencpu_decode_riscv::{DecodeError, Inst, OpImmOp, OpOp, Reg, decode_compres
 
 /// Major opcodes this decoder supports; most generated words use one of them
 /// so that the interesting encodings are well covered.
-const SUPPORTED_OPCODES: [u32; 14] = [
-    0b010_1111, 0b000_0011, 0b000_1111, 0b001_0011, 0b001_0111, 0b001_1011, 0b010_0011, 0b011_0011,
-    0b011_0111, 0b011_1011, 0b110_0011, 0b110_0111, 0b110_1111, 0b111_0011,
+const SUPPORTED_OPCODES: [u32; 23] = [
+    0b010_1111, 0b000_0111, 0b010_0111, 0b100_0011, 0b100_0111, 0b100_1011, 0b100_1111, 0b101_0011,
+    0b101_0011, 0b101_0011, 0b000_0011, 0b000_1111, 0b001_0011, 0b001_0111, 0b001_1011, 0b010_0011,
+    0b011_0011, 0b011_0111, 0b011_1011, 0b110_0011, 0b110_0111, 0b110_1111, 0b111_0011,
 ];
 
 /// Every mnemonic this decoder produces. LLVM always decodes some extensions
@@ -118,7 +119,88 @@ const OUR_MNEMONICS: &[&str] = &[
     "amominu.d",
     "amomaxu.w",
     "amomaxu.d",
+    "flw",
+    "fld",
+    "fsw",
+    "fsd",
+    "fmadd.s",
+    "fmadd.d",
+    "fmsub.s",
+    "fmsub.d",
+    "fnmsub.s",
+    "fnmsub.d",
+    "fnmadd.s",
+    "fnmadd.d",
+    "fadd.s",
+    "fadd.d",
+    "fsub.s",
+    "fsub.d",
+    "fmul.s",
+    "fmul.d",
+    "fdiv.s",
+    "fdiv.d",
+    "fsqrt.s",
+    "fsqrt.d",
+    "fsgnj.s",
+    "fsgnj.d",
+    "fsgnjn.s",
+    "fsgnjn.d",
+    "fsgnjx.s",
+    "fsgnjx.d",
+    "fmin.s",
+    "fmin.d",
+    "fmax.s",
+    "fmax.d",
+    "feq.s",
+    "feq.d",
+    "flt.s",
+    "flt.d",
+    "fle.s",
+    "fle.d",
+    "fclass.s",
+    "fclass.d",
+    "fcvt.w.s",
+    "fcvt.w.d",
+    "fcvt.wu.s",
+    "fcvt.wu.d",
+    "fcvt.l.s",
+    "fcvt.l.d",
+    "fcvt.lu.s",
+    "fcvt.lu.d",
+    "fcvt.s.w",
+    "fcvt.d.w",
+    "fcvt.s.wu",
+    "fcvt.d.wu",
+    "fcvt.s.l",
+    "fcvt.d.l",
+    "fcvt.s.lu",
+    "fcvt.d.lu",
+    "fcvt.s.d",
+    "fcvt.d.s",
+    "fmv.x.w",
+    "fmv.x.d",
+    "fmv.w.x",
+    "fmv.d.x",
+    "csrrw",
+    "csrrs",
+    "csrrc",
+    "csrrwi",
+    "csrrsi",
+    "csrrci",
 ];
+
+/// LLVM prints names for many CSRs (`mstatus`, `satp`…) that this decoder
+/// shows as numbers; those differ only in the name.
+fn csr_named_by_llvm_only(inst: &Inst, text: &str) -> bool {
+    let Inst::Csr { csr, .. } = inst else {
+        return false;
+    };
+    opencpu_decode_riscv::csr::name(*csr).is_none()
+        && text
+            .split(", ")
+            .nth(1)
+            .is_some_and(|f| f.parse::<u16>().is_err())
+}
 
 /// xorshift64*: deterministic, so failures reproduce.
 struct Rng(u64);
@@ -165,6 +247,7 @@ impl Rng {
 ///   `rd`, `rs1`) must be ignored by base implementations; LLVM rejects them.
 /// - `ori` with `rd = x0` is a HINT that executes as a no-op (Zicbop uses part
 ///   of it for `prefetch.*`); LLVM rejects the whole space when Zicbop is off.
+/// - `csrrw zero, cycle, zero` is LLVM's `unimp`.
 fn is_known_divergence(word: u32, inst: &Inst) -> bool {
     let fm = word >> 28;
     let rd_rs1_nonzero = word & 0x000f_8f80 != 0;
@@ -172,6 +255,10 @@ fn is_known_divergence(word: u32, inst: &Inst) -> bool {
         Inst::Fence { .. } => rd_rs1_nonzero || fm != 0,
         Inst::FenceTso => rd_rs1_nonzero,
         Inst::FenceI => word & 0xffff_8f80 != 0,
+        // `csrrw zero, cycle, zero` is `unimp` to LLVM. It is a valid CSR
+        // encoding: writing a read-only CSR (bits 11:10 = 11) traps when
+        // executed, which the lifter handles.
+        Inst::Csr { csr, .. } => csr >> 10 == 0b11,
         Inst::OpImm {
             op: OpImmOp::Ori,
             rd,
@@ -261,7 +348,7 @@ fn disassemble(llvm_mc: &str, args: &[&str], encodings: &[Vec<u8>]) -> Vec<Optio
 fn assemble(llvm_mc: &str, lines: &[String]) -> Vec<u32> {
     let (stdout, stderr) = run_llvm_mc(
         llvm_mc,
-        &["-triple=riscv64", "-show-encoding"],
+        &["-triple=riscv64", "-mattr=+d", "-show-encoding"],
         lines.join("\n") + "\n",
     );
     assert!(
@@ -301,6 +388,8 @@ fn agrees_with_llvm_mc() {
         0x8330_000f, /* fence.tso */
         0x0000_0073, /* ecall */
         0x0010_0073, /* ebreak */
+        0xe205_1553, /* fclass.d */
+        0xe005_1553, /* fclass.s */
     ];
     let words: Vec<u32> = fixed
         .into_iter()
@@ -312,7 +401,7 @@ fn agrees_with_llvm_mc() {
         &llvm_mc,
         &[
             "-triple=riscv64",
-            "-mattr=+zifencei,-zicsr,+m,+a",
+            "-mattr=+zifencei,+zicsr,+m,+a,+f,+d",
             "-M",
             "no-aliases",
         ],
@@ -340,7 +429,7 @@ fn agrees_with_llvm_mc() {
             (Ok(inst), Some(text)) => {
                 valid += 1;
                 seen.insert(inst.mnemonic());
-                if inst.to_string() != *text {
+                if inst.to_string() != *text && !csr_named_by_llvm_only(inst, text) {
                     failures.push(format!("{word:#010x}: ours `{inst}`, llvm `{text}`"));
                 }
             }
@@ -433,7 +522,7 @@ fn compressed_agrees_with_llvm_mc() {
     // `unimp` (the all-zero parcel) is LLVM's name for the instruction that is
     // defined to be illegal.
     let llvm_texts: Vec<Option<String>> =
-        disassemble(&llvm_mc, &["-triple=riscv64", "-mattr=+c"], &encodings)
+        disassemble(&llvm_mc, &["-triple=riscv64", "-mattr=+c,+d"], &encodings)
             .into_iter()
             .map(|t| t.filter(|t| t != "unimp"))
             .collect();

@@ -213,10 +213,9 @@ fn rejects_illegal_words() {
         0x0200_101b,                // slliw with shamt bit 5 set
         0x0000_6033 | (0x20 << 25), // OP funct7 0100000 with or
         0x0000_200f,                // MISC-MEM funct3 010
-        0x0000_1073,                // csrrw (Zicsr)
         0x1050_0073,                // wfi (privileged)
         0x0000_0573,                // ecall with rd != 0 (reserved)
-        0x0000_0007,                // LOAD-FP (F extension)
+        0x0000_0007,                // LOAD-FP with width 000 (vector, not supported)
         0x0000_002f,                // AMO with funct3 000 (no such width)
     ];
     for word in illegal {
@@ -306,7 +305,6 @@ fn rejects_reserved_compressed_encodings() {
         0x8002, // c.jr with rs1 = x0
         0x9c41, // c.subw-space funct2 10 (reserved; Zcb c.mul)
         0x8000, // quadrant 0 funct3 100 (reserved)
-        0x2000, // c.fld (D not supported)
     ];
     for half in reserved {
         assert_eq!(
@@ -315,4 +313,51 @@ fn rejects_reserved_compressed_encodings() {
             "{half:#06x}"
         );
     }
+}
+
+/// F, D and Zicsr encodings and text from `llvm-mc -mattr=+f,+d,+c,+zicsr
+/// -M no-aliases -show-encoding`.
+const FLOAT_REFERENCE: &[(&[u8], &str)] = &[
+    (&[0x07, 0x20, 0x85, 0x00], "flw ft0, 8(a0)"),
+    (&[0x07, 0x35, 0x01, 0xff], "fld fa0, -16(sp)"),
+    (&[0x27, 0xa2, 0x15, 0x00], "fsw ft1, 4(a1)"),
+    (&[0x53, 0xf0, 0x20, 0x00], "fadd.s ft0, ft1, ft2, dyn"),
+    (&[0x53, 0x95, 0xc5, 0x02], "fadd.d fa0, fa1, fa2, rtz"),
+    (&[0x53, 0xc0, 0x20, 0x10], "fmul.s ft0, ft1, ft2, rmm"),
+    (&[0x53, 0xb0, 0x00, 0x58], "fsqrt.s ft0, ft1, rup"),
+    (
+        &[0x4b, 0xa5, 0xc5, 0x68],
+        "fnmsub.s fa0, fa1, fa2, fa3, rdn",
+    ),
+    (&[0x53, 0xa5, 0xc5, 0x22], "fsgnjx.d fa0, fa1, fa2"),
+    (&[0x53, 0x90, 0x20, 0x2a], "fmax.d ft0, ft1, ft2"),
+    (&[0x53, 0x15, 0xb5, 0xa0], "flt.s a0, fa0, fa1"),
+    (&[0x53, 0x15, 0x05, 0xe2], "fclass.d a0, fa0"),
+    (&[0x53, 0x15, 0x05, 0xc2], "fcvt.w.d a0, fa0, rtz"),
+    (&[0x53, 0x05, 0x35, 0xc0], "fcvt.lu.s a0, fa0, rne"),
+    (&[0x53, 0x05, 0x05, 0xd2], "fcvt.d.w fa0, a0"),
+    (&[0x53, 0x15, 0x25, 0xd2], "fcvt.d.l fa0, a0, rtz"),
+    (&[0x53, 0xf5, 0x15, 0x40], "fcvt.s.d fa0, fa1, dyn"),
+    (&[0x53, 0x85, 0x05, 0x42], "fcvt.d.s fa0, fa1"),
+    (&[0x53, 0x05, 0x05, 0xe0], "fmv.x.w a0, fa0"),
+    (&[0x53, 0x05, 0x05, 0xf2], "fmv.d.x fa0, a0"),
+    (&[0x73, 0x95, 0x35, 0x00], "csrrw a0, fcsr, a1"),
+    (&[0x73, 0xd5, 0x21, 0x00], "csrrwi a0, frm, 3"),
+    (&[0x73, 0x25, 0x10, 0xc0], "csrrs a0, time, zero"),
+    (&[0x88, 0x25], "fld fa0, 8(a1)"),  // c.fld
+    (&[0x88, 0xa5], "fsd fa0, 8(a1)"),  // c.fsd
+    (&[0x42, 0x24], "fld fs0, 16(sp)"), // c.fldsp
+    (&[0x22, 0xa8], "fsd fs0, 16(sp)"), // c.fsdsp
+];
+
+#[test]
+fn decodes_float_and_csr_instructions() {
+    for (bytes, text) in FLOAT_REFERENCE {
+        let (inst, len) = decode(bytes).unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert_eq!(len, bytes.len(), "{text}");
+        assert_eq!(inst.to_string(), *text, "{bytes:02x?}");
+    }
+    // Reserved rounding modes 5 and 6.
+    assert!(decode_word(0x02c5_d553).is_err());
+    assert!(decode_word(0x02c5_e553).is_err());
 }

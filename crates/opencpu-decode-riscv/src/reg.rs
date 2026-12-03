@@ -80,3 +80,43 @@ impl fmt::Display for Reg {
         f.write_str(self.abi_name())
     }
 }
+
+/// A floating-point register, `f0` to `f31` (F and D extensions).
+///
+/// Displays with its ABI name (`ft0`, `fs0`, `fa0`…).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FReg(u8);
+
+const FABI_NAMES: [&str; 32] = [
+    "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7", "fs0", "fs1", "fa0", "fa1", "fa2",
+    "fa3", "fa4", "fa5", "fa6", "fa7", "fs2", "fs3", "fs4", "fs5", "fs6", "fs7", "fs8", "fs9",
+    "fs10", "fs11", "ft8", "ft9", "ft10", "ft11",
+];
+
+impl FReg {
+    /// Returns `f{index}`, or `None` if `index` is not below 32.
+    pub const fn new(index: u8) -> Option<FReg> {
+        if index < 32 { Some(FReg(index)) } else { None }
+    }
+
+    /// Takes the low 5 bits of `bits` as a register number.
+    pub(crate) const fn from_field(bits: u32) -> FReg {
+        FReg((bits & 0x1f) as u8)
+    }
+
+    /// The register number, 0 to 31.
+    pub const fn index(self) -> u8 {
+        self.0
+    }
+
+    /// The ABI name: `ft0`, `fs0`, `fa0`…
+    pub const fn abi_name(self) -> &'static str {
+        FABI_NAMES[self.0 as usize]
+    }
+}
+
+impl fmt::Display for FReg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.abi_name())
+    }
+}
