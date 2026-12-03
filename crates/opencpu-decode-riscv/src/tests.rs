@@ -207,7 +207,7 @@ fn rejects_illegal_words() {
         0x0000_4023,                // store funct3 100
         0x0000_2063,                // branch funct3 010
         0x0000_1067,                // jalr funct3 001
-        0x0200_0033,                // mul (M extension)
+        0x0400_0033,                // OP funct7 0000010 (no such instruction)
         0x4000_1033,                // OP funct7 0100000 with sll
         0x8000_1013,                // slli with bits 31:26 set
         0x0200_101b,                // slliw with shamt bit 5 set
@@ -217,7 +217,7 @@ fn rejects_illegal_words() {
         0x1050_0073,                // wfi (privileged)
         0x0000_0573,                // ecall with rd != 0 (reserved)
         0x0000_0007,                // LOAD-FP (F extension)
-        0x0000_002f,                // AMO (A extension)
+        0x0000_002f,                // AMO with funct3 000 (no such width)
     ];
     for word in illegal {
         assert_eq!(

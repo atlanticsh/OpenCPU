@@ -35,6 +35,21 @@ impl fmt::Display for Inst {
             }
             Inst::Fence { pred, succ } => write!(f, "{m} {pred}, {succ}"),
             Inst::FenceTso | Inst::FenceI | Inst::Ecall | Inst::Ebreak => f.write_str(m),
+            Inst::Lr { order, rd, rs1, .. } => write!(f, "{m}{} {rd}, ({rs1})", order.suffix()),
+            Inst::Sc {
+                order,
+                rd,
+                rs1,
+                rs2,
+                ..
+            }
+            | Inst::Amo {
+                order,
+                rd,
+                rs1,
+                rs2,
+                ..
+            } => write!(f, "{m}{} {rd}, {rs2}, ({rs1})", order.suffix()),
         }
     }
 }

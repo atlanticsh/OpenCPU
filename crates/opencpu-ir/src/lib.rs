@@ -24,7 +24,8 @@
 //!   (base + offset, or a software MMU) is the backend's and runtime's job.
 //!
 //! Planned additions, as the guests that need them arrive: floating point,
-//! vectors, flags with lazy evaluation, atomics and LR/SC, and helper calls.
+//! vectors, flags with lazy evaluation, and helper calls. LR/SC is expressed
+//! with [`Op::AtomicCas`] by the lifter.
 //!
 //! The crate is `no_std` (it uses `alloc`) and has no dependencies.
 
@@ -43,8 +44,8 @@ mod validate;
 pub use block::{Block, GuestInst, RegId, RegInfo, Stmt, Value};
 pub use builder::BlockBuilder;
 pub use op::{
-    BinaryOp, ConvertOp, Endian, ExitReason, FenceKind, IntCC, JumpHint, MemFlags, Op, Terminator,
-    TrapKind, UnaryOp,
+    AtomicRmwOp, BinaryOp, ConvertOp, Endian, ExitReason, FenceKind, IntCC, JumpHint, MemFlags,
+    MemOrder, Op, Terminator, TrapKind, UnaryOp,
 };
 pub use types::Type;
 pub use validate::{ErrorKind, ValidateError};

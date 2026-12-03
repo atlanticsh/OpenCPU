@@ -75,8 +75,8 @@ fn block_ends_at_limit_and_before_bad_instructions() {
         }
     );
 
-    // nop; mul (illegal here): the block stops before mul…
-    let words = [0x0000_0013, 0x02b5_0533];
+    // nop; an illegal word (OP with funct7 0000010): the block stops before it…
+    let words = [0x0000_0013, 0x04b5_0533];
     let block = lift_block(0, DEFAULT_MAX_INSTS, code(0, &words));
     assert_eq!(block.insts.len(), 1);
     assert!(matches!(

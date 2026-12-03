@@ -188,3 +188,50 @@ fn register_file_must_match() {
         .unwrap_err();
     assert_eq!(err, InterpError::RegisterFileMismatch);
 }
+
+#[test]
+fn atomics() {
+    use opencpu_ir::{AtomicRmwOp, MemOrder};
+    // a = fetch_add([0x10], 5); b = cas([0x10], 12, 100) (succeeds: 7 + 5)
+    let mut bb = BlockBuilder::new(&REGS, 0);
+    bb.begin_inst(0, 4);
+    let addr = bb.iconst(Type::I64, 0x10);
+    let five = bb.iconst(Type::I64, 5);
+    let old = bb.atomic_rmw(
+        AtomicRmwOp::Add,
+        Type::I64,
+        addr,
+        five,
+        MemFlags::LITTLE,
+        MemOrder::SeqCst,
+    );
+    bb.write_reg(A, old);
+    let expected = bb.iconst(Type::I64, 12);
+    let new = bb.iconst(Type::I64, 100);
+    let seen = bb.atomic_cas(
+        Type::I64,
+        addr,
+        expected,
+        new,
+        MemFlags::LITTLE,
+        MemOrder::AcqRel,
+    );
+    bb.write_reg(B, seen);
+    let block = bb.finish(Terminator::Jump {
+        target: 4,
+        hint: JumpHint::None,
+    });
+
+    let mut regs = RegFile::new(&REGS);
+    let mut mem = FlatMemory::new(0, 32);
+    mem.as_mut_slice()[0x10] = 7;
+    run(&block, &mut regs, &mut mem);
+    assert_eq!(regs.get(A), 7);
+    assert_eq!(regs.get(B), 12);
+    assert_eq!(mem.as_slice()[0x10], 100);
+
+    // Running again: the CAS sees 105, not 12, and leaves memory alone.
+    run(&block, &mut regs, &mut mem);
+    assert_eq!(regs.get(B), 105);
+    assert_eq!(mem.as_slice()[0x10], 105);
+}

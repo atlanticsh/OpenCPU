@@ -2,7 +2,7 @@
 //!
 //! - 32-bit instructions: pseudo-random words go through both this decoder
 //!   and `llvm-mc --disassemble -M no-aliases`, which must agree on which
-//!   words are valid RV64I + Zifencei instructions and on their text.
+//!   words are valid RV64IMA + Zifencei instructions and on their text.
 //! - Compressed instructions: every 16-bit parcel is checked, through LLVM's
 //!   own expansion of it.
 //!
@@ -20,9 +20,9 @@ use opencpu_decode_riscv::{DecodeError, Inst, OpImmOp, OpOp, Reg, decode_compres
 
 /// Major opcodes this decoder supports; most generated words use one of them
 /// so that the interesting encodings are well covered.
-const SUPPORTED_OPCODES: [u32; 13] = [
-    0b000_0011, 0b000_1111, 0b001_0011, 0b001_0111, 0b001_1011, 0b010_0011, 0b011_0011, 0b011_0111,
-    0b011_1011, 0b110_0011, 0b110_0111, 0b110_1111, 0b111_0011,
+const SUPPORTED_OPCODES: [u32; 14] = [
+    0b010_1111, 0b000_0011, 0b000_1111, 0b001_0011, 0b001_0111, 0b001_1011, 0b010_0011, 0b011_0011,
+    0b011_0111, 0b011_1011, 0b110_0011, 0b110_0111, 0b110_1111, 0b111_0011,
 ];
 
 /// Every mnemonic this decoder produces. LLVM always decodes some extensions
@@ -83,6 +83,41 @@ const OUR_MNEMONICS: &[&str] = &[
     "fence.i",
     "ecall",
     "ebreak",
+    "mul",
+    "mulh",
+    "mulhsu",
+    "mulhu",
+    "div",
+    "divu",
+    "rem",
+    "remu",
+    "mulw",
+    "divw",
+    "divuw",
+    "remw",
+    "remuw",
+    "lr.w",
+    "lr.d",
+    "sc.w",
+    "sc.d",
+    "amoswap.w",
+    "amoswap.d",
+    "amoadd.w",
+    "amoadd.d",
+    "amoxor.w",
+    "amoxor.d",
+    "amoand.w",
+    "amoand.d",
+    "amoor.w",
+    "amoor.d",
+    "amomin.w",
+    "amomin.d",
+    "amomax.w",
+    "amomax.d",
+    "amominu.w",
+    "amominu.d",
+    "amomaxu.w",
+    "amomaxu.d",
 ];
 
 /// xorshift64*: deterministic, so failures reproduce.
@@ -277,7 +312,7 @@ fn agrees_with_llvm_mc() {
         &llvm_mc,
         &[
             "-triple=riscv64",
-            "-mattr=+zifencei,-zicsr",
+            "-mattr=+zifencei,-zicsr,+m,+a",
             "-M",
             "no-aliases",
         ],
@@ -292,7 +327,11 @@ fn agrees_with_llvm_mc() {
     for (&word, llvm) in words.iter().zip(llvm_texts) {
         let llvm = llvm.filter(|text| {
             let mnemonic = text.split(' ').next().unwrap();
-            let ours = OUR_MNEMONICS.contains(&mnemonic);
+            let base = [".aqrl", ".aq", ".rl"]
+                .iter()
+                .find_map(|s| mnemonic.strip_suffix(s))
+                .unwrap_or(mnemonic);
+            let ours = OUR_MNEMONICS.contains(&base);
             other_extensions += usize::from(!ours);
             ours
         });

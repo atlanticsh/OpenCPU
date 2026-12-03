@@ -13,7 +13,8 @@
 //!   made earlier by the same guest instruction are undone. Stores are not
 //!   undone, so a guest instruction must not store before an operation that
 //!   can fault (true of RISC-V, which has one memory access per instruction).
-//! - Fences do nothing: the interpreter runs one guest thread at a time.
+//! - Fences do nothing and atomics are plain read-modify-write sequences:
+//!   the interpreter runs one guest thread at a time.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -209,6 +210,54 @@ impl Interpreter {
                 });
             }
             Op::Fence(_) => return Ok(None),
+            Op::AtomicRmw {
+                op,
+                ty,
+                addr,
+                value,
+                flags,
+                ..
+            } => {
+                // One guest thread at a time: a load and a store are atomic.
+                let addr = v(&self.values, addr) as u64;
+                let fault = Some(BlockExit::MemoryFault {
+                    pc,
+                    addr,
+                    write: true,
+                });
+                let Ok(old) = memory::load(mem, addr, ty, flags) else {
+                    return Ok(fault);
+                };
+                let new = eval::atomic_rmw(op, ty, old, v(&self.values, value));
+                if memory::store(mem, addr, ty, new, flags).is_err() {
+                    return Ok(fault);
+                }
+                old
+            }
+            Op::AtomicCas {
+                ty,
+                addr,
+                expected,
+                new,
+                flags,
+                ..
+            } => {
+                let addr = v(&self.values, addr) as u64;
+                let fault = Some(BlockExit::MemoryFault {
+                    pc,
+                    addr,
+                    write: true,
+                });
+                let Ok(old) = memory::load(mem, addr, ty, flags) else {
+                    return Ok(fault);
+                };
+                if old == v(&self.values, expected)
+                    && memory::store(mem, addr, ty, v(&self.values, new), flags).is_err()
+                {
+                    return Ok(fault);
+                }
+                old
+            }
             Op::TrapIf { cond, kind } => {
                 return Ok((v(&self.values, cond) != 0).then_some(BlockExit::Trap { kind, pc }));
             }

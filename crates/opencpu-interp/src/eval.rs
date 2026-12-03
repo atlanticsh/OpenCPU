@@ -1,7 +1,7 @@
 //! Integer semantics. Every value is a `u128` holding its type's width in the
 //! low bits, with the bits above zero.
 
-use opencpu_ir::{BinaryOp, ConvertOp, IntCC, Type, UnaryOp};
+use opencpu_ir::{AtomicRmwOp, BinaryOp, ConvertOp, IntCC, Type, UnaryOp};
 
 /// Sign-extends the low `ty.bits()` bits of `x`.
 fn sext(ty: Type, x: u128) -> i128 {
@@ -101,6 +101,35 @@ pub(crate) fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
         }
     };
     Some(r & ty.mask())
+}
+
+/// The value an atomic read-modify-write stores, given the old one.
+pub(crate) fn atomic_rmw(op: AtomicRmwOp, ty: Type, old: u128, value: u128) -> u128 {
+    let r = match op {
+        AtomicRmwOp::Xchg => value,
+        AtomicRmwOp::Add => old.wrapping_add(value),
+        AtomicRmwOp::Sub => old.wrapping_sub(value),
+        AtomicRmwOp::And => old & value,
+        AtomicRmwOp::Or => old | value,
+        AtomicRmwOp::Xor => old ^ value,
+        AtomicRmwOp::SMin => {
+            if sext(ty, old) <= sext(ty, value) {
+                old
+            } else {
+                value
+            }
+        }
+        AtomicRmwOp::SMax => {
+            if sext(ty, old) >= sext(ty, value) {
+                old
+            } else {
+                value
+            }
+        }
+        AtomicRmwOp::UMin => old.min(value),
+        AtomicRmwOp::UMax => old.max(value),
+    };
+    r & ty.mask()
 }
 
 pub(crate) fn cmp(cond: IntCC, ty: Type, a: u128, b: u128) -> bool {
@@ -209,6 +238,15 @@ mod tests {
         assert_eq!(unary(UnaryOp::Bswap, Type::I32, 0x1122_3344), 0x4433_2211);
         assert_eq!(unary(UnaryOp::Neg, Type::I8, 1), 0xff);
         assert_eq!(unary(UnaryOp::Not, Type::Bool, 1), 0);
+    }
+
+    #[test]
+    fn atomic_rmw_ops() {
+        assert_eq!(atomic_rmw(AtomicRmwOp::Add, Type::I8, 0xff, 2), 1);
+        assert_eq!(atomic_rmw(AtomicRmwOp::SMin, Type::I8, 0x80, 1), 0x80);
+        assert_eq!(atomic_rmw(AtomicRmwOp::UMin, Type::I8, 0x80, 1), 1);
+        assert_eq!(atomic_rmw(AtomicRmwOp::SMax, Type::I32, 0xffff_ffff, 0), 0);
+        assert_eq!(atomic_rmw(AtomicRmwOp::Xchg, Type::I64, 5, 9), 9);
     }
 
     #[test]

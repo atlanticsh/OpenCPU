@@ -7,8 +7,9 @@ It turns machine code into a structured `Inst` and back into assembly text. It
 describes what an instruction is, not what it does: semantics live in the
 lifter.
 
-- **Supported ISA:** RV64I, C (compressed 16-bit instructions, except the
-  floating-point loads and stores) and Zifencei. Other extensions decode as
+- **Supported ISA:** RV64I, M (multiplication and division), A (atomics), C
+  (compressed 16-bit instructions, except the floating-point loads and
+  stores) and Zifencei. Other extensions decode as
   `DecodeError::Illegal`.
 - Compressed instructions decode to the base instruction they expand to,
   with length 2 (`c.addi a0, 1` is `addi a0, a0, 1`).
@@ -30,7 +31,7 @@ assert_eq!(inst.to_string(), "addi a0, a0, -1");
 `cargo test` runs unit tests and differential tests against LLVM:
 
 - 200,000 pseudo-random 32-bit words go through both this decoder and
-  `llvm-mc`, which must agree on validity and on the text.
+  `llvm-mc`, which must agree on validity and on the text (RV64IMA + Zifencei).
 - Every one of the 49,152 compressed parcels is checked: LLVM's expansion of
   it, reassembled as a 32-bit instruction, must equal this decoder's.
 

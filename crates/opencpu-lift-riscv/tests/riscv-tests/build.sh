@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the official riscv-tests ISA suites that OpenCPU supports (rv64ui,
-# rv64uc) as static Linux user-mode executables, using env/riscv_test.h
+# rv64um, rv64ua, rv64uc) as static Linux user-mode executables, using env/riscv_test.h
 # instead of the machine-mode environment.
 #
 # Usage: build.sh [path to a riscv-tests checkout]
@@ -32,8 +32,11 @@ build() { # suite, test, march
     rm "$obj"
 }
 
-for t in $(sed -n '/_sc_tests = /,/^$/p' "$SRC/isa/rv64ui/Makefrag" | tr -d '\\' | tail -n +2); do
-    build rv64ui "$t" rv64i_zifencei
-done
+tests_of() { # suite
+    sed -n '/_sc_tests = /,/^$/p' "$SRC/isa/$1/Makefrag" | tr -d '\\' | tail -n +2
+}
+for t in $(tests_of rv64ui); do build rv64ui "$t" rv64i_zifencei; done
+for t in $(tests_of rv64um); do build rv64um "$t" rv64im; done
+for t in $(tests_of rv64ua); do build rv64ua "$t" rv64ia; done
 build rv64uc rvc rv64ic_zifencei
 echo "built $(ls "$HERE"/*.elf | wc -l) tests from riscv-tests $COMMIT"

@@ -4,7 +4,10 @@ use core::fmt;
 
 use crate::Reg;
 use crate::compressed::decode_compressed;
-use crate::inst::{BranchOp, FenceSet, Inst, LoadOp, Op32Op, OpImm32Op, OpImmOp, OpOp, StoreOp};
+use crate::inst::{
+    AmoOp, AmoOrder, AmoWidth, BranchOp, FenceSet, Inst, LoadOp, Op32Op, OpImm32Op, OpImmOp, OpOp,
+    StoreOp,
+};
 
 /// Why a byte sequence could not be decoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -18,7 +21,7 @@ pub enum DecodeError {
     Compressed { half: u16 },
     /// A 48-bit or longer instruction encoding, which no ratified extension uses.
     UnsupportedLength { half: u16 },
-    /// Not a valid instruction in the supported ISA (RV64IC + Zifencei). For
+    /// Not a valid instruction in the supported ISA (RV64IMAC + Zifencei). For
     /// a 16-bit instruction, `word` holds the parcel; the all-zero parcel is
     /// illegal in every RISC-V configuration.
     Illegal { word: u32 },
@@ -104,6 +107,7 @@ const BRANCH: u32 = 0b110_0011;
 const JALR: u32 = 0b110_0111;
 const JAL: u32 = 0b110_1111;
 const SYSTEM: u32 = 0b111_0011;
+const AMO: u32 = 0b010_1111;
 
 const ECALL: u32 = 0x0000_0073;
 const EBREAK: u32 = 0x0010_0073;
@@ -228,6 +232,14 @@ pub fn decode_word(word: u32) -> Result<Inst, DecodeError> {
                 (0b010_0000, 0b101) => OpOp::Sra,
                 (0b000_0000, 0b110) => OpOp::Or,
                 (0b000_0000, 0b111) => OpOp::And,
+                (0b000_0001, 0b000) => OpOp::Mul,
+                (0b000_0001, 0b001) => OpOp::Mulh,
+                (0b000_0001, 0b010) => OpOp::Mulhsu,
+                (0b000_0001, 0b011) => OpOp::Mulhu,
+                (0b000_0001, 0b100) => OpOp::Div,
+                (0b000_0001, 0b101) => OpOp::Divu,
+                (0b000_0001, 0b110) => OpOp::Rem,
+                (0b000_0001, 0b111) => OpOp::Remu,
                 _ => return illegal,
             };
             Inst::Op { op, rd, rs1, rs2 }
@@ -251,9 +263,58 @@ pub fn decode_word(word: u32) -> Result<Inst, DecodeError> {
                 (0b000_0000, 0b001) => Op32Op::Sllw,
                 (0b000_0000, 0b101) => Op32Op::Srlw,
                 (0b010_0000, 0b101) => Op32Op::Sraw,
+                (0b000_0001, 0b000) => Op32Op::Mulw,
+                (0b000_0001, 0b100) => Op32Op::Divw,
+                (0b000_0001, 0b101) => Op32Op::Divuw,
+                (0b000_0001, 0b110) => Op32Op::Remw,
+                (0b000_0001, 0b111) => Op32Op::Remuw,
                 _ => return illegal,
             };
             Inst::Op32 { op, rd, rs1, rs2 }
+        }
+        AMO => {
+            let width = match funct3 {
+                0b010 => AmoWidth::W,
+                0b011 => AmoWidth::D,
+                _ => return illegal,
+            };
+            let order = AmoOrder {
+                aq: word & (1 << 26) != 0,
+                rl: word & (1 << 25) != 0,
+            };
+            let amo = |op| Inst::Amo {
+                op,
+                width,
+                order,
+                rd,
+                rs1,
+                rs2,
+            };
+            match word >> 27 {
+                0b00010 if rs2.is_zero() => Inst::Lr {
+                    width,
+                    order,
+                    rd,
+                    rs1,
+                },
+                0b00011 => Inst::Sc {
+                    width,
+                    order,
+                    rd,
+                    rs1,
+                    rs2,
+                },
+                0b00001 => amo(AmoOp::Swap),
+                0b00000 => amo(AmoOp::Add),
+                0b00100 => amo(AmoOp::Xor),
+                0b01100 => amo(AmoOp::And),
+                0b01000 => amo(AmoOp::Or),
+                0b10000 => amo(AmoOp::Min),
+                0b10100 => amo(AmoOp::Max),
+                0b11000 => amo(AmoOp::Minu),
+                0b11100 => amo(AmoOp::Maxu),
+                _ => return illegal,
+            }
         }
         MISC_MEM => match funct3 {
             0b000 => decode_fence(word),
