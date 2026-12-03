@@ -64,4 +64,11 @@ See also:
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+- **Core** (IR, decoders, lifters, optimizer, interpreter, backends):
+  [Apache-2.0](LICENSE-APACHE).
+- **Platforms** (`opencpu-runtime`, `opencpu-user`, `opencpu-system`,
+  `opencpu-wasm`, `opencpu-cli`): [AGPL-3.0-only](LICENSE-AGPL), or a
+  commercial license from Atlantic.
+
+See [LICENSING.md](LICENSING.md) for details and [CONTRIBUTING.md](CONTRIBUTING.md)
+for the contributor license agreement.

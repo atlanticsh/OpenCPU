@@ -219,8 +219,14 @@ O que ainda precisa de servidor é onde está a receita:
 
 Hipótese de modelo **open core**:
 
-- Núcleo (`opencpu-*`, `@opencpu/core`) sob licença permissiva (MIT, como hoje),
-  para gerar adoção e comunidade.
+- Núcleo de tradução (IR, decodificadores, lifters, otimizador, interpretador,
+  backends) sob Apache-2.0, para gerar adoção e comunidade.
+- Plataformas (`opencpu-runtime`, `opencpu-user`, `opencpu-system`,
+  `opencpu-wasm`, CLI) sob AGPL-3.0 ou licença comercial (licença dupla, com
+  CLA dos contribuidores): quem quiser embutir em produto fechado paga.
+- Serviços (imagens, snapshots, wheels pré-compilados, CDN, proxy) proprietários,
+  com termos de serviço próprios (incluindo a proibição de usá-los para criar
+  um serviço concorrente).
 - Pago: SDK com infraestrutura gerenciada (proxy de rede, CDN de imagens,
   sincronização), plano empresarial para plataformas de ensino e playgrounds,
   suporte e SLA.
@@ -254,7 +260,9 @@ Hipótese de modelo **open core**:
 
 ## Questões em aberto
 
-1. Licença do núcleo: manter só MIT, ou MIT/Apache-2.0 (padrão do ecossistema Rust)?
+1. ~~Licença do núcleo~~: decidido (Apache-2.0 no núcleo, AGPL-3.0 + comercial
+   nas plataformas; ver [LICENSING.md](../LICENSING.md)). Falta redigir o
+   contrato comercial e o CLA, com advogado.
 2. Nome definitivo do primeiro produto.
 3. Quais recursos ficam no núcleo aberto e quais no produto pago (ex.: as
    imagens congeladas e a infraestrutura de distribuição são candidatas a produto).
