@@ -1,6 +1,44 @@
-//! OpenCPU user-mode platform: ELF loader, Linux syscall layer and process snapshots.
+//! OpenCPU user mode: runs a Linux RISC-V program as a guest process.
 //!
-//! Part of [OpenCPU](https://github.com/atlanticsh/OpenCPU). Early development:
-//! this release only reserves the name and has no functionality yet.
+//! [`Process`] loads a static RV64 ELF executable, builds its initial stack
+//! (`argv`, `envp`, auxiliary vector) the way Linux does, and runs it block by
+//! block through the lifter and the IR interpreter. When the program makes a
+//! system call, this crate answers it in place of a Linux kernel, reaching the
+//! outside world only through a [`Host`] (terminal, clock, randomness).
+//!
+//! ```no_run
+//! use opencpu_user::{Host, Process};
+//!
+//! struct Terminal;
+//! impl Host for Terminal {
+//!     fn write(&mut self, _fd: i32, data: &[u8]) -> i64 {
+//!         print!("{}", String::from_utf8_lossy(data));
+//!         data.len() as i64
+//!     }
+//!     fn read(&mut self, _fd: i32, _buf: &mut [u8]) -> i64 { 0 }
+//!     fn is_tty(&mut self, _fd: i32) -> bool { false }
+//!     fn clock(&mut self, _id: i32) -> Option<(i64, i64)> { Some((0, 0)) }
+//!     fn random(&mut self, buf: &mut [u8]) { buf.fill(4) }
+//! }
+//!
+//! let elf = std::fs::read("hello.elf").unwrap();
+//! let mut process = Process::load(&elf, &[b"hello"], &[], [0; 16]).unwrap();
+//! let exit = process.run(&mut Terminal).unwrap();
+//! println!("{exit}");
+//! ```
+//!
+//! Not yet: dynamically linked programs, files, `fork`/`exec`, threads and
+//! signal handlers.
 
 #![forbid(unsafe_code)]
+
+mod elf;
+mod host;
+mod memory;
+mod process;
+mod syscall;
+
+pub use elf::{LoadError, LoadedElf};
+pub use host::Host;
+pub use memory::{GuestMemory, PAGE_SIZE};
+pub use process::{Exit, Process, Signal};

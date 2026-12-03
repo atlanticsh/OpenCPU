@@ -1,0 +1,133 @@
+//! Loading static RISC-V ELF64 executables.
+
+use std::fmt;
+
+use opencpu_interp::Memory;
+
+use crate::memory::{GuestMemory, page_ceil};
+
+/// Why an executable could not be loaded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoadError {
+    /// Not an ELF file, or a truncated one.
+    NotElf,
+    /// An ELF file, but not a 64-bit little-endian RISC-V executable.
+    WrongArchitecture,
+    /// Needs a dynamic loader (`PT_INTERP`), which is not supported yet.
+    Dynamic,
+    /// Not an executable (`ET_EXEC` or a static `ET_DYN`).
+    NotExecutable,
+    /// A segment's bytes lie outside the file.
+    BadSegment,
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            LoadError::NotElf => "not an ELF file",
+            LoadError::WrongArchitecture => "not a 64-bit little-endian RISC-V executable",
+            LoadError::Dynamic => {
+                "dynamically linked executables are not supported yet (link with -static)"
+            }
+            LoadError::NotExecutable => "not an executable",
+            LoadError::BadSegment => "a program segment lies outside the file",
+        })
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+/// What the loader learned about the executable, for the initial stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadedElf {
+    /// Entry point.
+    pub entry: u64,
+    /// Guest address of the program headers (`AT_PHDR`), 0 if not loaded.
+    pub phdr: u64,
+    /// Size of one program header (`AT_PHENT`).
+    pub phent: u64,
+    /// Number of program headers (`AT_PHNUM`).
+    pub phnum: u64,
+    /// First page after the highest segment: where the heap (`brk`) starts.
+    pub end: u64,
+}
+
+const PT_LOAD: u32 = 1;
+const PT_INTERP: u32 = 3;
+const PT_PHDR: u32 = 6;
+const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
+const EM_RISCV: u16 = 243;
+
+/// Maps the executable's `PT_LOAD` segments into `mem`.
+pub fn load(elf: &[u8], mem: &mut GuestMemory) -> Result<LoadedElf, LoadError> {
+    let bytes = |o: usize, n: usize| {
+        o.checked_add(n)
+            .and_then(|end| elf.get(o..end))
+            .ok_or(LoadError::NotElf)
+    };
+    let u16_at = |o| bytes(o, 2).map(|b| u16::from_le_bytes(b.try_into().unwrap()));
+    let u32_at = |o| bytes(o, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let u64_at = |o| bytes(o, 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+
+    if bytes(0, 4)? != b"\x7fELF" {
+        return Err(LoadError::NotElf);
+    }
+    // ELFCLASS64, little-endian, RISC-V.
+    if bytes(4, 2)? != [2, 1] || u16_at(18)? != EM_RISCV {
+        return Err(LoadError::WrongArchitecture);
+    }
+    if !matches!(u16_at(16)?, ET_EXEC | ET_DYN) {
+        return Err(LoadError::NotExecutable);
+    }
+
+    let entry = u64_at(24)?;
+    let phoff = u64_at(32)? as usize;
+    let phent = u64::from(u16_at(54)?);
+    let phnum = u64::from(u16_at(56)?);
+
+    let mut phdr = 0;
+    let mut end = 0;
+    for i in 0..phnum as usize {
+        let ph = phoff + i * phent as usize;
+        let kind = u32_at(ph)?;
+        let offset = u64_at(ph + 8)?;
+        let vaddr = u64_at(ph + 16)?;
+        let filesz = u64_at(ph + 32)?;
+        let memsz = u64_at(ph + 40)?;
+        match kind {
+            PT_INTERP => return Err(LoadError::Dynamic),
+            PT_PHDR => phdr = vaddr,
+            PT_LOAD => {
+                let data = usize::try_from(offset)
+                    .ok()
+                    .zip(usize::try_from(filesz).ok())
+                    .and_then(|(o, n)| elf.get(o..o.checked_add(n)?))
+                    .ok_or(LoadError::BadSegment)?;
+                mem.map(vaddr, memsz.max(filesz));
+                mem.write(vaddr, data).map_err(|_| LoadError::BadSegment)?;
+                // Program headers inside this segment: their guest address.
+                let ph_bytes = phent * phnum;
+                if phdr == 0
+                    && (phoff as u64) >= offset
+                    && phoff as u64 + ph_bytes <= offset + filesz
+                {
+                    phdr = vaddr + (phoff as u64 - offset);
+                }
+                let seg_end = vaddr
+                    .checked_add(memsz)
+                    .and_then(page_ceil)
+                    .ok_or(LoadError::BadSegment)?;
+                end = end.max(seg_end);
+            }
+            _ => {}
+        }
+    }
+    Ok(LoadedElf {
+        entry,
+        phdr,
+        phent,
+        phnum,
+        end,
+    })
+}

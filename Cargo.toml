@@ -16,6 +16,8 @@ members = [
     "crates/opencpu-runtime",
     "crates/opencpu-user",
     "crates/opencpu-system",
+    "crates/opencpu-cli",
+    "crates/opencpu-wasm",
 ]
 
 [workspace.package]
@@ -27,8 +29,15 @@ homepage = "https://github.com/atlanticsh/OpenCPU"
 keywords = ["emulator", "wasm", "binary-translation", "jit", "cpu"]
 categories = ["emulators", "wasm", "compilers"]
 
+[profile.release]
+# Smaller, faster Wasm for the browser examples.
+opt-level = 3
+lto = true
+codegen-units = 1
+
 [workspace.dependencies]
 opencpu-ir = { path = "crates/opencpu-ir", version = "0.0.0" }
 opencpu-decode-riscv = { path = "crates/opencpu-decode-riscv", version = "0.0.0" }
 opencpu-lift-riscv = { path = "crates/opencpu-lift-riscv", version = "0.0.0" }
 opencpu-interp = { path = "crates/opencpu-interp", version = "0.0.0" }
+opencpu-user = { path = "crates/opencpu-user", version = "0.0.0" }
