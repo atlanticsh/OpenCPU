@@ -14,6 +14,8 @@ members = [
     "crates/opencpu-backend-wasm",
     "crates/opencpu-backend-cranelift",
     "crates/opencpu-runtime",
+    "crates/opencpu-user",
+    "crates/opencpu-system",
 ]
 
 [workspace.package]
