@@ -248,6 +248,44 @@ pub(crate) fn check_op(
             None
         }
         Op::Fence(_) => None,
+        Op::AtomicRmw {
+            ty: t,
+            addr,
+            value,
+            flags: f,
+            ..
+        } => {
+            exact(addr, Type::I64, "i64")?;
+            flags(f.align)?;
+            if !t.is_int() {
+                return Err(ErrorKind::UnsupportedType {
+                    op: "atomic_rmw",
+                    ty: t,
+                });
+            }
+            exact(value, t, "the access type")?;
+            Some(t)
+        }
+        Op::AtomicCas {
+            ty: t,
+            addr,
+            expected,
+            new,
+            flags: f,
+            ..
+        } => {
+            exact(addr, Type::I64, "i64")?;
+            flags(f.align)?;
+            if !t.is_int() {
+                return Err(ErrorKind::UnsupportedType {
+                    op: "atomic_cas",
+                    ty: t,
+                });
+            }
+            exact(expected, t, "the access type")?;
+            exact(new, t, "the access type")?;
+            Some(t)
+        }
         Op::TrapIf { cond, .. } => {
             exact(cond, Type::Bool, "bool")?;
             None

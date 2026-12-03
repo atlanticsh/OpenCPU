@@ -80,6 +80,31 @@ fn write_stmt(f: &mut fmt::Formatter<'_>, regs: &[RegInfo], stmt: &Stmt) -> fmt:
         Op::Load { ty, addr, flags } => write!(f, "{name}.{ty} {addr} {flags}"),
         Op::Store { addr, value, flags } => write!(f, "{name} {addr}, {value} {flags}"),
         Op::Fence(kind) => write!(f, "{name} {}", kind.name()),
+        Op::AtomicRmw {
+            op,
+            ty,
+            addr,
+            value,
+            flags,
+            order,
+        } => write!(
+            f,
+            "{name}.{}.{ty} {addr}, {value} {flags} {}",
+            op.name(),
+            order.name()
+        ),
+        Op::AtomicCas {
+            ty,
+            addr,
+            expected,
+            new,
+            flags,
+            order,
+        } => write!(
+            f,
+            "{name}.{ty} {addr}, {expected}, {new} {flags} {}",
+            order.name()
+        ),
         Op::TrapIf { cond, kind } => write!(f, "{name} {cond}, {}", kind.name()),
     }
 }

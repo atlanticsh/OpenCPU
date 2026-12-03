@@ -6,11 +6,11 @@
 //! the memory and how execution continues (next pc, exit, fault).
 
 use opencpu_decode_riscv::{
-    BranchOp, Inst, LoadOp, Op32Op, OpImm32Op, OpImmOp, OpOp, Reg, StoreOp, decode_compressed,
-    decode_word,
+    AmoOp, AmoWidth, BranchOp, Inst, LoadOp, Op32Op, OpImm32Op, OpImmOp, OpOp, Reg, StoreOp,
+    decode_compressed, decode_word,
 };
 use opencpu_interp::{BlockExit, FlatMemory, Interpreter, Memory, RegFile};
-use opencpu_ir::{ExitReason, RegId};
+use opencpu_ir::{ExitReason, RegId, TrapKind};
 use opencpu_lift_riscv::{REGS, lift_block};
 
 const CODE: u64 = 0x1_0000;
@@ -22,10 +22,31 @@ enum Outcome {
     Next(u64),
     Exit(ExitReason),
     Fault { addr: u64, write: bool },
+    Trap(TrapKind),
 }
 
+/// The reference's LR/SC reservation: address and the value `lr` read.
+type Reservation = Option<(u64, u64)>;
+
 /// The reference: RV64I semantics straight from the specification.
-fn reference(inst: Inst, pc: u64, len: u64, x: &mut [u64; 32], mem: &mut FlatMemory) -> Outcome {
+/// A 32-bit value sign-extended to 64 bits (both operands of `.w` atomics
+/// compare this way, so unsigned min/max of sign-extended values matches the
+/// 32-bit unsigned order).
+fn sext_width(v: u64, width: AmoWidth) -> u64 {
+    match width {
+        AmoWidth::W => v as u32 as i32 as i64 as u64,
+        AmoWidth::D => v,
+    }
+}
+
+fn reference(
+    inst: Inst,
+    pc: u64,
+    len: u64,
+    x: &mut [u64; 32],
+    mem: &mut FlatMemory,
+    res: &mut Reservation,
+) -> Outcome {
     let r = |x: &[u64; 32], reg: Reg| x[reg.index() as usize];
     let set = |x: &mut [u64; 32], reg: Reg, v: u64| {
         if !reg.is_zero() {
@@ -138,6 +159,18 @@ fn reference(inst: Inst, pc: u64, len: u64, x: &mut [u64; 32], mem: &mut FlatMem
                 OpOp::Sra => ((a as i64) >> sh) as u64,
                 OpOp::Or => a | b,
                 OpOp::And => a & b,
+                OpOp::Mul => a.wrapping_mul(b),
+                OpOp::Mulh => ((a as i64 as i128 * b as i64 as i128) >> 64) as u64,
+                OpOp::Mulhsu => ((a as i64 as i128 * b as i128) >> 64) as u64,
+                OpOp::Mulhu => ((a as u128 * b as u128) >> 64) as u64,
+                OpOp::Div if b == 0 => u64::MAX,
+                OpOp::Div => (a as i64).wrapping_div(b as i64) as u64,
+                OpOp::Divu if b == 0 => u64::MAX,
+                OpOp::Divu => a / b,
+                OpOp::Rem if b == 0 => a,
+                OpOp::Rem => (a as i64).wrapping_rem(b as i64) as u64,
+                OpOp::Remu if b == 0 => a,
+                OpOp::Remu => a % b,
             };
             set(x, rd, v);
         }
@@ -161,8 +194,90 @@ fn reference(inst: Inst, pc: u64, len: u64, x: &mut [u64; 32], mem: &mut FlatMem
                 Op32Op::Sllw => a << sh,
                 Op32Op::Srlw => a >> sh,
                 Op32Op::Sraw => ((a as i32) >> sh) as u32,
+                Op32Op::Mulw => a.wrapping_mul(b),
+                Op32Op::Divw if b == 0 => u32::MAX,
+                Op32Op::Divw => (a as i32).wrapping_div(b as i32) as u32,
+                Op32Op::Divuw if b == 0 => u32::MAX,
+                Op32Op::Divuw => a / b,
+                Op32Op::Remw if b == 0 => a,
+                Op32Op::Remw => (a as i32).wrapping_rem(b as i32) as u32,
+                Op32Op::Remuw if b == 0 => a,
+                Op32Op::Remuw => a % b,
             };
             set(x, rd, v as i32 as i64 as u64);
+        }
+        Inst::Lr { width, rd, rs1, .. } => {
+            let addr = r(x, rs1);
+            let size = width.size() as usize;
+            if addr % size as u64 != 0 {
+                return Outcome::Trap(TrapKind::MisalignedAccess);
+            }
+            let mut buf = [0u8; 8];
+            if mem.read(addr, &mut buf[..size]).is_err() {
+                return Outcome::Fault { addr, write: false };
+            }
+            let v = sext_width(u64::from_le_bytes(buf), width);
+            set(x, rd, v);
+            *res = Some((addr, v));
+        }
+        Inst::Sc {
+            width,
+            rd,
+            rs1,
+            rs2,
+            ..
+        } => {
+            let addr = r(x, rs1);
+            let size = width.size() as usize;
+            if addr % size as u64 != 0 {
+                return Outcome::Trap(TrapKind::MisalignedAccess);
+            }
+            // Like the lifter, an SC always accesses memory, so it may fault
+            // even without a reservation.
+            let mut buf = [0u8; 8];
+            if mem.read(addr, &mut buf[..size]).is_err() {
+                return Outcome::Fault { addr, write: true };
+            }
+            let current = sext_width(u64::from_le_bytes(buf), width);
+            let ok = matches!(*res, Some((a, v)) if a == addr && v == current);
+            if ok {
+                mem.write(addr, &r(x, rs2).to_le_bytes()[..size]).unwrap();
+            }
+            set(x, rd, u64::from(!ok));
+            *res = None;
+        }
+        Inst::Amo {
+            op,
+            width,
+            rd,
+            rs1,
+            rs2,
+            ..
+        } => {
+            let addr = r(x, rs1);
+            let size = width.size() as usize;
+            if addr % size as u64 != 0 {
+                return Outcome::Trap(TrapKind::MisalignedAccess);
+            }
+            let mut buf = [0u8; 8];
+            if mem.read(addr, &mut buf[..size]).is_err() {
+                return Outcome::Fault { addr, write: true };
+            }
+            let old = sext_width(u64::from_le_bytes(buf), width);
+            let val = sext_width(r(x, rs2), width);
+            let new = match op {
+                AmoOp::Swap => val,
+                AmoOp::Add => old.wrapping_add(val),
+                AmoOp::Xor => old ^ val,
+                AmoOp::And => old & val,
+                AmoOp::Or => old | val,
+                AmoOp::Min => (old as i64).min(val as i64) as u64,
+                AmoOp::Max => (old as i64).max(val as i64) as u64,
+                AmoOp::Minu => old.min(val),
+                AmoOp::Maxu => old.max(val),
+            };
+            mem.write(addr, &new.to_le_bytes()[..size]).unwrap();
+            set(x, rd, old);
         }
         Inst::Fence { .. } | Inst::FenceTso => {}
         Inst::FenceI => return Outcome::Exit(ExitReason::SyncInstructionCache),
@@ -194,7 +309,10 @@ fn lifted(word: u32, len: u64, pc: u64, regs: &mut RegFile, mem: &mut FlatMemory
             assert_eq!(p, pc);
             Outcome::Fault { addr, write }
         }
-        BlockExit::Trap { kind, .. } => panic!("unexpected trap {kind:?} for {word:#010x}"),
+        BlockExit::Trap { kind, pc: p } => {
+            assert_eq!(p, pc);
+            Outcome::Trap(kind)
+        }
     }
 }
 
@@ -222,8 +340,8 @@ impl Rng {
     }
 }
 
-const OPCODES: [u32; 13] = [
-    0x03, 0x0f, 0x13, 0x17, 0x1b, 0x23, 0x33, 0x37, 0x3b, 0x63, 0x67, 0x6f, 0x73,
+const OPCODES: [u32; 14] = [
+    0x2f, 0x03, 0x0f, 0x13, 0x17, 0x1b, 0x23, 0x33, 0x37, 0x3b, 0x63, 0x67, 0x6f, 0x73,
 ];
 
 #[test]
@@ -257,6 +375,12 @@ fn matches_reference_model() {
                 4,
             )
         };
+        // fence.tso is a single encoding that random words rarely hit.
+        let (word, len) = if checked == 0 {
+            (0x8330_000f, 4)
+        } else {
+            (word, len)
+        };
         let decoded = if len == 2 {
             decode_compressed(word as u16)
         } else {
@@ -279,6 +403,15 @@ fn matches_reference_model() {
             let target = DATA + rng.next() % (DATA_SIZE as u64 + 8);
             x[rs1.index() as usize] = target.wrapping_sub(offset as i64 as u64);
         }
+        // Atomics: mostly aligned addresses in the data region.
+        if let Inst::Lr { rs1, .. } | Inst::Sc { rs1, .. } | Inst::Amo { rs1, .. } = inst
+            && !rs1.is_zero()
+            && !rng.next().is_multiple_of(8)
+        {
+            let slot = rng.next() % (DATA_SIZE as u64 / 8 + 1);
+            let skew = [0, 0, 0, 4, 2][rng.next() as usize % 5];
+            x[rs1.index() as usize] = DATA + slot * 8 + skew;
+        }
         let pc = CODE + (rng.next() % 2048) * 2;
 
         let mut mem_ref = FlatMemory::new(DATA, DATA_SIZE);
@@ -291,7 +424,7 @@ fn matches_reference_model() {
             regs.set(RegId(i as u16), u128::from(*v));
         }
 
-        let expected = reference(inst, pc, len, &mut x, &mut mem_ref);
+        let expected = reference(inst, pc, len, &mut x, &mut mem_ref, &mut None);
         let actual = lifted(word, len, pc, &mut regs, &mut mem_ir);
 
         let ctx = || format!("{word:#010x} `{inst}` at {pc:#x}");
@@ -311,7 +444,7 @@ fn matches_reference_model() {
         checked += 1;
     }
 
-    // Every RV64I + Zifencei mnemonic was exercised.
-    assert_eq!(seen.len(), 54, "mnemonics seen: {seen:?}");
+    // Every RV64IMA + Zifencei mnemonic was exercised.
+    assert_eq!(seen.len(), 89, "mnemonics seen: {seen:?}");
     assert!(compressed > cases / 8, "only {compressed} compressed cases");
 }

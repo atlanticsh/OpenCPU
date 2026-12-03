@@ -4,8 +4,8 @@ use alloc::vec::Vec;
 
 use crate::validate::{check_op, check_terminator};
 use crate::{
-    BinaryOp, Block, ConvertOp, FenceKind, GuestInst, IntCC, MemFlags, Op, RegId, RegInfo, Stmt,
-    Terminator, TrapKind, Type, UnaryOp, Value,
+    AtomicRmwOp, BinaryOp, Block, ConvertOp, FenceKind, GuestInst, IntCC, MemFlags, MemOrder, Op,
+    RegId, RegInfo, Stmt, Terminator, TrapKind, Type, UnaryOp, Value,
 };
 
 /// Builds a [`Block`], type-checking every operation as it is added.
@@ -199,6 +199,44 @@ impl BlockBuilder {
 
     pub fn fence(&mut self, kind: FenceKind) {
         self.push(Op::Fence(kind));
+    }
+
+    pub fn atomic_rmw(
+        &mut self,
+        op: AtomicRmwOp,
+        ty: Type,
+        addr: Value,
+        value: Value,
+        flags: MemFlags,
+        order: MemOrder,
+    ) -> Value {
+        self.push_value(Op::AtomicRmw {
+            op,
+            ty,
+            addr,
+            value,
+            flags,
+            order,
+        })
+    }
+
+    pub fn atomic_cas(
+        &mut self,
+        ty: Type,
+        addr: Value,
+        expected: Value,
+        new: Value,
+        flags: MemFlags,
+        order: MemOrder,
+    ) -> Value {
+        self.push_value(Op::AtomicCas {
+            ty,
+            addr,
+            expected,
+            new,
+            flags,
+            order,
+        })
     }
 
     pub fn trap_if(&mut self, cond: Value, kind: TrapKind) {

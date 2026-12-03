@@ -7,7 +7,8 @@
 
 use crate::Reg;
 
-/// A decoded RV64I (+ Zifencei) instruction.
+/// A decoded RV64 instruction (I, M, A, C, Zifencei). Compressed
+/// instructions decode to the base instruction they expand to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Inst {
     /// `rd = sext(imm)`. `imm` holds the full value with the low 12 bits zero.
@@ -75,6 +76,31 @@ pub enum Inst {
     FenceTso,
     /// `fence.i` (Zifencei): synchronizes instruction fetch with prior stores.
     FenceI,
+    /// Load-reserved (A): `rd = sext(mem[rs1])` and reserve the address.
+    Lr {
+        width: AmoWidth,
+        order: AmoOrder,
+        rd: Reg,
+        rs1: Reg,
+    },
+    /// Store-conditional (A): store `rs2` at `rs1` if the reservation still
+    /// holds; `rd` = 0 on success, 1 on failure.
+    Sc {
+        width: AmoWidth,
+        order: AmoOrder,
+        rd: Reg,
+        rs1: Reg,
+        rs2: Reg,
+    },
+    /// Atomic memory operation (A): `rd = sext(mem[rs1]); mem[rs1] = op(mem[rs1], rs2)`.
+    Amo {
+        op: AmoOp,
+        width: AmoWidth,
+        order: AmoOrder,
+        rd: Reg,
+        rs1: Reg,
+        rs2: Reg,
+    },
     /// Environment call (system call).
     Ecall,
     /// Breakpoint.
@@ -99,6 +125,15 @@ impl Inst {
             Inst::Fence { .. } => "fence",
             Inst::FenceTso => "fence.tso",
             Inst::FenceI => "fence.i",
+            Inst::Lr { width, .. } => match width {
+                AmoWidth::W => "lr.w",
+                AmoWidth::D => "lr.d",
+            },
+            Inst::Sc { width, .. } => match width {
+                AmoWidth::W => "sc.w",
+                AmoWidth::D => "sc.d",
+            },
+            Inst::Amo { op, width, .. } => op.with_width(*width),
             Inst::Ecall => "ecall",
             Inst::Ebreak => "ebreak",
         }
@@ -231,6 +266,14 @@ op_enum! {
         Sra => "sra",
         Or => "or",
         And => "and",
+        Mul => "mul",
+        Mulh => "mulh",
+        Mulhsu => "mulhsu",
+        Mulhu => "mulhu",
+        Div => "div",
+        Divu => "divu",
+        Rem => "rem",
+        Remu => "remu",
     }
 }
 
@@ -252,6 +295,92 @@ op_enum! {
         Sllw => "sllw",
         Srlw => "srlw",
         Sraw => "sraw",
+        Mulw => "mulw",
+        Divw => "divw",
+        Divuw => "divuw",
+        Remw => "remw",
+        Remuw => "remuw",
+    }
+}
+
+op_enum! {
+    /// Width of an atomic memory operation.
+    AmoWidth {
+        W => "w",
+        D => "d",
+    }
+}
+
+impl AmoWidth {
+    /// Access size in bytes.
+    pub const fn size(self) -> u8 {
+        match self {
+            AmoWidth::W => 4,
+            AmoWidth::D => 8,
+        }
+    }
+}
+
+op_enum! {
+    /// Atomic read-modify-write operations (A extension).
+    AmoOp {
+        Swap => "amoswap",
+        Add => "amoadd",
+        Xor => "amoxor",
+        And => "amoand",
+        Or => "amoor",
+        Min => "amomin",
+        Max => "amomax",
+        Minu => "amominu",
+        Maxu => "amomaxu",
+    }
+}
+
+impl AmoOp {
+    /// The mnemonic with its width, without ordering suffix (`amoadd.w`).
+    pub const fn with_width(self, width: AmoWidth) -> &'static str {
+        use AmoWidth::{D, W};
+        match (self, width) {
+            (AmoOp::Swap, W) => "amoswap.w",
+            (AmoOp::Swap, D) => "amoswap.d",
+            (AmoOp::Add, W) => "amoadd.w",
+            (AmoOp::Add, D) => "amoadd.d",
+            (AmoOp::Xor, W) => "amoxor.w",
+            (AmoOp::Xor, D) => "amoxor.d",
+            (AmoOp::And, W) => "amoand.w",
+            (AmoOp::And, D) => "amoand.d",
+            (AmoOp::Or, W) => "amoor.w",
+            (AmoOp::Or, D) => "amoor.d",
+            (AmoOp::Min, W) => "amomin.w",
+            (AmoOp::Min, D) => "amomin.d",
+            (AmoOp::Max, W) => "amomax.w",
+            (AmoOp::Max, D) => "amomax.d",
+            (AmoOp::Minu, W) => "amominu.w",
+            (AmoOp::Minu, D) => "amominu.d",
+            (AmoOp::Maxu, W) => "amomaxu.w",
+            (AmoOp::Maxu, D) => "amomaxu.d",
+        }
+    }
+}
+
+/// The ordering bits of an atomic instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AmoOrder {
+    /// Acquire: later accesses cannot be observed before this one.
+    pub aq: bool,
+    /// Release: earlier accesses are observed before this one.
+    pub rl: bool,
+}
+
+impl AmoOrder {
+    /// The mnemonic suffix: `""`, `".aq"`, `".rl"` or `".aqrl"`.
+    pub const fn suffix(self) -> &'static str {
+        match (self.aq, self.rl) {
+            (false, false) => "",
+            (true, false) => ".aq",
+            (false, true) => ".rl",
+            (true, true) => ".aqrl",
+        }
     }
 }
 

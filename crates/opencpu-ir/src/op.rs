@@ -65,6 +65,28 @@ pub enum Op {
     },
     /// Orders memory accesses before and after it.
     Fence(FenceKind),
+    /// Atomically reads `ty` bytes at `addr`, combines them with `value` by
+    /// `op` and writes the result back. Defines the value read (the old one).
+    /// May fault like [`Op::Load`].
+    AtomicRmw {
+        op: AtomicRmwOp,
+        ty: Type,
+        addr: Value,
+        value: Value,
+        flags: MemFlags,
+        order: MemOrder,
+    },
+    /// Atomically reads `ty` bytes at `addr` and, if they equal `expected`,
+    /// writes `new`. Defines the value read; the exchange happened if it equals
+    /// `expected`. May fault like [`Op::Load`].
+    AtomicCas {
+        ty: Type,
+        addr: Value,
+        expected: Value,
+        new: Value,
+        flags: MemFlags,
+        order: MemOrder,
+    },
     /// Raises the guest exception `kind` at the current guest instruction if
     /// `cond` is true, as a precise exception.
     TrapIf { cond: Value, kind: TrapKind },
@@ -85,6 +107,8 @@ impl Op {
             Op::Load { .. } => "load",
             Op::Store { .. } => "store",
             Op::Fence(_) => "fence",
+            Op::AtomicRmw { .. } => "atomic_rmw",
+            Op::AtomicCas { .. } => "atomic_cas",
             Op::TrapIf { .. } => "trap_if",
         }
     }
@@ -122,6 +146,20 @@ impl Op {
                 f(value);
             }
             Op::TrapIf { cond, .. } => f(cond),
+            Op::AtomicRmw { addr, value, .. } => {
+                f(addr);
+                f(value);
+            }
+            Op::AtomicCas {
+                addr,
+                expected,
+                new,
+                ..
+            } => {
+                f(addr);
+                f(expected);
+                f(new);
+            }
         }
     }
 }
@@ -284,6 +322,44 @@ impl MemFlags {
 }
 
 named_enum! {
+    /// Read-modify-write operations of [`Op::AtomicRmw`].
+    AtomicRmwOp {
+        /// Store `value`.
+        Xchg => "xchg",
+        Add => "add",
+        Sub => "sub",
+        And => "and",
+        Or => "or",
+        Xor => "xor",
+        /// Signed minimum.
+        SMin => "smin",
+        /// Signed maximum.
+        SMax => "smax",
+        /// Unsigned minimum.
+        UMin => "umin",
+        /// Unsigned maximum.
+        UMax => "umax",
+    }
+}
+
+named_enum! {
+    /// Ordering of an atomic access relative to other memory accesses.
+    MemOrder {
+        /// Atomic, but no ordering.
+        Relaxed => "relaxed",
+        /// Later accesses cannot be observed before this one.
+        Acquire => "acquire",
+        /// Earlier accesses are observed before this one.
+        Release => "release",
+        /// Both acquire and release.
+        AcqRel => "acq_rel",
+        /// Acquire and release, in a single total order with other
+        /// sequentially consistent accesses.
+        SeqCst => "seq_cst",
+    }
+}
+
+named_enum! {
     /// Memory ordering fences, from weakest to strongest.
     FenceKind {
         /// Earlier loads are ordered before later loads and stores.
@@ -309,6 +385,8 @@ named_enum! {
         FetchFault => "fetch_fault",
         /// Integer division error (x86 `#DE`).
         DivideError => "divide_error",
+        /// A memory access that must be aligned is not (RISC-V atomics).
+        MisalignedAccess => "misaligned_access",
     }
 }
 

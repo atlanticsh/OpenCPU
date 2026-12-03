@@ -5,47 +5,96 @@
 //! (jump, branch, `ecall`, `ebreak`, `fence.i`), an undecodable instruction, or
 //! the instruction limit.
 //!
-//! Supported ISA: RV64I, C (without floating-point loads and stores) and
-//! Zifencei, in user mode.
+//! Supported ISA: RV64I, M, A, C (without floating-point loads and stores)
+//! and Zifencei, in user mode.
 //!
 //! Guest registers are the IR registers `RegId(0)` to `RegId(31)` of
 //! [`REGS`], 8 bytes each. `x0` is in the table so that indices match, but the
 //! lifter never reads it (it is the constant 0) or writes it (writes are
 //! dropped).
 //!
+//! `lr`/`sc` are emulated with compare-and-swap: `lr` records the address and
+//! the value it read in three extra registers ([`RES_VALID`], [`RES_ADDR`],
+//! [`RES_VALUE`]), and `sc` succeeds if the reservation is on the same address
+//! and memory still holds that value. All-zero registers mean no reservation.
+//! Like every LR/SC emulation built on CAS, it cannot see a store that wrote
+//! back the same value (the ABA case), which the RISC-V memory model allows
+//! an implementation to miss only in the other direction; real programs use
+//! LR/SC for compare-and-swap loops, where this is harmless.
+//!
 //! With the C extension every jump target is 2-byte aligned (`jal` offsets are
 //! even and `jalr` clears bit 0), so instruction-address-misaligned
-//! exceptions cannot happen. Misaligned memory accesses are performed as the
-//! guest
-//! asks, as Linux does for user programs.
+//! exceptions cannot happen. Misaligned loads and stores are performed as the
+//! guest asks, as Linux does for user programs; misaligned atomics raise
+//! `misaligned_access`, as the A extension requires.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
 use opencpu_decode_riscv::{
-    BranchOp, DecodeError, FenceSet, Inst, LoadOp, Op32Op, OpImm32Op, OpImmOp, OpOp, Reg, StoreOp,
-    decode,
+    AmoOp, AmoOrder, AmoWidth, BranchOp, DecodeError, FenceSet, Inst, LoadOp, Op32Op, OpImm32Op,
+    OpImmOp, OpOp, Reg, StoreOp, decode,
 };
 use opencpu_ir::{
-    BinaryOp, Block, BlockBuilder, ExitReason, FenceKind, IntCC, JumpHint, MemFlags, RegId,
-    RegInfo, Terminator, TrapKind, Type, Value,
+    AtomicRmwOp, BinaryOp, Block, BlockBuilder, Endian, ExitReason, FenceKind, IntCC, JumpHint,
+    MemFlags, MemOrder, RegId, RegInfo, Terminator, TrapKind, Type, Value,
 };
 
-/// The RV64 integer register file: `x0`…`x31`, by ABI name, 8 bytes each.
-pub static REGS: [RegInfo; 32] = {
+/// The RV64 integer register file: `x0`…`x31`, by ABI name, 8 bytes each,
+/// followed by the LR/SC reservation registers.
+pub static REGS: [RegInfo; 35] = {
     let names = [
-        "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4",
-        "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4",
-        "t5", "t6",
+        "zero",
+        "ra",
+        "sp",
+        "gp",
+        "tp",
+        "t0",
+        "t1",
+        "t2",
+        "s0",
+        "s1",
+        "a0",
+        "a1",
+        "a2",
+        "a3",
+        "a4",
+        "a5",
+        "a6",
+        "a7",
+        "s2",
+        "s3",
+        "s4",
+        "s5",
+        "s6",
+        "s7",
+        "s8",
+        "s9",
+        "s10",
+        "s11",
+        "t3",
+        "t4",
+        "t5",
+        "t6",
+        "res_valid",
+        "res_addr",
+        "res_value",
     ];
-    let mut regs = [RegInfo { name: "", size: 8 }; 32];
+    let mut regs = [RegInfo { name: "", size: 8 }; 35];
     let mut i = 0;
-    while i < 32 {
+    while i < names.len() {
         regs[i].name = names[i];
         i += 1;
     }
     regs
 };
+
+/// Nonzero while an `lr` reservation is held.
+pub const RES_VALID: RegId = RegId(32);
+/// Address of the `lr` reservation.
+pub const RES_ADDR: RegId = RegId(33);
+/// Value `lr` read at [`RES_ADDR`].
+pub const RES_VALUE: RegId = RegId(34);
 
 /// The IR register of a guest integer register.
 pub const fn reg_id(reg: Reg) -> RegId {
@@ -266,6 +315,14 @@ fn lift_inst(b: &mut BlockBuilder, pc: u64, len: u8, inst: Inst) -> Option<Termi
                 OpOp::Sra => b.binary(BinaryOp::SShr, a, c),
                 OpOp::Or => b.binary(BinaryOp::Or, a, c),
                 OpOp::And => b.binary(BinaryOp::And, a, c),
+                OpOp::Mul => b.binary(BinaryOp::Mul, a, c),
+                OpOp::Mulh => b.binary(BinaryOp::SMulHi, a, c),
+                OpOp::Mulhsu => b.binary(BinaryOp::SUMulHi, a, c),
+                OpOp::Mulhu => b.binary(BinaryOp::UMulHi, a, c),
+                OpOp::Div => divide(b, DivKind::Div, a, c),
+                OpOp::Divu => divide(b, DivKind::Divu, a, c),
+                OpOp::Rem => divide(b, DivKind::Rem, a, c),
+                OpOp::Remu => divide(b, DivKind::Remu, a, c),
             };
             write(b, rd, v);
         }
@@ -291,22 +348,24 @@ fn lift_inst(b: &mut BlockBuilder, pc: u64, len: u8, inst: Inst) -> Option<Termi
             }
             let a = read(b, rs1);
             let a = b.trunc(a, Type::I32);
-            // 32-bit shifts use the low 5 bits of rs2: the IR takes the amount
-            // modulo the 32-bit width, so rs2 is used as is.
             let c = read(b, rs2);
             let v = match op {
-                Op32Op::Addw | Op32Op::Subw => {
-                    let c = b.trunc(c, Type::I32);
-                    let op = if op == Op32Op::Addw {
-                        BinaryOp::Add
-                    } else {
-                        BinaryOp::Sub
-                    };
-                    b.binary(op, a, c)
-                }
+                // Shifts use rs2 as is: the IR takes the amount modulo 32.
                 Op32Op::Sllw => b.binary(BinaryOp::Shl, a, c),
                 Op32Op::Srlw => b.binary(BinaryOp::UShr, a, c),
                 Op32Op::Sraw => b.binary(BinaryOp::SShr, a, c),
+                _ => {
+                    let c = b.trunc(c, Type::I32);
+                    match op {
+                        Op32Op::Addw => b.binary(BinaryOp::Add, a, c),
+                        Op32Op::Subw => b.binary(BinaryOp::Sub, a, c),
+                        Op32Op::Mulw => b.binary(BinaryOp::Mul, a, c),
+                        Op32Op::Divw => divide(b, DivKind::Div, a, c),
+                        Op32Op::Divuw => divide(b, DivKind::Divu, a, c),
+                        Op32Op::Remw => divide(b, DivKind::Rem, a, c),
+                        _ => divide(b, DivKind::Remu, a, c),
+                    }
+                }
             };
             let v = b.sext(v, Type::I64);
             write(b, rd, v);
@@ -317,11 +376,179 @@ fn lift_inst(b: &mut BlockBuilder, pc: u64, len: u8, inst: Inst) -> Option<Termi
             }
         }
         Inst::FenceTso => b.fence(FenceKind::AcqRel),
+        Inst::Lr {
+            width,
+            order,
+            rd,
+            rs1,
+        } => {
+            let ty = amo_type(width);
+            let addr = aligned_address(b, rs1, width);
+            if order.rl {
+                b.fence(FenceKind::Release);
+            }
+            let value = b.load(ty, addr, amo_flags(width));
+            if order.aq {
+                b.fence(FenceKind::Acquire);
+            }
+            let value = widen(b, value);
+            write(b, rd, value);
+            let one = b.iconst(Type::I64, 1);
+            b.write_reg(RES_VALID, one);
+            b.write_reg(RES_ADDR, addr);
+            b.write_reg(RES_VALUE, value);
+        }
+        Inst::Sc {
+            width,
+            order,
+            rd,
+            rs1,
+            rs2,
+        } => {
+            let ty = amo_type(width);
+            let addr = aligned_address(b, rs1, width);
+            // Reserved on this address?
+            let valid = b.read_reg(RES_VALID, Type::I64);
+            let zero = b.iconst(Type::I64, 0);
+            let valid = b.cmp(IntCC::Ne, valid, zero);
+            let res_addr = b.read_reg(RES_ADDR, Type::I64);
+            let same = b.cmp(IntCC::Eq, res_addr, addr);
+            let reserved = b.binary(BinaryOp::And, valid, same);
+            // Store rs2 if memory still holds what lr read. Without a
+            // reservation, the CAS writes back the expected value, which
+            // changes nothing.
+            let expected = b.read_reg(RES_VALUE, ty);
+            let value = read(b, rs2);
+            let value = narrow(b, value, ty);
+            let new = b.select(reserved, value, expected);
+            let old = b.atomic_cas(ty, addr, expected, new, amo_flags(width), mem_order(order));
+            let unchanged = b.cmp(IntCC::Eq, old, expected);
+            let success = b.binary(BinaryOp::And, reserved, unchanged);
+            let one = b.iconst(Type::I64, 1);
+            let status = b.select(success, zero, one);
+            write(b, rd, status);
+            b.write_reg(RES_VALID, zero);
+        }
+        Inst::Amo {
+            op,
+            width,
+            order,
+            rd,
+            rs1,
+            rs2,
+        } => {
+            let ty = amo_type(width);
+            let addr = aligned_address(b, rs1, width);
+            let value = read(b, rs2);
+            let value = narrow(b, value, ty);
+            let rmw = match op {
+                AmoOp::Swap => AtomicRmwOp::Xchg,
+                AmoOp::Add => AtomicRmwOp::Add,
+                AmoOp::Xor => AtomicRmwOp::Xor,
+                AmoOp::And => AtomicRmwOp::And,
+                AmoOp::Or => AtomicRmwOp::Or,
+                AmoOp::Min => AtomicRmwOp::SMin,
+                AmoOp::Max => AtomicRmwOp::SMax,
+                AmoOp::Minu => AtomicRmwOp::UMin,
+                AmoOp::Maxu => AtomicRmwOp::UMax,
+            };
+            let old = b.atomic_rmw(rmw, ty, addr, value, amo_flags(width), mem_order(order));
+            let old = widen(b, old);
+            write(b, rd, old);
+        }
         Inst::FenceI => return Some(exit(ExitReason::SyncInstructionCache, pc, next)),
         Inst::Ecall => return Some(exit(ExitReason::Syscall, pc, next)),
         Inst::Ebreak => return Some(exit(ExitReason::Breakpoint, pc, next)),
     }
     None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DivKind {
+    Div,
+    Divu,
+    Rem,
+    Remu,
+}
+
+/// RISC-V division and remainder, defined for every input: dividing by zero
+/// gives all ones (quotient) or the dividend (remainder), and the signed
+/// overflow `MIN / -1` gives `MIN` (quotient) or 0 (remainder). The IR leaves
+/// those cases undefined, so the divisor is replaced by 1 first: `MIN / 1` is
+/// already the right overflow result, and the zero case is selected after.
+fn divide(b: &mut BlockBuilder, kind: DivKind, a: Value, d: Value) -> Value {
+    let ty = b.value_type(a);
+    let zero = b.iconst(ty, 0);
+    let one = b.iconst(ty, 1);
+    let by_zero = b.cmp(IntCC::Eq, d, zero);
+    let unsafe_divisor = if matches!(kind, DivKind::Div | DivKind::Rem) {
+        let min = b.iconst(ty, i64::MIN >> (64 - ty.bits()));
+        let minus_one = b.iconst(ty, -1);
+        let a_min = b.cmp(IntCC::Eq, a, min);
+        let d_minus_one = b.cmp(IntCC::Eq, d, minus_one);
+        let overflow = b.binary(BinaryOp::And, a_min, d_minus_one);
+        b.binary(BinaryOp::Or, by_zero, overflow)
+    } else {
+        by_zero
+    };
+    let safe = b.select(unsafe_divisor, one, d);
+    let (op, if_zero) = match kind {
+        DivKind::Div => (BinaryOp::SDiv, b.iconst(ty, -1)),
+        DivKind::Divu => (BinaryOp::UDiv, b.iconst(ty, -1)),
+        DivKind::Rem => (BinaryOp::SRem, a),
+        DivKind::Remu => (BinaryOp::URem, a),
+    };
+    let result = b.binary(op, a, safe);
+    b.select(by_zero, if_zero, result)
+}
+
+const fn amo_type(width: AmoWidth) -> Type {
+    match width {
+        AmoWidth::W => Type::I32,
+        AmoWidth::D => Type::I64,
+    }
+}
+
+const fn amo_flags(width: AmoWidth) -> MemFlags {
+    MemFlags {
+        endian: Endian::Little,
+        align: width.size(),
+    }
+}
+
+const fn mem_order(order: AmoOrder) -> MemOrder {
+    match (order.aq, order.rl) {
+        (false, false) => MemOrder::Relaxed,
+        (true, false) => MemOrder::Acquire,
+        (false, true) => MemOrder::Release,
+        (true, true) => MemOrder::SeqCst,
+    }
+}
+
+/// The address in `rs1`, raising `misaligned_access` unless it is aligned to
+/// the access width, as atomics require.
+fn aligned_address(b: &mut BlockBuilder, rs1: Reg, width: AmoWidth) -> Value {
+    let addr = read(b, rs1);
+    let mask = b.iconst(Type::I64, i64::from(width.size()) - 1);
+    let low = b.binary(BinaryOp::And, addr, mask);
+    let zero = b.iconst(Type::I64, 0);
+    let misaligned = b.cmp(IntCC::Ne, low, zero);
+    b.trap_if(misaligned, TrapKind::MisalignedAccess);
+    addr
+}
+
+/// Sign-extends a 32-bit result to 64 bits; 64-bit values pass through.
+fn widen(b: &mut BlockBuilder, v: Value) -> Value {
+    if b.value_type(v) == Type::I64 {
+        v
+    } else {
+        b.sext(v, Type::I64)
+    }
+}
+
+/// Truncates a 64-bit register value to `ty`.
+fn narrow(b: &mut BlockBuilder, v: Value, ty: Type) -> Value {
+    if ty == Type::I64 { v } else { b.trunc(v, ty) }
 }
 
 fn exit(reason: ExitReason, pc: u64, next_pc: u64) -> Terminator {
