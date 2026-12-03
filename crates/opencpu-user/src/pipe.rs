@@ -1,0 +1,58 @@
+//! Pipes: a byte buffer between a read end and a write end.
+//!
+//! Each end lives in an open file description. When the last description
+//! of the write end goes away (every descriptor closed, in every process),
+//! readers see end of file; when the read end goes away, writers get
+//! `EPIPE` and `SIGPIPE`.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+/// Bytes a pipe holds before writers wait (Linux's default, 64 KiB).
+pub const CAPACITY: usize = 64 * 1024;
+
+#[derive(Debug, Default)]
+pub struct Buffer {
+    pub data: VecDeque<u8>,
+    pub readers: usize,
+    pub writers: usize,
+}
+
+/// One end of a pipe. Dropping it (when its description is closed for
+/// good) updates the count of open ends.
+#[derive(Debug)]
+pub struct End {
+    pub buffer: Rc<RefCell<Buffer>>,
+    pub write: bool,
+}
+
+impl Drop for End {
+    fn drop(&mut self) {
+        let mut b = self.buffer.borrow_mut();
+        if self.write {
+            b.writers -= 1;
+        } else {
+            b.readers -= 1;
+        }
+    }
+}
+
+/// A new pipe's read and write ends.
+pub fn new() -> (End, End) {
+    let buffer = Rc::new(RefCell::new(Buffer {
+        data: VecDeque::new(),
+        readers: 1,
+        writers: 1,
+    }));
+    (
+        End {
+            buffer: Rc::clone(&buffer),
+            write: false,
+        },
+        End {
+            buffer,
+            write: true,
+        },
+    )
+}

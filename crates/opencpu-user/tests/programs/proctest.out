@@ -1,0 +1,27 @@
+fork: waited child, shared 1
+fork: exited 42
+ppid matches: 1
+pipe read 21 bytes:
+line 0
+line 1
+line 2
+big pipe: 200000 bytes
+big writer: exited 0
+exec output: HELLO EXEC
+exec: exited 3
+exec missing: exited 3
+sigpipe: killed by 13
+ignored sigpipe: write -1 errno EPIPE
+handler got 10
+while blocked: 0
+after unblock: 12
+sigsuspend woke with 12
+sigterm: killed by 15
+sigkill: killed by 9
+interrupted read: -1 EINTR
+sigchld: 17
+setpgid: exited 0
+wnohang: 0
+slept: exited 5
+no children: -1 ECHILD
+four children sum 10

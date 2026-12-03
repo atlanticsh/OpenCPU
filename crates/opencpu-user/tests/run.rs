@@ -15,6 +15,8 @@ struct TestHost {
     stderr: Vec<u8>,
     tty: bool,
     input: VecDeque<u8>,
+    /// Monotonic clock: advances 1 ms per reading, so sleeps end.
+    ticks: i64,
 }
 
 impl Host for TestHost {
@@ -49,7 +51,11 @@ impl Host for TestHost {
         (30, 100)
     }
 
-    fn clock(&mut self, _clock_id: i32) -> Option<(i64, i64)> {
+    fn clock(&mut self, clock_id: i32) -> Option<(i64, i64)> {
+        if clock_id == 1 {
+            self.ticks += 1;
+            return Some((self.ticks / 1000, self.ticks % 1000 * 1_000_000));
+        }
         Some((1_700_000_000, 0))
     }
 
@@ -181,11 +187,12 @@ fn interactive_terminal_program() {
 fn ctrl_c_interrupts_a_read() {
     let mut host = TestHost {
         tty: true,
-        input: b"An\x03".iter().copied().collect(),
         ..TestHost::default()
     };
     let elf = read("tests/programs/interact.elf");
     let mut process = Process::load(&elf, &[b"interact"], &[], [7; 16]).unwrap();
+    step_until_blocked(&mut process, &mut host);
+    host.input.extend(b"An\x03");
     let status = step_until_blocked(&mut process, &mut host);
     let StepStatus::Exited(exit) = status else {
         panic!("{status:?}");
@@ -227,4 +234,24 @@ fn file_system_matches_linux() {
     assert_eq!(exit.status().to_string(), status.trim());
     // It cleaned up after itself.
     assert!(process.fs().list(tmp).unwrap().is_empty());
+}
+
+#[test]
+fn processes_pipes_and_signals_match_linux() {
+    // proctest runs itself with execve, by the path in argv[0].
+    let elf = read("tests/programs/proctest.elf");
+    let mut fs = Fs::new();
+    fs.write_file(b"/bin/proctest", &elf, 0o755).unwrap();
+    let mut process =
+        Process::load_with_fs(fs, ROOT, &elf, &[b"/bin/proctest"], &[], [7; 16]).unwrap();
+    let mut host = TestHost::default();
+    let exit = process.run(&mut host).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&host.stdout),
+        String::from_utf8_lossy(&read("tests/programs/proctest.out"))
+    );
+    let status = String::from_utf8(read("tests/programs/proctest.status")).unwrap();
+    assert_eq!(exit.status().to_string(), status.trim());
+    // Every child was reaped.
+    assert_eq!(process.process_count(), 1);
 }

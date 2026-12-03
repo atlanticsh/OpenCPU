@@ -8,9 +8,10 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{IsTerminal, Read, Write};
 use std::process::ExitCode;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use opencpu_user::{Exit, Fs, Host, Process, ROOT};
+use opencpu_interp::InterpError;
+use opencpu_user::{Exit, Fs, Host, Process, ROOT, StepStatus, WOULD_BLOCK};
 
 const USAGE: &str = "\
 Usage: opencpu run [OPTIONS] PROGRAM [ARGS...]
@@ -85,11 +86,61 @@ fn terminal_size() -> Option<(u16, u16)> {
     None
 }
 
+/// Waits up to `timeout_ms` (-1: forever) for input on stdin.
+#[cfg(unix)]
+fn stdin_ready(timeout_ms: i32) -> bool {
+    let mut fd = libc::pollfd {
+        fd: 0,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: polls one valid pollfd.
+    unsafe { libc::poll(&mut fd, 1, timeout_ms) > 0 }
+}
+
+#[cfg(not(unix))]
+fn stdin_ready(timeout_ms: i32) -> bool {
+    if timeout_ms > 0 {
+        std::thread::sleep(Duration::from_millis(timeout_ms as u64));
+    }
+    true
+}
+
+/// Runs the guest; while every process waits, sleeps until there is input
+/// or a guest timer expires.
+fn run(process: &mut Process, host: &mut LocalHost) -> Result<Exit, InterpError> {
+    loop {
+        match process.step(host, 100_000)? {
+            StepStatus::Exited(exit) => return Ok(exit),
+            StepStatus::Running => {}
+            StepStatus::Blocked => {
+                let timeout = match process.timer_deadline() {
+                    Some(deadline) => {
+                        let now = host.start.elapsed().as_nanos() as i128;
+                        ((deadline - now).max(0) / 1_000_000 + 1).min(i128::from(i32::MAX)) as i32
+                    }
+                    None if host.interactive => -1,
+                    // Waiting on each other with no timer: let the guest spin.
+                    None => 0,
+                };
+                if host.interactive {
+                    stdin_ready(timeout);
+                } else if timeout > 0 {
+                    std::thread::sleep(Duration::from_millis(timeout as u64));
+                }
+            }
+        }
+    }
+}
+
 /// The real terminal, clock and randomness of this machine.
 struct LocalHost {
     strace: bool,
     /// The terminal is in raw mode: `\n` alone does not return the cursor.
     raw: bool,
+    /// stdin is a terminal: reads return `WOULD_BLOCK` instead of waiting,
+    /// so keystrokes are seen (Ctrl-C) while the guest is busy.
+    interactive: bool,
     start: Instant,
     random: RandomState,
     random_counter: u64,
@@ -113,6 +164,9 @@ impl Host for LocalHost {
     fn read(&mut self, fd: i32, buf: &mut [u8]) -> i64 {
         if fd != 0 {
             return -9;
+        }
+        if self.interactive && !stdin_ready(0) {
+            return WOULD_BLOCK;
         }
         match std::io::stdin().read(buf) {
             Ok(n) => n as i64,
@@ -328,6 +382,7 @@ fn main() -> ExitCode {
     let mut host = LocalHost {
         strace,
         raw: false,
+        interactive: std::io::stdin().is_terminal(),
         start: Instant::now(),
         random: RandomState::new(),
         random_counter: 0,
@@ -349,7 +404,7 @@ fn main() -> ExitCode {
         host.raw = raw_terminal.is_some();
     }
     let started = Instant::now();
-    let result = process.run(&mut host);
+    let result = run(&mut process, &mut host);
     let elapsed = started.elapsed();
     #[cfg(unix)]
     drop(raw_terminal);

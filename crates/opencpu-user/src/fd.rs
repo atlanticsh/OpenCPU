@@ -8,9 +8,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::fs::Ino;
+use crate::pipe;
 
 /// What an open file description reads and writes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) enum Target {
     /// One of the host's standard streams (0, 1, 2), as given to the process
     /// at start. When it is a terminal, reads come from the keyboard through
@@ -18,6 +19,8 @@ pub(crate) enum Target {
     Host(i32),
     /// An inode of the guest file system.
     Node(Ino),
+    /// One end of a pipe.
+    Pipe(Rc<pipe::End>),
 }
 
 // Status flags (asm-generic `fcntl.h`).

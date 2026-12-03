@@ -8,10 +8,13 @@ qemu-riscv64. `build.sh` rebuilds them.
 - `illegal.s`: an unsupported instruction, which must end in `SIGILL`.
 - `hello.c`: C with musl's stdio, `malloc`, string functions and 64-bit
   arithmetic.
+- `proctest.c`: processes, pipes and signals: `fork`, `vfork` + `execve`
+  (of itself), `wait`, `dup2`, `SIGPIPE`, handlers, masks, `sigsuspend`,
+  `EINTR`, `SIGCHLD`, process groups.
 
 ## Third-party code in `hello.elf`
 
-`hello.elf` is statically linked with:
+`hello.elf`, `interact.elf`, `fstest.elf` and `proctest.elf` are statically linked with:
 
 - **musl libc** 1.2.6 (Alpine package `musl-dev` 1.2.6-r3), MIT license:
   Copyright © 2005-2020 Rich Felker, et al. See

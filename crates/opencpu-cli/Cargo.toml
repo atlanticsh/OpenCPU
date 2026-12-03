@@ -16,6 +16,7 @@ name = "opencpu"
 path = "src/main.rs"
 
 [dependencies]
+opencpu-interp.workspace = true
 opencpu-user.workspace = true
 
 [target.'cfg(unix)'.dependencies]

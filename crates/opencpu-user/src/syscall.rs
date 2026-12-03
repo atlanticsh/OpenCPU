@@ -11,17 +11,29 @@ use crate::errno::*;
 use crate::files;
 use crate::host::Host;
 use crate::memory::{PAGE_SIZE, page_ceil, page_floor};
-use crate::process::{PID, Process, STACK_SIZE, Signal};
+use crate::process::{Process, STACK_SIZE, UID};
+use crate::signal::{self, Sigaction, UNBLOCKABLE};
 
 pub(crate) enum SyscallResult {
     /// Put this in `a0` and continue.
     Return(i64),
+    /// The call set the registers itself (`execve`, `rt_sigreturn`).
+    Done,
     /// The process exits with this status.
     Exit(i32),
-    /// No input yet: suspend the process and run the call again later.
-    Block,
-    /// A signal (Ctrl-C) interrupted the call.
-    Signal(Signal),
+    /// The call cannot complete yet: suspend the process and run the call
+    /// again later.
+    Block(BlockReason),
+}
+
+/// Why a call waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockReason {
+    /// For the host: keyboard input. Retried on the next `step`.
+    HostInput,
+    /// For another guest process (a pipe, a child, a timer). Retried
+    /// whenever the process is scheduled.
+    Retry,
 }
 
 impl From<i64> for SyscallResult {
@@ -54,6 +66,7 @@ pub(crate) mod nr {
     pub const FCHOWNAT: u64 = 54;
     pub const FCHOWN: u64 = 55;
     pub const OPENAT: u64 = 56;
+    pub const PIPE2: u64 = 59;
     pub const CLOSE: u64 = 57;
     pub const GETDENTS64: u64 = 61;
     pub const LSEEK: u64 = 62;
@@ -63,6 +76,7 @@ pub(crate) mod nr {
     pub const WRITEV: u64 = 66;
     pub const PREAD64: u64 = 67;
     pub const PWRITE64: u64 = 68;
+    pub const PPOLL: u64 = 73;
     pub const READLINKAT: u64 = 78;
     pub const NEWFSTATAT: u64 = 79;
     pub const FSTAT: u64 = 80;
@@ -75,11 +89,25 @@ pub(crate) mod nr {
     pub const SET_TID_ADDRESS: u64 = 96;
     pub const FUTEX: u64 = 98;
     pub const SET_ROBUST_LIST: u64 = 99;
+    pub const NANOSLEEP: u64 = 101;
+    pub const CLOCK_NANOSLEEP: u64 = 115;
     pub const CLOCK_GETTIME: u64 = 113;
     pub const SCHED_YIELD: u64 = 124;
+    pub const KILL: u64 = 129;
+    pub const TKILL: u64 = 130;
+    pub const TGKILL: u64 = 131;
+    pub const SIGALTSTACK: u64 = 132;
+    pub const RT_SIGSUSPEND: u64 = 133;
     pub const RT_SIGACTION: u64 = 134;
     pub const RT_SIGPROCMASK: u64 = 135;
+    pub const RT_SIGRETURN: u64 = 139;
+    pub const TIMES: u64 = 153;
+    pub const SETPGID: u64 = 154;
+    pub const GETPGID: u64 = 155;
+    pub const GETSID: u64 = 156;
+    pub const SETSID: u64 = 157;
     pub const UNAME: u64 = 160;
+    pub const GETRUSAGE: u64 = 165;
     pub const UMASK: u64 = 166;
     pub const GETPID: u64 = 172;
     pub const GETPPID: u64 = 173;
@@ -90,9 +118,12 @@ pub(crate) mod nr {
     pub const GETTID: u64 = 178;
     pub const BRK: u64 = 214;
     pub const MUNMAP: u64 = 215;
+    pub const CLONE: u64 = 220;
+    pub const EXECVE: u64 = 221;
     pub const MMAP: u64 = 222;
     pub const MPROTECT: u64 = 226;
     pub const MADVISE: u64 = 233;
+    pub const WAIT4: u64 = 260;
     pub const PRLIMIT64: u64 = 261;
     pub const RENAMEAT2: u64 = 276;
     pub const GETRANDOM: u64 = 278;
@@ -123,9 +154,54 @@ pub(crate) fn dispatch(
     }
     let r = match number {
         nr::EXIT | nr::EXIT_GROUP => return Exit(a[0] as i32),
-        nr::SET_TID_ADDRESS | nr::GETPID | nr::GETTID => PID as i64,
-        nr::GETPPID => 1,
-        nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => PID as i64,
+        nr::SET_TID_ADDRESS | nr::GETPID | nr::GETTID => i64::from(p.pid),
+        nr::GETPPID => i64::from(p.ppid),
+        nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => UID as i64,
+        nr::CLONE => p.sys_clone(a[0], a[1], a[2], a[3], a[4]),
+        nr::EXECVE => return p.sys_execve(host, a[0], a[1], a[2]),
+        nr::WAIT4 => return p.sys_wait4(a[0] as i32 as i64, a[1], a[2], a[3]),
+        nr::KILL => p.sys_kill(a[0] as i32 as i64, a[1]),
+        nr::TKILL => p.sys_kill(a[0] as i32 as i64, a[1]),
+        nr::TGKILL => p.sys_kill(a[1] as i32 as i64, a[2]),
+        nr::RT_SIGACTION => rt_sigaction(p, a[0], a[1], a[2]),
+        nr::RT_SIGPROCMASK => rt_sigprocmask(p, a[0], a[1], a[2]),
+        nr::RT_SIGRETURN => return p.sys_sigreturn(),
+        nr::RT_SIGSUSPEND => match read_guest(p, a[0], 8) {
+            Ok(m) => return p.sys_sigsuspend(u64::from_le_bytes(m.try_into().unwrap())),
+            Err(e) => e,
+        },
+        nr::SIGALTSTACK => write_if_nonnull(p, a[1], &[0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        nr::SETPGID => p.sys_setpgid(a[0], a[1]),
+        nr::GETPGID => p.sys_get_group(a[0], false),
+        nr::GETSID => p.sys_get_group(a[0], true),
+        nr::SETSID => p.sys_setsid(),
+        nr::GETRUSAGE => write_if_nonnull(p, a[1], &[0; 144]),
+        nr::TIMES => {
+            let ticks = p.blocks_executed() as i64 / 10_000;
+            let _ = write_if_nonnull(p, a[0], &[0; 32]);
+            ticks
+        }
+        nr::NANOSLEEP | nr::CLOCK_NANOSLEEP => {
+            let (req, absolute) = if number == nr::NANOSLEEP {
+                (a[0], false)
+            } else {
+                (a[2], a[1] & 1 != 0)
+            };
+            match read_guest(p, req, 16) {
+                Ok(ts) => {
+                    let sec = i64::from_le_bytes(ts[0..8].try_into().unwrap());
+                    let nsec = i64::from_le_bytes(ts[8..16].try_into().unwrap());
+                    let ns = i128::from(sec) * 1_000_000_000 + i128::from(nsec);
+                    return match p.sys_sleep(host, ns, absolute) {
+                        // CLOCK_NANOSLEEP returns 0 or a positive errno.
+                        SyscallResult::Return(_) => Return(0),
+                        other => other,
+                    };
+                }
+                Err(e) if number == nr::CLOCK_NANOSLEEP => -e,
+                Err(e) => e,
+            }
+        }
         nr::SET_ROBUST_LIST | nr::SCHED_YIELD | nr::MPROTECT | nr::MADVISE => 0,
         nr::FUTEX => match a[1] & 0x7f {
             0 => EAGAIN, // FUTEX_WAIT: no other thread can change the value.
@@ -139,8 +215,6 @@ pub(crate) fn dispatch(
             }
             None => EINVAL,
         },
-        nr::RT_SIGACTION => write_if_nonnull(p, a[2], &[0; 24]),
-        nr::RT_SIGPROCMASK => write_if_nonnull(p, a[2], &[0; 8]),
         nr::UNAME => write_or_fault(p, a[0], &utsname(), 0),
         nr::BRK => brk(p, a[0]) as i64,
         nr::MMAP => mmap(p, a[0], a[1], a[3], a[4] as i32, a[5]),
@@ -280,4 +354,47 @@ fn utsname() -> [u8; 390] {
         u[i * 65..i * 65 + f.len()].copy_from_slice(f);
     }
     u
+}
+
+/// `rt_sigaction(sig, act, oldact)`.
+fn rt_sigaction(p: &mut Process, sig: u64, act: u64, old: u64) -> i64 {
+    if sig == 0 || sig > u64::from(signal::NSIG) {
+        return EINVAL;
+    }
+    let sig = sig as u8;
+    let idx = usize::from(sig - 1);
+    let previous = p.sig.actions[idx];
+    if act != 0 {
+        if signal::bit(sig) & UNBLOCKABLE != 0 {
+            return EINVAL;
+        }
+        let new = match read_guest(p, act, 24) {
+            Ok(b) => Sigaction::from_bytes(&b),
+            Err(e) => return e,
+        };
+        p.sig.actions[idx] = new;
+        if new.handler == 1 || (new.handler == 0 && signal::default_action(sig) == signal::Default::Ignore) {
+            // Setting SIG_IGN discards a pending one.
+            p.sig.pending &= !signal::bit(sig);
+        }
+    }
+    write_if_nonnull(p, old, &previous.to_bytes())
+}
+
+/// `rt_sigprocmask(how, set, oldset)`.
+fn rt_sigprocmask(p: &mut Process, how: u64, set: u64, old: u64) -> i64 {
+    let previous = p.sig.mask;
+    if set != 0 {
+        let set = match read_guest(p, set, 8) {
+            Ok(b) => u64::from_le_bytes(b.try_into().unwrap()),
+            Err(e) => return e,
+        };
+        p.sig.mask = match how {
+            0 => previous | set,
+            1 => previous & !set,
+            2 => set,
+            _ => return EINVAL,
+        } & !UNBLOCKABLE;
+    }
+    write_if_nonnull(p, old, &previous.to_le_bytes())
 }

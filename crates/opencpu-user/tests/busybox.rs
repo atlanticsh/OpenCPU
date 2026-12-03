@@ -11,6 +11,8 @@ use opencpu_user::{Exit, Fs, Host, NodeKind, Process, ROOT};
 #[derive(Default)]
 struct Output {
     stdout: Vec<u8>,
+    /// Monotonic clock: advances 1 ms per reading, so sleeps end.
+    ticks: i64,
 }
 
 impl Host for Output {
@@ -26,7 +28,11 @@ impl Host for Output {
     fn is_tty(&mut self, _fd: i32) -> bool {
         false
     }
-    fn clock(&mut self, _clock_id: i32) -> Option<(i64, i64)> {
+    fn clock(&mut self, clock_id: i32) -> Option<(i64, i64)> {
+        if clock_id == 1 {
+            self.ticks += 1;
+            return Some((self.ticks / 1000, self.ticks % 1000 * 1_000_000));
+        }
         Some((1_700_000_000, 0))
     }
     fn random(&mut self, buf: &mut [u8]) {
@@ -43,6 +49,19 @@ fn image(busybox: &[u8]) -> Fs {
     fs.write_file(b"/work/text", b"hello world\nfoo bar baz\n", 0o644)
         .unwrap();
     fs.write_file(b"/work/sub/x", b"x\n", 0o644).unwrap();
+    fs.write_file(
+        b"/opt/script.sh",
+        b"#!/bin/sh\necho script args: \"$@\"\nexit 3\n",
+        0o755,
+    )
+    .unwrap();
+    let bin = fs.lookup(ROOT, b"/bin", true).unwrap();
+    for applet in [
+        "sh", "ls", "grep", "cat", "sort", "head", "wc", "sleep", "false",
+    ] {
+        fs.create(bin, applet.as_bytes(), NodeKind::Symlink(b"busybox".to_vec()), 0o777)
+            .unwrap();
+    }
     let work = fs.lookup(ROOT, b"/work", true).unwrap();
     fs.create(work, b"link", NodeKind::Symlink(b"text".to_vec()), 0o777)
         .unwrap();
@@ -55,10 +74,43 @@ fn run(busybox: &[u8], args: &[&str]) -> (Exit, String) {
     let argv: Vec<&[u8]> = std::iter::once(&b"busybox"[..])
         .chain(args.iter().map(|a| a.as_bytes()))
         .collect();
-    let mut process = Process::load_with_fs(fs, work, busybox, &argv, &[], [3; 16]).unwrap();
+    let mut process =
+        Process::load_with_fs(fs, work, busybox, &argv, &[b"PATH=/bin"], [3; 16]).unwrap();
     let mut out = Output::default();
     let exit = process.run(&mut out).unwrap();
     (exit, String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn busybox() -> Option<Vec<u8>> {
+    let Some(path) = std::env::var_os("OPENCPU_BUSYBOX") else {
+        assert!(
+            std::env::var_os("OPENCPU_REQUIRE_BUSYBOX").is_none(),
+            "OPENCPU_BUSYBOX is not set"
+        );
+        eprintln!("skipping: set OPENCPU_BUSYBOX to a RISC-V busybox (tests/busybox/fetch.sh)");
+        return None;
+    };
+    Some(std::fs::read(path).expect("read busybox"))
+}
+
+#[test]
+fn busybox_shell_matches_linux() {
+    let Some(busybox) = busybox() else { return };
+    // Pipelines, a #! script, command substitution, signals and traps:
+    // fork, execve, pipes, wait4, kill and handlers.
+    let script = "echo hi; ls | grep i; echo st=$?; cat fruits | sort | head -2; \
+                  /opt/script.sh a b; echo rc=$?; x=$(echo sub); echo $x; false || echo ok; \
+                  sh -c 'kill -TERM $$'; echo killed=$?; \
+                  trap 'echo got INT' INT; kill -INT $$; echo after; \
+                  for i in 1 2 3; do echo $i; done | wc -l; sleep 0.1; echo slept";
+    let (exit, output) = run(&busybox, &["sh", "-c", script]);
+    assert_eq!(exit, Exit::Code(0), "{output}");
+    // Recorded from qemu-riscv64 (where "Terminated" comes from the shell).
+    assert_eq!(
+        output,
+        "hi\nfruits\nlink\nst=0\napple\napple\nscript args: a b\nrc=3\nsub\nok\n\
+         Terminated\nkilled=143\ngot INT\nafter\n3\nslept\n"
+    );
 }
 
 #[test]
@@ -128,4 +180,90 @@ fn busybox_applets_match_linux() {
         output,
         "cat: can't open 'missing': No such file or directory\n"
     );
+}
+
+/// A terminal that hands out queued keystrokes and reports `WOULD_BLOCK`
+/// when there are none, like a browser.
+#[derive(Default)]
+struct Terminal {
+    screen: Vec<u8>,
+    keys: std::collections::VecDeque<u8>,
+    ticks: i64,
+}
+
+impl Host for Terminal {
+    fn write(&mut self, _fd: i32, data: &[u8]) -> i64 {
+        self.screen.extend_from_slice(data);
+        data.len() as i64
+    }
+    fn read(&mut self, _fd: i32, buf: &mut [u8]) -> i64 {
+        if self.keys.is_empty() {
+            return opencpu_user::WOULD_BLOCK;
+        }
+        let n = buf.len().min(self.keys.len());
+        for (dst, src) in buf.iter_mut().zip(self.keys.drain(..n)) {
+            *dst = src;
+        }
+        n as i64
+    }
+    fn is_tty(&mut self, _fd: i32) -> bool {
+        true
+    }
+    fn clock(&mut self, clock_id: i32) -> Option<(i64, i64)> {
+        if clock_id == 1 {
+            self.ticks += 1;
+            return Some((self.ticks / 1000, self.ticks % 1000 * 1_000_000));
+        }
+        Some((1_700_000_000, 0))
+    }
+    fn random(&mut self, buf: &mut [u8]) {
+        buf.fill(1);
+    }
+}
+
+#[test]
+fn interactive_shell_survives_ctrl_c() {
+    use opencpu_user::StepStatus;
+    let Some(busybox) = busybox() else { return };
+    let fs = image(&busybox);
+    let work = fs.lookup(ROOT, b"/work", true).unwrap();
+    let mut process = Process::load_with_fs(
+        fs,
+        work,
+        &busybox,
+        &[b"sh"],
+        &[b"PATH=/bin", b"PS1=$ "],
+        [3; 16],
+    )
+    .unwrap();
+    let mut term = Terminal::default();
+    let settle = |process: &mut Process, term: &mut Terminal, keys: &[u8]| {
+        term.keys.extend(keys);
+        // Until everyone waits for the keyboard (a sleeping child counts as
+        // running: its clock advances as the shell polls).
+        for _ in 0..200 {
+            match process.step(term, 10_000).unwrap() {
+                StepStatus::Exited(exit) => return Some(exit),
+                StepStatus::Blocked if term.keys.is_empty() && process.timer_deadline().is_none() => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        None
+    };
+    settle(&mut process, &mut term, b"");
+    settle(&mut process, &mut term, b"echo hi | cat\r");
+    // A long sleep, interrupted by Ctrl-C: only the child dies.
+    settle(&mut process, &mut term, b"sleep 50; echo NOT\r");
+    assert_eq!(process.process_count(), 2, "sleep is running: {:?}", String::from_utf8_lossy(&term.screen));
+    settle(&mut process, &mut term, b"\x03");
+    settle(&mut process, &mut term, b"echo alive $?\r");
+    let exit = settle(&mut process, &mut term, b"exit 7\r");
+    assert_eq!(exit, Some(Exit::Code(7)));
+    let screen = String::from_utf8_lossy(&term.screen).replace("\x1b[6n", "");
+    assert!(screen.contains("$ echo hi | cat\r\nhi\r\n"), "{screen:?}");
+    assert!(screen.contains("$ sleep 50; echo NOT\r\n^C"), "{screen:?}");
+    assert!(!screen.contains("\nNOT\r\n"), "{screen:?}");
+    assert!(screen.contains("alive 130\r\n"), "{screen:?}");
 }
