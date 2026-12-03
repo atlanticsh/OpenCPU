@@ -547,6 +547,25 @@ dispositivos, MMU, interrupções e firmware.
 
 Esboço para discussão. Os nomes são provisórios.
 
+> **Implementado em `crates/opencpu-ir`** (primeira versão, só inteiros). O que
+> mudou em relação ao esboço abaixo:
+>
+> - **SSA por bloco**, não por instrução guest: valores podem ser usados por
+>   instruções seguintes do mesmo bloco.
+> - **Bloco sem fluxo de controle interno**: resultados condicionais usam
+>   `select`; exceções condicionais, `trap_if`.
+> - **`WriteReg` sem política** (`zext`/`sext`/`merge`): escreve só os bytes do
+>   valor no offset dado. Zerar ou estender o resto do registrador é feito pelo
+>   lifter com conversões antes de uma escrita de largura total.
+> - **Tipo `bool`** explícito para comparações e condições.
+> - **Divisão com pré-condição**: divisor zero e `MIN / -1` devem ser excluídos
+>   pelo lifter (cada guest define esses casos de um jeito).
+> - **Shifts e rotações** usam a quantidade módulo a largura, como Wasm e Cranelift.
+> - **`Exit`** substitui `Syscall`/`Halt`, com o motivo (`syscall`,
+>   `breakpoint`, `sync_icache`) e os endereços `pc`/`next_pc`.
+> - **Ainda não implementados**: ponto flutuante, vetores, flags, atômicos,
+>   LR/SC e `CallHelper`. Entram quando um guest precisar.
+
 ### 17.1 Estrutura
 
 ```

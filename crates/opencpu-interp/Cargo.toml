@@ -11,3 +11,4 @@ categories.workspace = true
 readme = "README.md"
 
 [dependencies]
+opencpu-ir.workspace = true
