@@ -6,12 +6,15 @@ use std::fmt;
 use opencpu_decode_riscv::Reg;
 use opencpu_interp::{BlockExit, InterpError, Interpreter, Memory, RegFile};
 use opencpu_ir::{Block, ExitReason, TrapKind};
-use opencpu_lift_riscv::{DEFAULT_MAX_INSTS, REGS, lift_block, reg_id};
+use opencpu_lift_riscv::{CYCLE, DEFAULT_MAX_INSTS, REGS, TIME, lift_block, reg_id};
 
 use crate::elf::{self, LoadError, LoadedElf};
+use crate::fd::FdTable;
+use crate::fs::{Fs, Ino, ROOT};
 use crate::host::Host;
 use crate::memory::{GuestMemory, PAGE_SIZE};
 use crate::syscall::{self, SyscallResult};
+use crate::tty::Tty;
 
 /// Top of the initial stack.
 pub(crate) const STACK_TOP: u64 = 0x40_0000_0000;
@@ -35,6 +38,10 @@ pub enum Signal {
     Fpe,
     /// `SIGSEGV`: access to unmapped memory.
     Segv,
+    /// `SIGINT`: Ctrl-C on the terminal.
+    Int,
+    /// `SIGQUIT`: Ctrl-\ on the terminal.
+    Quit,
 }
 
 impl Signal {
@@ -46,6 +53,8 @@ impl Signal {
             Signal::Bus => 7,
             Signal::Fpe => 8,
             Signal::Segv => 11,
+            Signal::Int => 2,
+            Signal::Quit => 3,
         }
     }
 
@@ -56,6 +65,8 @@ impl Signal {
             Signal::Bus => "SIGBUS",
             Signal::Fpe => "SIGFPE",
             Signal::Segv => "SIGSEGV",
+            Signal::Int => "SIGINT",
+            Signal::Quit => "SIGQUIT",
         }
     }
 }
@@ -91,6 +102,19 @@ impl fmt::Display for Exit {
     }
 }
 
+/// What [`Process::step`] stopped on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepStatus {
+    /// Ran its whole budget of blocks; call `step` again to continue.
+    Running,
+    /// Waiting for input: a `read` found none and the host returned
+    /// [`WOULD_BLOCK`](crate::WOULD_BLOCK). Call `step` again when there is
+    /// input; the `read` then starts over.
+    Blocked,
+    /// The process has exited.
+    Exited(Exit),
+}
+
 /// A guest process loaded from a static Linux RV64 executable.
 pub struct Process {
     pub(crate) mem: GuestMemory,
@@ -99,17 +123,38 @@ pub struct Process {
     pub(crate) brk_start: u64,
     pub(crate) brk: u64,
     pub(crate) mmap_next: u64,
+    pub(crate) tty: Tty,
+    pub(crate) fs: Fs,
+    pub(crate) fds: FdTable,
+    pub(crate) cwd: Ino,
+    pub(crate) umask: u32,
     cache: HashMap<u64, Block>,
     interp: Interpreter,
     exit: Option<Exit>,
+    blocked: bool,
     blocks_executed: u64,
+    instructions_executed: u64,
 }
 
 impl Process {
     /// Loads `elf` and builds the initial stack as Linux does: `argv`, `envp`
     /// and the auxiliary vector. `random` fills `AT_RANDOM` (16 bytes the C
-    /// library uses as a seed).
+    /// library uses as a seed). The process gets a minimal file system
+    /// ([`Fs::new`]) and starts in `/`.
     pub fn load(
+        elf: &[u8],
+        argv: &[&[u8]],
+        envp: &[&[u8]],
+        random: [u8; 16],
+    ) -> Result<Process, LoadError> {
+        Process::load_with_fs(Fs::new(), ROOT, elf, argv, envp, random)
+    }
+
+    /// Like [`load`](Self::load), with the file system `fs` and the working
+    /// directory `cwd` (an inode of `fs`).
+    pub fn load_with_fs(
+        fs: Fs,
+        cwd: Ino,
         elf: &[u8],
         argv: &[&[u8]],
         envp: &[&[u8]],
@@ -129,41 +174,71 @@ impl Process {
             brk_start: loaded.end,
             brk: loaded.end,
             mmap_next: MMAP_TOP,
+            tty: Tty::default(),
+            fs,
+            fds: FdTable::standard(),
+            cwd,
+            umask: 0o022,
             cache: HashMap::new(),
             interp: Interpreter::new(),
             exit: None,
+            blocked: false,
             blocks_executed: 0,
+            instructions_executed: 0,
         })
     }
 
-    /// Runs until the process exits.
+    /// Runs until the process exits. Meant for hosts whose `read` waits for
+    /// input; with a host that returns [`WOULD_BLOCK`](crate::WOULD_BLOCK),
+    /// use [`step`](Self::step).
     pub fn run(&mut self, host: &mut dyn Host) -> Result<Exit, InterpError> {
         loop {
-            if let Some(exit) = self.step(host, 100_000)? {
+            if let StepStatus::Exited(exit) = self.step(host, 100_000)? {
                 return Ok(exit);
             }
         }
     }
 
-    /// Runs at most `max_blocks` blocks, returning `Some` once the process
-    /// has exited. Lets a caller (a browser event loop) interleave other work.
+    /// Runs at most `max_blocks` blocks, stopping early if the process
+    /// exits or waits for input. Lets a caller (a browser event loop)
+    /// interleave other work.
     pub fn step(
         &mut self,
         host: &mut dyn Host,
         max_blocks: u64,
-    ) -> Result<Option<Exit>, InterpError> {
-        for _ in 0..max_blocks {
-            if self.exit.is_some() {
-                break;
+    ) -> Result<StepStatus, InterpError> {
+        self.blocked = false;
+        for i in 0..max_blocks {
+            if let Some(exit) = self.exit {
+                return Ok(StepStatus::Exited(exit));
+            }
+            if i % 4096 == 0 {
+                self.update_counters(host);
             }
             self.run_block(host)?;
+            if self.blocked {
+                return Ok(StepStatus::Blocked);
+            }
         }
-        Ok(self.exit)
+        Ok(match self.exit {
+            Some(exit) => StepStatus::Exited(exit),
+            None => StepStatus::Running,
+        })
     }
 
     /// The guest's address space.
     pub fn memory(&self) -> &GuestMemory {
         &self.mem
+    }
+
+    /// The guest's file system.
+    pub fn fs(&self) -> &Fs {
+        &self.fs
+    }
+
+    /// The guest's file system, to add or inspect files between steps.
+    pub fn fs_mut(&mut self) -> &mut Fs {
+        &mut self.fs
     }
 
     /// The next guest instruction to run.
@@ -181,6 +256,28 @@ impl Process {
         self.blocks_executed
     }
 
+    /// Guest instructions run so far (counting whole blocks; a block cut
+    /// short by a fault counts in full).
+    pub fn instructions_executed(&self) -> u64 {
+        self.instructions_executed
+    }
+
+    /// Distinct blocks translated so far (since the last flush).
+    pub fn blocks_translated(&self) -> usize {
+        self.cache.len()
+    }
+
+    /// Refreshes the `time` (10 MHz, from the host's monotonic clock) and
+    /// `cycle`/`instret` (blocks run) counters the guest reads with `rdtime`
+    /// and `rdcycle`.
+    fn update_counters(&mut self, host: &mut dyn Host) {
+        if let Some((sec, nsec)) = host.clock(1) {
+            let ticks = (sec as u64).wrapping_mul(10_000_000) + (nsec as u64) / 100;
+            self.regs.set(TIME, u128::from(ticks));
+        }
+        self.regs.set(CYCLE, u128::from(self.blocks_executed));
+    }
+
     /// Drops every translated block, after code may have changed.
     pub(crate) fn flush_translations(&mut self) {
         self.cache.clear();
@@ -195,6 +292,7 @@ impl Process {
             .or_insert_with(|| lift_block(pc, DEFAULT_MAX_INSTS, |a| mem.fetch_u16(a)));
         let outcome = self.interp.run(block, &mut self.regs, &mut self.mem)?;
         self.blocks_executed += 1;
+        self.instructions_executed += block.insts.len() as u64;
 
         let kill = |signal, pc| Some(Exit::Signal { signal, pc });
         self.exit = match outcome {
@@ -210,7 +308,12 @@ impl Process {
             } => match reason {
                 ExitReason::Syscall => {
                     self.pc = next_pc;
-                    self.syscall(host)
+                    let exit = self.syscall(host, pc);
+                    if self.blocked {
+                        // Run the ecall again once there is input.
+                        self.pc = pc;
+                    }
+                    exit
                 }
                 ExitReason::SyncInstructionCache => {
                     self.flush_translations();
@@ -234,7 +337,7 @@ impl Process {
         Ok(())
     }
 
-    fn syscall(&mut self, host: &mut dyn Host) -> Option<Exit> {
+    fn syscall(&mut self, host: &mut dyn Host, pc: u64) -> Option<Exit> {
         let nr = self.reg(Reg::A7);
         let args = [Reg::A0, Reg::A1, Reg::A2, Reg::A3, Reg::A4, Reg::A5].map(|r| self.reg(r));
         let result = syscall::dispatch(self, host, nr, args);
@@ -247,6 +350,15 @@ impl Process {
             SyscallResult::Exit(code) => {
                 host.trace_syscall(nr, args, 0);
                 Some(Exit::Code(code))
+            }
+            SyscallResult::Block => {
+                self.blocked = true;
+                None
+            }
+            // No signal handlers yet: the default action ends the process.
+            SyscallResult::Signal(signal) => {
+                host.trace_syscall(nr, args, -4); // EINTR
+                Some(Exit::Signal { signal, pc })
             }
         }
     }
@@ -272,8 +384,13 @@ const AT_RANDOM: u64 = 25;
 const AT_EXECFN: u64 = 31;
 
 /// `AT_HWCAP`: one bit per single-letter extension, `a` = bit 0. We
-/// implement I, M, A and C.
-const HWCAP: u64 = hwcap_bit(b'i') | hwcap_bit(b'm') | hwcap_bit(b'a') | hwcap_bit(b'c');
+/// implement I, M, A, F, D and C.
+const HWCAP: u64 = hwcap_bit(b'i')
+    | hwcap_bit(b'm')
+    | hwcap_bit(b'a')
+    | hwcap_bit(b'f')
+    | hwcap_bit(b'd')
+    | hwcap_bit(b'c');
 
 const fn hwcap_bit(letter: u8) -> u64 {
     1 << (letter - b'a')

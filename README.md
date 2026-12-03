@@ -36,9 +36,10 @@ runtimes for playgrounds, teaching and sandboxes, ship under their own names.
 
 ## Status
 
-Early development. The RISC-V path works end to end: RV64IMAC user-mode
-programs run through the decoder, lifter, IR and interpreter, and the
-official riscv-tests suites `rv64ui`, `rv64um`, `rv64ua` and `rv64uc` pass.
+Early development. The RISC-V path works end to end: RV64GC user-mode
+programs (static, musl or BusyBox) run through the decoder, lifter, IR and
+interpreter, and the official riscv-tests suites `rv64ui`, `rv64um`,
+`rv64ua`, `rv64uf`, `rv64ud` and `rv64uc` pass.
 The Wasm and Cranelift backends are not written yet.
 
 Run a static RISC-V Linux executable:
@@ -47,7 +48,9 @@ Run a static RISC-V Linux executable:
 cargo run --release -p opencpu-cli -- run program.elf [args...]
 ```
 
-Add `--strace` before the program to see its system calls.
+Add `--strace` before the program to see its system calls, and
+`--image root.tar` to give it a file system from a tar archive (the program
+can then be a path inside it, like `/bin/busybox`).
 
 Run one in the browser: [examples/hello](examples/hello) compiles OpenCPU to
 WebAssembly and runs a RISC-V C program in a Web Worker, with an xterm.js

@@ -1,0 +1,613 @@
+//! An in-memory file system: the guest's whole directory tree.
+//!
+//! Inodes live in a table and are referenced by number ([`Ino`]). A
+//! directory maps names to inodes and remembers its parent; several names
+//! may point to the same file (hard links). Files keep their contents in
+//! memory. Device files (`/dev/null`, `/dev/tty`…) have no contents: reads
+//! and writes on them are handled by the system calls.
+//!
+//! There are no permission checks: the guest runs as a single user who owns
+//! everything.
+
+use std::collections::BTreeMap;
+
+use crate::errno::*;
+
+/// An inode number. The root directory is [`ROOT`].
+pub type Ino = usize;
+
+/// The root directory's inode.
+pub const ROOT: Ino = 1;
+
+/// A time as seconds and nanoseconds since the Unix epoch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Timespec {
+    pub sec: i64,
+    pub nsec: i64,
+}
+
+/// Special files whose behavior the system calls provide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Device {
+    /// `/dev/null`: reads see end of file, writes are discarded.
+    Null,
+    /// `/dev/zero`: reads see zeros.
+    Zero,
+    /// `/dev/random` and `/dev/urandom`.
+    Random,
+    /// `/dev/tty`: the process's terminal.
+    Tty,
+}
+
+impl Device {
+    /// The `(major, minor)` device numbers Linux uses.
+    pub const fn numbers(self) -> (u32, u32) {
+        match self {
+            Device::Null => (1, 3),
+            Device::Zero => (1, 5),
+            Device::Random => (1, 9),
+            Device::Tty => (5, 0),
+        }
+    }
+}
+
+/// What an inode is.
+#[derive(Clone, Debug)]
+pub enum NodeKind {
+    File(Vec<u8>),
+    Dir {
+        entries: BTreeMap<Vec<u8>, Ino>,
+        parent: Ino,
+    },
+    Symlink(Vec<u8>),
+    Device(Device),
+}
+
+/// An inode: what it is, plus its metadata.
+#[derive(Clone, Debug)]
+pub struct Node {
+    pub kind: NodeKind,
+    /// Permission bits (`0o755`…), without the file type.
+    pub perm: u32,
+    pub uid: u32,
+    pub gid: u32,
+    /// Number of names (hard links) pointing to it.
+    pub nlink: u32,
+    pub atime: Timespec,
+    pub mtime: Timespec,
+    pub ctime: Timespec,
+}
+
+// File type bits of `st_mode`.
+pub const S_IFREG: u32 = 0o100000;
+pub const S_IFDIR: u32 = 0o040000;
+pub const S_IFLNK: u32 = 0o120000;
+pub const S_IFCHR: u32 = 0o020000;
+
+impl Node {
+    /// `st_mode`: file type and permissions.
+    pub fn mode(&self) -> u32 {
+        let kind = match self.kind {
+            NodeKind::File(_) => S_IFREG,
+            NodeKind::Dir { .. } => S_IFDIR,
+            NodeKind::Symlink(_) => S_IFLNK,
+            NodeKind::Device(_) => S_IFCHR,
+        };
+        kind | self.perm
+    }
+
+    /// `st_size`.
+    pub fn size(&self) -> u64 {
+        match &self.kind {
+            NodeKind::File(data) | NodeKind::Symlink(data) => data.len() as u64,
+            // As tmpfs reports it: 20 bytes per entry, counting . and ..
+            NodeKind::Dir { entries, .. } => (entries.len() as u64 + 2) * 20,
+            NodeKind::Device(_) => 0,
+        }
+    }
+
+    /// `d_type` for `getdents64`.
+    pub fn dirent_type(&self) -> u8 {
+        match self.kind {
+            NodeKind::File(_) => 8,     // DT_REG
+            NodeKind::Dir { .. } => 4,  // DT_DIR
+            NodeKind::Symlink(_) => 10, // DT_LNK
+            NodeKind::Device(_) => 2,   // DT_CHR
+        }
+    }
+
+    pub fn is_dir(&self) -> bool {
+        matches!(self.kind, NodeKind::Dir { .. })
+    }
+}
+
+/// Symbolic links followed in one lookup before giving up with `ELOOP`.
+const MAX_SYMLINKS: usize = 40;
+/// Longest path accepted (`PATH_MAX`).
+pub const PATH_MAX: usize = 4096;
+/// Longest file name accepted (`NAME_MAX`).
+const NAME_MAX: usize = 255;
+
+/// The guest's file system.
+#[derive(Clone, Debug)]
+pub struct Fs {
+    /// Indexed by [`Ino`]; slot 0 is unused so that inode numbers start at 1.
+    nodes: Vec<Option<Node>>,
+    /// The time new inodes are stamped with, set by the process from the
+    /// host's clock before each change.
+    pub(crate) now: Timespec,
+}
+
+impl Default for Fs {
+    fn default() -> Fs {
+        Fs::new()
+    }
+}
+
+impl Fs {
+    /// An empty root directory.
+    pub fn empty() -> Fs {
+        let root = Node {
+            kind: NodeKind::Dir {
+                entries: BTreeMap::new(),
+                parent: ROOT,
+            },
+            perm: 0o755,
+            uid: 0,
+            gid: 0,
+            nlink: 2,
+            atime: Timespec::default(),
+            mtime: Timespec::default(),
+            ctime: Timespec::default(),
+        };
+        Fs {
+            nodes: vec![None, Some(root)],
+            now: Timespec::default(),
+        }
+    }
+
+    /// The minimal tree every process gets: `/dev` with `null`, `zero`,
+    /// `random`, `urandom` and `tty`, a world-writable `/tmp`, and `/home`.
+    pub fn new() -> Fs {
+        let mut fs = Fs::empty();
+        let dev = fs.mkdir(ROOT, b"dev", 0o755).expect("fresh tree");
+        for (name, device) in [
+            (&b"null"[..], Device::Null),
+            (b"zero", Device::Zero),
+            (b"random", Device::Random),
+            (b"urandom", Device::Random),
+            (b"tty", Device::Tty),
+        ] {
+            fs.create(dev, name, NodeKind::Device(device), 0o666)
+                .expect("fresh tree");
+        }
+        fs.mkdir(ROOT, b"tmp", 0o1777).expect("fresh tree");
+        fs.mkdir(ROOT, b"home", 0o755).expect("fresh tree");
+        fs
+    }
+
+    /// The inode `ino`.
+    ///
+    /// # Panics
+    ///
+    /// If `ino` does not exist.
+    pub fn node(&self, ino: Ino) -> &Node {
+        self.nodes[ino].as_ref().expect("live inode")
+    }
+
+    pub(crate) fn node_mut(&mut self, ino: Ino) -> &mut Node {
+        self.nodes[ino].as_mut().expect("live inode")
+    }
+
+    fn entries(&self, dir: Ino) -> Result<&BTreeMap<Vec<u8>, Ino>, i64> {
+        match &self.node(dir).kind {
+            NodeKind::Dir { entries, .. } => Ok(entries),
+            _ => Err(ENOTDIR),
+        }
+    }
+
+    fn entries_mut(&mut self, dir: Ino) -> Result<&mut BTreeMap<Vec<u8>, Ino>, i64> {
+        match &mut self.node_mut(dir).kind {
+            NodeKind::Dir { entries, .. } => Ok(entries),
+            _ => Err(ENOTDIR),
+        }
+    }
+
+    /// The parent of directory `dir` (the root is its own parent).
+    pub fn parent(&self, dir: Ino) -> Ino {
+        match self.node(dir).kind {
+            NodeKind::Dir { parent, .. } => parent,
+            _ => dir,
+        }
+    }
+
+    /// Names in a directory, in order, without `.` and `..`.
+    pub fn list(&self, dir: Ino) -> Result<Vec<(Vec<u8>, Ino)>, i64> {
+        Ok(self
+            .entries(dir)?
+            .iter()
+            .map(|(name, &ino)| (name.clone(), ino))
+            .collect())
+    }
+
+    fn touch(&mut self, ino: Ino) {
+        let now = self.now;
+        let node = self.node_mut(ino);
+        node.mtime = now;
+        node.ctime = now;
+    }
+
+    /// Adds a new inode named `name` in `dir`.
+    pub fn create(&mut self, dir: Ino, name: &[u8], kind: NodeKind, perm: u32) -> Result<Ino, i64> {
+        check_name(name)?;
+        if self.entries(dir)?.contains_key(name) {
+            return Err(EEXIST);
+        }
+        let is_dir = matches!(kind, NodeKind::Dir { .. });
+        let node = Node {
+            kind,
+            perm: perm & 0o7777,
+            uid: 0,
+            gid: 0,
+            nlink: if is_dir { 2 } else { 1 },
+            atime: self.now,
+            mtime: self.now,
+            ctime: self.now,
+        };
+        let ino = self.nodes.len();
+        self.nodes.push(Some(node));
+        self.entries_mut(dir)?.insert(name.to_vec(), ino);
+        if is_dir {
+            self.node_mut(dir).nlink += 1;
+        }
+        self.touch(dir);
+        Ok(ino)
+    }
+
+    /// Creates a directory `name` in `dir`.
+    pub fn mkdir(&mut self, dir: Ino, name: &[u8], perm: u32) -> Result<Ino, i64> {
+        let kind = NodeKind::Dir {
+            entries: BTreeMap::new(),
+            parent: dir,
+        };
+        self.create(dir, name, kind, perm)
+    }
+
+    /// Adds a name for an existing inode (a hard link). Not for directories.
+    pub fn link(&mut self, dir: Ino, name: &[u8], target: Ino) -> Result<(), i64> {
+        check_name(name)?;
+        if self.node(target).is_dir() {
+            return Err(EPERM);
+        }
+        if self.entries(dir)?.contains_key(name) {
+            return Err(EEXIST);
+        }
+        self.entries_mut(dir)?.insert(name.to_vec(), target);
+        self.node_mut(target).nlink += 1;
+        self.touch(dir);
+        let now = self.now;
+        self.node_mut(target).ctime = now;
+        Ok(())
+    }
+
+    /// Removes the name `name` from `dir`. `rmdir` selects directories (which
+    /// must be empty) instead of other files.
+    pub fn unlink(&mut self, dir: Ino, name: &[u8], rmdir: bool) -> Result<(), i64> {
+        if name == b"." || name == b".." {
+            return Err(if rmdir { EINVAL } else { EISDIR });
+        }
+        let ino = *self.entries(dir)?.get(name).ok_or(ENOENT)?;
+        let node = self.node(ino);
+        match (&node.kind, rmdir) {
+            (NodeKind::Dir { entries, .. }, true) if !entries.is_empty() => return Err(ENOTEMPTY),
+            (NodeKind::Dir { .. }, false) => return Err(EISDIR),
+            (NodeKind::Dir { .. }, true) => {}
+            (_, true) => return Err(ENOTDIR),
+            (_, false) => {}
+        }
+        let is_dir = node.is_dir();
+        self.entries_mut(dir)?.remove(name);
+        if is_dir {
+            self.node_mut(dir).nlink -= 1;
+            self.node_mut(ino).nlink = 0;
+        } else {
+            self.node_mut(ino).nlink -= 1;
+        }
+        let now = self.now;
+        self.node_mut(ino).ctime = now;
+        self.touch(dir);
+        // The inode stays in the table: an open file keeps working after
+        // its last name is gone, as on Linux.
+        Ok(())
+    }
+
+    /// Moves `old_dir/old_name` to `new_dir/new_name`, replacing a file there
+    /// (or an empty directory, if the source is a directory).
+    pub fn rename(
+        &mut self,
+        old_dir: Ino,
+        old_name: &[u8],
+        new_dir: Ino,
+        new_name: &[u8],
+        no_replace: bool,
+    ) -> Result<(), i64> {
+        check_name(new_name)?;
+        if [old_name, new_name]
+            .iter()
+            .any(|n| *n == b"." || *n == b"..")
+        {
+            return Err(EINVAL);
+        }
+        let ino = *self.entries(old_dir)?.get(old_name).ok_or(ENOENT)?;
+        let moving_dir = self.node(ino).is_dir();
+        if moving_dir && self.is_ancestor(ino, new_dir) {
+            return Err(EINVAL); // into itself
+        }
+        if let Some(&existing) = self.entries(new_dir)?.get(new_name) {
+            if existing == ino {
+                return Ok(());
+            }
+            if no_replace {
+                return Err(EEXIST);
+            }
+            match (moving_dir, self.node(existing).is_dir()) {
+                (true, true) => self.unlink(new_dir, new_name, true)?,
+                (false, false) => self.unlink(new_dir, new_name, false)?,
+                (true, false) => return Err(ENOTDIR),
+                (false, true) => return Err(EISDIR),
+            }
+        }
+        self.entries_mut(old_dir)?.remove(old_name);
+        self.entries_mut(new_dir)?.insert(new_name.to_vec(), ino);
+        if moving_dir && old_dir != new_dir {
+            if let NodeKind::Dir { parent, .. } = &mut self.node_mut(ino).kind {
+                *parent = new_dir;
+            }
+            self.node_mut(old_dir).nlink -= 1;
+            self.node_mut(new_dir).nlink += 1;
+        }
+        let now = self.now;
+        self.node_mut(ino).ctime = now;
+        self.touch(old_dir);
+        self.touch(new_dir);
+        Ok(())
+    }
+
+    /// `true` if `dir` is `ancestor` or lies below it.
+    fn is_ancestor(&self, ancestor: Ino, mut dir: Ino) -> bool {
+        loop {
+            if dir == ancestor {
+                return true;
+            }
+            let parent = self.parent(dir);
+            if parent == dir {
+                return false;
+            }
+            dir = parent;
+        }
+    }
+
+    /// Resolves `path` starting at directory `start` (absolute paths start at
+    /// the root). The last component is followed if it is a symbolic link
+    /// and `follow` is set.
+    pub fn lookup(&self, start: Ino, path: &[u8], follow: bool) -> Result<Ino, i64> {
+        let mut links = 0;
+        self.walk(start, path, follow, &mut links)
+    }
+
+    fn walk(&self, start: Ino, path: &[u8], follow: bool, links: &mut usize) -> Result<Ino, i64> {
+        if path.is_empty() {
+            return Err(ENOENT);
+        }
+        if path.len() >= PATH_MAX {
+            return Err(ENAMETOOLONG);
+        }
+        let mut dir = if path[0] == b'/' { ROOT } else { start };
+        let must_be_dir = path.ends_with(b"/");
+        let parts: Vec<&[u8]> = path
+            .split(|&c| c == b'/')
+            .filter(|p| !p.is_empty())
+            .collect();
+        for (i, part) in parts.iter().enumerate() {
+            let last = i + 1 == parts.len();
+            if !self.node(dir).is_dir() {
+                return Err(ENOTDIR);
+            }
+            let next = match *part {
+                b"." => dir,
+                b".." => self.parent(dir),
+                name => {
+                    if name.len() > NAME_MAX {
+                        return Err(ENAMETOOLONG);
+                    }
+                    *self.entries(dir)?.get(name).ok_or(ENOENT)?
+                }
+            };
+            if let NodeKind::Symlink(target) = &self.node(next).kind
+                && (!last || follow || must_be_dir)
+            {
+                *links += 1;
+                if *links > MAX_SYMLINKS {
+                    return Err(ELOOP);
+                }
+                dir = self.walk(dir, target, true, links)?;
+            } else {
+                dir = next;
+            }
+        }
+        if must_be_dir && !self.node(dir).is_dir() {
+            return Err(ENOTDIR);
+        }
+        Ok(dir)
+    }
+
+    /// Splits `path` into the directory that holds its last component and
+    /// that component's name, for calls that create or remove names. Fails
+    /// with `ENOENT` for paths like `/` or `..` that name no entry.
+    pub fn lookup_parent(&self, start: Ino, path: &[u8]) -> Result<(Ino, Vec<u8>), i64> {
+        if path.is_empty() {
+            return Err(ENOENT);
+        }
+        let trimmed = trim_trailing_slashes(path);
+        let (dir_part, name) = match trimmed.iter().rposition(|&c| c == b'/') {
+            Some(0) => (&b"/"[..], &trimmed[1..]),
+            Some(i) => (&trimmed[..i], &trimmed[i + 1..]),
+            None => (&b"."[..], trimmed),
+        };
+        let dir = self.lookup(start, dir_part, true)?;
+        if !self.node(dir).is_dir() {
+            return Err(ENOTDIR);
+        }
+        if name.is_empty() {
+            return Err(EEXIST); // the root
+        }
+        Ok((dir, name.to_vec()))
+    }
+
+    /// The absolute path of directory `dir`.
+    pub fn path_of(&self, dir: Ino) -> Vec<u8> {
+        let mut parts = Vec::new();
+        let mut cur = dir;
+        while cur != ROOT {
+            let parent = self.parent(cur);
+            let Some((name, _)) = self
+                .entries(parent)
+                .ok()
+                .and_then(|e| e.iter().find(|&(_, &ino)| ino == cur))
+            else {
+                break; // removed directory
+            };
+            parts.push(name.clone());
+            cur = parent;
+        }
+        let mut path = Vec::new();
+        for part in parts.iter().rev() {
+            path.push(b'/');
+            path.extend_from_slice(part);
+        }
+        if path.is_empty() {
+            path.push(b'/');
+        }
+        path
+    }
+
+    /// Creates the directories of `path` that do not exist yet (`mkdir -p`).
+    pub fn mkdir_all(&mut self, path: &[u8], perm: u32) -> Result<Ino, i64> {
+        let mut dir = ROOT;
+        for part in path.split(|&c| c == b'/').filter(|p| !p.is_empty()) {
+            dir = match self.entries(dir)?.get(part) {
+                Some(&ino) => ino,
+                None => self.mkdir(dir, part, perm)?,
+            };
+        }
+        Ok(dir)
+    }
+
+    /// Writes a whole file at `path`, creating missing directories.
+    pub fn write_file(&mut self, path: &[u8], data: &[u8], perm: u32) -> Result<Ino, i64> {
+        let (dir_path, name) = match path.iter().rposition(|&c| c == b'/') {
+            Some(i) => (&path[..i], &path[i + 1..]),
+            None => (&b""[..], path),
+        };
+        let dir = self.mkdir_all(dir_path, 0o755)?;
+        match self.entries(dir)?.get(name) {
+            Some(&ino) => {
+                self.node_mut(ino).kind = NodeKind::File(data.to_vec());
+                self.node_mut(ino).perm = perm;
+                Ok(ino)
+            }
+            None => self.create(dir, name, NodeKind::File(data.to_vec()), perm),
+        }
+    }
+
+    /// Reads a whole file at an absolute `path`.
+    pub fn read_file(&self, path: &[u8]) -> Result<&[u8], i64> {
+        match &self.node(self.lookup(ROOT, path, true)?).kind {
+            NodeKind::File(data) => Ok(data),
+            NodeKind::Dir { .. } => Err(EISDIR),
+            _ => Err(EINVAL),
+        }
+    }
+}
+
+fn check_name(name: &[u8]) -> Result<(), i64> {
+    if name.is_empty() || name.contains(&b'/') {
+        return Err(ENOENT);
+    }
+    if name.len() > NAME_MAX {
+        return Err(ENAMETOOLONG);
+    }
+    Ok(())
+}
+
+fn trim_trailing_slashes(path: &[u8]) -> &[u8] {
+    let mut end = path.len();
+    while end > 1 && path[end - 1] == b'/' {
+        end -= 1;
+    }
+    &path[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_lookup_and_remove() {
+        let mut fs = Fs::new();
+        let home = fs.lookup(ROOT, b"/home", true).unwrap();
+        let docs = fs.mkdir(home, b"docs", 0o755).unwrap();
+        fs.write_file(b"/home/docs/a.txt", b"hi", 0o644).unwrap();
+        let a = fs
+            .lookup(ROOT, b"/home/./docs/../docs/a.txt", true)
+            .unwrap();
+        assert_eq!(fs.node(a).size(), 2);
+        assert_eq!(fs.lookup(docs, b"a.txt/", true), Err(ENOTDIR));
+        assert_eq!(fs.lookup(ROOT, b"/nope/a", true), Err(ENOENT));
+        assert_eq!(fs.unlink(home, b"docs", true), Err(ENOTEMPTY));
+        fs.unlink(docs, b"a.txt", false).unwrap();
+        fs.unlink(home, b"docs", true).unwrap();
+        assert_eq!(fs.lookup(ROOT, b"/home/docs", true), Err(ENOENT));
+        assert_eq!(fs.path_of(home), b"/home");
+    }
+
+    #[test]
+    fn symlinks_and_loops() {
+        let mut fs = Fs::new();
+        fs.write_file(b"/etc/motd", b"welcome", 0o644).unwrap();
+        let etc = fs.lookup(ROOT, b"/etc", true).unwrap();
+        fs.create(etc, b"link", NodeKind::Symlink(b"motd".to_vec()), 0o777)
+            .unwrap();
+        fs.create(ROOT, b"e", NodeKind::Symlink(b"/etc".to_vec()), 0o777)
+            .unwrap();
+        let motd = fs.lookup(ROOT, b"/etc/motd", true).unwrap();
+        assert_eq!(fs.lookup(ROOT, b"/e/link", true), Ok(motd));
+        let link = fs.lookup(ROOT, b"/e/link", false).unwrap();
+        assert!(matches!(fs.node(link).kind, NodeKind::Symlink(_)));
+        fs.create(ROOT, b"loop", NodeKind::Symlink(b"/loop".to_vec()), 0o777)
+            .unwrap();
+        assert_eq!(fs.lookup(ROOT, b"/loop", true), Err(ELOOP));
+    }
+
+    #[test]
+    fn rename_and_links() {
+        let mut fs = Fs::new();
+        let tmp = fs.lookup(ROOT, b"/tmp", true).unwrap();
+        let a = fs.write_file(b"/tmp/a", b"1", 0o644).unwrap();
+        fs.link(tmp, b"b", a).unwrap();
+        assert_eq!(fs.node(a).nlink, 2);
+        fs.write_file(b"/tmp/c", b"2", 0o644).unwrap();
+        fs.rename(tmp, b"a", tmp, b"c", false).unwrap(); // replaces c
+        assert_eq!(fs.lookup(ROOT, b"/tmp/c", true), Ok(a));
+        assert_eq!(fs.lookup(ROOT, b"/tmp/a", true), Err(ENOENT));
+        let d = fs.mkdir(tmp, b"d", 0o755).unwrap();
+        assert_eq!(fs.rename(tmp, b"d", d, b"inside", false), Err(EINVAL));
+        let home = fs.lookup(ROOT, b"/home", true).unwrap();
+        fs.rename(tmp, b"d", home, b"d2", false).unwrap();
+        assert_eq!(fs.parent(d), home);
+        assert_eq!(
+            fs.lookup_parent(ROOT, b"/home/d2/x/").unwrap(),
+            (d, b"x".to_vec())
+        );
+    }
+}
