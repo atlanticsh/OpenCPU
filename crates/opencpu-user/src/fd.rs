@@ -7,8 +7,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use crate::events::{Epoll, EventFd, SignalFd, TimerFd};
 use crate::fs::Ino;
 use crate::pipe;
+use crate::socket::UnixStream;
 
 /// What an open file description reads and writes.
 #[derive(Clone, Debug)]
@@ -21,6 +23,12 @@ pub(crate) enum Target {
     Node(Ino),
     /// One end of a pipe.
     Pipe(Rc<pipe::End>),
+    /// One end of a connected pair of Unix stream sockets (`socketpair`).
+    Socket(Rc<RefCell<UnixStream>>),
+    EventFd(Rc<RefCell<EventFd>>),
+    TimerFd(Rc<RefCell<TimerFd>>),
+    SignalFd(Rc<RefCell<SignalFd>>),
+    Epoll(Rc<RefCell<Epoll>>),
 }
 
 // Status flags (asm-generic `fcntl.h`).

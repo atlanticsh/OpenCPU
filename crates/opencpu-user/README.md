@@ -42,8 +42,20 @@ terminal widget.
   them in turn, each with its own memory, registers, descriptors and
   working directory.
 - Pipes (`pipe2`) shared across processes, with blocking, `EOF` when the
-  last writer closes and `SIGPIPE`/`EPIPE` without readers; `ppoll` on
-  pipes, files and the terminal.
+  last writer closes and `SIGPIPE`/`EPIPE` without readers.
+- Event I/O, on every kind of descriptor: `ppoll`, `pselect6`, `epoll`
+  (level- and edge-triggered, one-shot, nested, with signal masks),
+  `eventfd` (counter and semaphore), `timerfd` (monotonic and real-time
+  clocks, absolute and periodic), `signalfd`, `rt_sigtimedwait`,
+  `O_NONBLOCK`/`FIONBIO` everywhere. Waiting calls are never restarted after
+  a handler, as on Linux (`EINTR` even with `SA_RESTART`).
+- Timers that send signals: `setitimer`/`getitimer` (`ITIMER_REAL`, what
+  `alarm` uses) and POSIX timers (`timer_create`…, `SIGEV_SIGNAL`,
+  `SIGEV_THREAD_ID`). Not the CPU-time ones (`ITIMER_VIRTUAL`,
+  `ITIMER_PROF`), and handlers get no `si_value`.
+- Sockets: only `socketpair` (connected Unix stream sockets, which event
+  loops use to wake themselves) with `send`/`recv`, `MSG_PEEK`,
+  `MSG_DONTWAIT`, `MSG_NOSIGNAL`, `shutdown` and the basic socket options.
 - Signals: `rt_sigaction`, masks (`rt_sigprocmask`, `rt_sigsuspend`),
   handlers on a Linux-layout frame (`siginfo_t`, `ucontext_t`) returning
   through `rt_sigreturn`, `SA_RESTART`/`EINTR`, `SIGCHLD`; `nanosleep`.
@@ -58,10 +70,20 @@ terminal widget.
 - A minimal `/proc`: `cpuinfo`, `meminfo`, `version`, `self/maps`, and `readlink` of
   `/proc/self/exe` and `/proc/self/fd/N`; `sysinfo`,
   `sched_getaffinity`.
+- Threads: `clone` with `CLONE_THREAD` (shared memory, descriptors and
+  handlers; per-thread registers, TLS, signal mask and pending signals),
+  `set_tid_address` and `CLONE_CHILD_CLEARTID` (what `pthread_join` waits
+  on), `futex` (wait, wake, requeue, wake-op, bitsets, timeouts on either
+  clock), `exit` of one thread and `exit_group` of all, `tkill`/`tgkill`,
+  process signals going to a thread that does not block them, `execve`
+  ending the other threads, `sched_yield`. Threads take turns between
+  blocks, one at a time (no parallelism), so atomics need nothing more.
+  Futexes are per process: `PTHREAD_PROCESS_SHARED` objects in memory
+  shared between processes do not wake each other.
 - Faults end the process with the signal Linux would send (`SIGSEGV`,
   `SIGILL`, `SIGBUS`, `SIGTRAP`).
 
-Not yet: threads, job control stops
+Not yet: job control stops
 (`SIGTSTP`), handlers for faults (`SIGSEGV` always kills); no permission
 checks (one user owns every file).
 

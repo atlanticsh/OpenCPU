@@ -12,6 +12,7 @@ use std::rc::Rc;
 use opencpu_interp::Memory;
 
 use crate::errno::*;
+use crate::events;
 use crate::fd::*;
 use crate::fs::{Device, Ino, NodeKind, PATH_MAX, S_IFCHR, Timespec};
 use crate::host::{Host, WOULD_BLOCK};
@@ -40,6 +41,7 @@ const TIOCSPGRP: u64 = 0x5410;
 const TIOCGWINSZ: u64 = 0x5413;
 const TIOCSWINSZ: u64 = 0x5414;
 const FIONREAD: u64 = 0x541b;
+const FIONBIO: u64 = 0x5421;
 
 // fcntl commands.
 const F_DUPFD: u64 = 0;
@@ -55,9 +57,10 @@ const FD_CLOEXEC: u64 = 1;
 
 const ENXIO: i64 = -6;
 /// `write_fd`'s answer when a pipe is full and the write must wait.
-const PIPE_FULL: i64 = i64::MIN + 1;
+pub(crate) const PIPE_FULL: i64 = i64::MIN + 1;
 /// `S_IFIFO`, reported for host streams that are not terminals (pipes).
 const S_IFIFO: u32 = 0o010000;
+const S_IFSOCK: u32 = 0o140000;
 
 /// Handles the call if it is about files; `None` otherwise.
 pub(crate) fn dispatch(
@@ -83,7 +86,7 @@ pub(crate) fn dispatch(
             }
             Ok(0)
         }
-        nr::PPOLL => ppoll(p, host, a[0], a[1], a[2]),
+        nr::PPOLL => events::ppoll(p, host, a[0], a[1], a[2], a[3]),
         nr::LSEEK => Ok(lseek(p, fd, a[1] as i64, a[2])),
         nr::GETDENTS64 => Ok(getdents64(p, fd, a[1], a[2])),
         nr::IOCTL => Ok(ioctl(p, host, fd, a[1], a[2])),
@@ -271,7 +274,7 @@ fn start_dir(p: &Process, dirfd: i32) -> Result<Ino, i64> {
 fn node_of(p: &Process, fd: i32) -> Result<Ino, i64> {
     match p.fds.get(fd).ok_or(EBADF)?.borrow().target {
         Target::Node(ino) => Ok(ino),
-        Target::Host(_) | Target::Pipe(_) => Err(EBADF),
+        _ => Err(EBADF),
     }
 }
 
@@ -289,7 +292,7 @@ fn lookup_at(p: &Process, dirfd: i32, path_addr: u64, flags: u64) -> Result<Opti
         }
         return match p.fds.get(dirfd).ok_or(EBADF)?.borrow().target {
             Target::Node(ino) => Ok(Some(ino)),
-            Target::Host(_) | Target::Pipe(_) => Ok(None),
+            _ => Ok(None),
         };
     }
     let start = start_dir(p, dirfd)?;
@@ -486,26 +489,32 @@ fn read_fd(
             if at.is_some() {
                 return Err(ESPIPE.into());
             }
+            let nonblock = d.flags & O_NONBLOCK != 0;
             drop(d);
-            read_host(p, host, host_fd, max)
+            read_host(p, host, host_fd, max, nonblock)
         }
-        Target::Pipe(ref end) => {
-            if at.is_some() {
-                return Err(ESPIPE.into());
-            }
-            let mut b = end.buffer.borrow_mut();
-            if b.data.is_empty() {
-                return if b.writers == 0 {
-                    Ok(Vec::new()) // end of file
-                } else if d.flags & O_NONBLOCK != 0 {
-                    Err(EAGAIN.into())
-                } else {
-                    Err(SyscallResult::Block(BlockReason::Retry))
-                };
-            }
-            let n = max.min(b.data.len());
-            Ok(b.data.drain(..n).collect())
+        _ if at.is_some() && !matches!(d.target, Target::Node(_)) => Err(ESPIPE.into()),
+        Target::Pipe(ref end) => pipe_read(end, max, d.flags & O_NONBLOCK != 0, false),
+        Target::Socket(ref s) => match &s.borrow().rx {
+            Some(rx) => pipe_read(rx, max, d.flags & O_NONBLOCK != 0, false),
+            None => Ok(Vec::new()),
+        },
+        Target::EventFd(ref e) => {
+            events::eventfd_read(&mut e.borrow_mut(), max, d.flags & O_NONBLOCK != 0)
         }
+        Target::TimerFd(ref t) => {
+            let t = Rc::clone(t);
+            let nonblock = d.flags & O_NONBLOCK != 0;
+            drop(d);
+            events::timerfd_read(p, host, &mut t.borrow_mut(), max, nonblock)
+        }
+        Target::SignalFd(ref s) => {
+            let s = Rc::clone(s);
+            let nonblock = d.flags & O_NONBLOCK != 0;
+            drop(d);
+            events::signalfd_read(p, &s.borrow(), max, nonblock)
+        }
+        Target::Epoll(_) => Err(EINVAL.into()),
         Target::Node(ino) => {
             let offset = at.unwrap_or(d.offset);
             let data = match &p.fs.node(ino).kind {
@@ -540,7 +549,13 @@ fn read_host(
     host: &mut dyn Host,
     host_fd: i32,
     max: usize,
+    nonblock: bool,
 ) -> Result<Vec<u8>, SyscallResult> {
+    let would_block = if nonblock {
+        SyscallResult::Return(EAGAIN)
+    } else {
+        SyscallResult::Block(BlockReason::HostInput)
+    };
     let mut buf = vec![0u8; max];
     if host.is_tty(host_fd) {
         loop {
@@ -550,7 +565,7 @@ fn read_host(
             }
             let mut raw = [0u8; 4096];
             match host.read(0, &mut raw) {
-                WOULD_BLOCK => return Err(SyscallResult::Block(BlockReason::HostInput)),
+                WOULD_BLOCK => return Err(would_block),
                 0 => return Ok(Vec::new()), // the host closed the input
                 n if n < 0 => return Err(n.into()),
                 n => {
@@ -571,7 +586,7 @@ fn read_host(
         }
     }
     match host.read(host_fd, &mut buf) {
-        WOULD_BLOCK => Err(SyscallResult::Block(BlockReason::HostInput)),
+        WOULD_BLOCK => Err(would_block),
         n if n < 0 => Err(n.into()),
         n => {
             buf.truncate(n as usize);
@@ -604,33 +619,30 @@ fn write_fd(p: &mut Process, host: &mut dyn Host, fd: i32, data: &[u8], at: Opti
                 host.write(out_fd, data)
             }
         }
+        _ if at.is_some() && !matches!(d.target, Target::Node(_)) => ESPIPE,
         Target::Pipe(ref end) => {
-            if at.is_some() {
-                return ESPIPE;
-            }
-            let mut b = end.buffer.borrow_mut();
-            if b.readers == 0 {
-                drop(b);
-                drop(d);
-                p.signal_self(SIGPIPE);
-                return EPIPE;
-            }
-            let room = pipe::CAPACITY - b.data.len();
-            let blocking = d.flags & O_NONBLOCK == 0;
-            if room == 0 {
-                return if blocking { PIPE_FULL } else { EAGAIN };
-            }
-            let n = room.min(data.len());
-            b.data.extend(&data[..n]);
-            if blocking && n < data.len() {
-                // Wait for the reader, then write the rest.
-                drop(b);
-                drop(d);
-                p.write_progress += n;
-                return PIPE_FULL;
-            }
-            n as i64
+            let (end, nonblock) = (Rc::clone(end), d.flags & O_NONBLOCK != 0);
+            drop(d);
+            pipe_write(p, &end, data, nonblock, true)
         }
+        Target::Socket(ref s) => {
+            let (s, nonblock) = (Rc::clone(s), d.flags & O_NONBLOCK != 0);
+            drop(d);
+            let s = s.borrow();
+            match &s.tx {
+                Some(tx) => pipe_write(p, tx, data, nonblock, true),
+                None => {
+                    p.signal_self(SIGPIPE);
+                    EPIPE
+                }
+            }
+        }
+        Target::EventFd(ref e) => match events::eventfd_write(&mut e.borrow_mut(), data) {
+            Some(r) => r,
+            None if d.flags & O_NONBLOCK != 0 => EAGAIN,
+            None => PIPE_FULL,
+        },
+        Target::TimerFd(_) | Target::SignalFd(_) | Target::Epoll(_) => EINVAL,
         Target::Node(ino) => {
             let append = d.flags & O_APPEND != 0;
             let now = p.fs.now;
@@ -661,6 +673,66 @@ fn write_fd(p: &mut Process, host: &mut dyn Host, fd: i32, data: &[u8], at: Opti
             }
         }
     }
+}
+
+/// Reads up to `max` bytes from a pipe (or a socket's receive side):
+/// waits (or `EAGAIN`) while it is empty and has writers, end of file once
+/// it has none. `peek` leaves the bytes in place.
+pub(crate) fn pipe_read(
+    end: &pipe::End,
+    max: usize,
+    nonblock: bool,
+    peek: bool,
+) -> Result<Vec<u8>, SyscallResult> {
+    let mut b = end.buffer.borrow_mut();
+    if b.data.is_empty() {
+        return if b.writers == 0 {
+            Ok(Vec::new()) // end of file
+        } else if nonblock {
+            Err(EAGAIN.into())
+        } else {
+            Err(SyscallResult::Block(BlockReason::Retry))
+        };
+    }
+    let n = max.min(b.data.len());
+    if peek {
+        return Ok(b.data.iter().take(n).copied().collect());
+    }
+    b.generation += 1;
+    Ok(b.data.drain(..n).collect())
+}
+
+/// Writes to a pipe (or a socket's send side). Without readers: `EPIPE`,
+/// and `SIGPIPE` if `sigpipe`. A blocking write that does not fit returns
+/// [`PIPE_FULL`] after writing what fits (counted in `write_progress`).
+pub(crate) fn pipe_write(
+    p: &mut Process,
+    end: &pipe::End,
+    data: &[u8],
+    nonblock: bool,
+    sigpipe: bool,
+) -> i64 {
+    let mut b = end.buffer.borrow_mut();
+    if b.readers == 0 {
+        drop(b);
+        if sigpipe {
+            p.signal_self(SIGPIPE);
+        }
+        return EPIPE;
+    }
+    let room = pipe::CAPACITY - b.data.len();
+    if room == 0 {
+        return if nonblock { EAGAIN } else { PIPE_FULL };
+    }
+    let n = room.min(data.len());
+    b.data.extend(&data[..n]);
+    b.generation += 1;
+    if !nonblock && n < data.len() {
+        // Wait for the reader, then write the rest.
+        p.write_progress += n;
+        return PIPE_FULL;
+    }
+    n as i64
 }
 
 fn lseek(p: &mut Process, fd: i32, offset: i64, whence: u64) -> i64 {
@@ -737,6 +809,36 @@ fn ioctl(p: &mut Process, host: &mut dyn Host, fd: i32, request: u64, arg: u64) 
     let Some(description) = p.fds.get(fd) else {
         return EBADF;
     };
+    if request == FIONBIO {
+        let on = match read_guest(p, arg, 4) {
+            Ok(b) => u32::from_le_bytes(b.try_into().unwrap()) != 0,
+            Err(e) => return e,
+        };
+        let mut d = description.borrow_mut();
+        d.flags = if on {
+            d.flags | O_NONBLOCK
+        } else {
+            d.flags & !O_NONBLOCK
+        };
+        return 0;
+    }
+    let queued = match &description.borrow().target {
+        Target::Pipe(end) if !end.write => Some(end.buffer.borrow().data.len()),
+        Target::Socket(s) => Some(
+            s.borrow()
+                .rx
+                .as_ref()
+                .map_or(0, |rx| rx.buffer.borrow().data.len()),
+        ),
+        _ => None,
+    };
+    if let Some(n) = queued {
+        return if request == FIONREAD {
+            write_or_fault(p, arg, &(n as u32).to_le_bytes(), 0)
+        } else {
+            ENOTTY
+        };
+    }
     let Target::Host(host_fd) = description.borrow().target else {
         return ENOTTY;
     };
@@ -925,6 +1027,13 @@ fn proc_link(p: &Process, path: &[u8]) -> Option<Vec<u8>> {
             std::rc::Rc::as_ptr(&end.buffer) as usize % 100_000
         )
         .into_bytes(),
+        Target::Socket(s) => {
+            format!("socket:[{}]", std::rc::Rc::as_ptr(&s) as usize % 100_000).into_bytes()
+        }
+        Target::EventFd(_) => b"anon_inode:[eventfd]".to_vec(),
+        Target::TimerFd(_) => b"anon_inode:[timerfd]".to_vec(),
+        Target::SignalFd(_) => b"anon_inode:[signalfd]".to_vec(),
+        Target::Epoll(_) => b"anon_inode:[eventpoll]".to_vec(),
     })
 }
 
@@ -1075,7 +1184,8 @@ fn stat_bytes(f: StatFields) -> [u8; 128] {
 
 /// `struct stat` of an open descriptor.
 fn stat_fd(p: &Process, host: &mut dyn Host, fd: i32) -> Result<[u8; 128], i64> {
-    match p.fds.get(fd).ok_or(EBADF)?.borrow().target {
+    let target = p.fds.get(fd).ok_or(EBADF)?.borrow().target.clone();
+    match target {
         Target::Node(ino) => Ok(stat_node(p, ino)),
         Target::Pipe(_) => Ok(stat_bytes(StatFields {
             ino: 0,
@@ -1088,6 +1198,25 @@ fn stat_fd(p: &Process, host: &mut dyn Host, fd: i32) -> Result<[u8; 128], i64> 
             blocks: 0,
             times: [p.fs.now; 3],
         })),
+        Target::Socket(_)
+        | Target::EventFd(_)
+        | Target::TimerFd(_)
+        | Target::SignalFd(_)
+        | Target::Epoll(_) => {
+            let socket = matches!(target, Target::Socket(_));
+            Ok(stat_bytes(StatFields {
+                ino: 0,
+                // Event descriptors are anonymous inodes: no file type.
+                mode: if socket { S_IFSOCK | 0o777 } else { 0o600 },
+                nlink: 1,
+                uid: UID as u32,
+                gid: UID as u32,
+                rdev: 0,
+                size: 0,
+                blocks: 0,
+                times: [p.fs.now; 3],
+            }))
+        }
         Target::Host(host_fd) => {
             let tty = host.is_tty(host_fd);
             let (mode, rdev) = if tty {
@@ -1227,108 +1356,9 @@ fn pipe2(p: &mut Process, fds: u64, flags: u32) -> i64 {
     0
 }
 
-// poll events.
-const POLLIN: i16 = 0x1;
-const POLLOUT: i16 = 0x4;
-const POLLERR: i16 = 0x8;
-const POLLHUP: i16 = 0x10;
-const POLLNVAL: i16 = 0x20;
-
-/// `ppoll(fds, nfds, timeout, sigmask)`: which descriptors are ready. Files
-/// always are; pipes when they have data, room, or no other end; the
-/// terminal when a `read` would not wait (keystrokes are pulled from the
-/// host to find out).
-fn ppoll(
-    p: &mut Process,
-    host: &mut dyn Host,
-    fds: u64,
-    nfds: u64,
-    timeout: u64,
-) -> Result<i64, SyscallResult> {
-    if nfds > 1024 {
-        return Err(EINVAL.into());
-    }
-    let mut entries = read_guest(p, fds, nfds * 8)?;
-    let mut ready = 0;
-    let mut waits_for_host = false;
-    for entry in entries.as_chunks_mut::<8>().0 {
-        let fd = i32::from_le_bytes(entry[0..4].try_into().unwrap());
-        let events = i16::from_le_bytes(entry[4..6].try_into().unwrap());
-        let revents = if fd < 0 {
-            0
-        } else {
-            match p.fds.get(fd) {
-                None => POLLNVAL,
-                Some(description) => {
-                    let target = description.borrow().target.clone();
-                    match target {
-                        Target::Node(_) => events & (POLLIN | POLLOUT),
-                        Target::Pipe(end) => {
-                            let b = end.buffer.borrow();
-                            if end.write {
-                                if b.readers == 0 {
-                                    POLLERR
-                                } else if b.data.len() < pipe::CAPACITY {
-                                    events & POLLOUT
-                                } else {
-                                    0
-                                }
-                            } else if !b.data.is_empty() {
-                                events & POLLIN
-                            } else if b.writers == 0 {
-                                POLLHUP
-                            } else {
-                                0
-                            }
-                        }
-                        Target::Host(host_fd) => {
-                            let mut r = events & POLLOUT;
-                            if events & POLLIN != 0 {
-                                if !host.is_tty(host_fd) || tty_ready(p, host)? {
-                                    r |= POLLIN;
-                                } else {
-                                    waits_for_host = true;
-                                }
-                            }
-                            r
-                        }
-                    }
-                }
-            }
-        };
-        entry[6..8].copy_from_slice(&revents.to_le_bytes());
-        if revents != 0 {
-            ready += 1;
-        }
-    }
-    let wait_ns = if timeout == 0 {
-        None
-    } else {
-        let ts = read_guest(p, timeout, 16)?;
-        let sec = i64::from_le_bytes(ts[0..8].try_into().unwrap());
-        let nsec = i64::from_le_bytes(ts[8..16].try_into().unwrap());
-        Some(i128::from(sec) * 1_000_000_000 + i128::from(nsec))
-    };
-    if ready > 0 || wait_ns == Some(0) {
-        p.sleep_until = None;
-        return Ok(write_or_fault(p, fds, &entries, ready));
-    }
-    if let Some(ns) = wait_ns {
-        // A finite timeout: give up once it has passed.
-        if let SyscallResult::Return(_) = p.sys_sleep(host, ns, false) {
-            return Ok(write_or_fault(p, fds, &entries, 0));
-        }
-    }
-    Err(SyscallResult::Block(if waits_for_host {
-        BlockReason::HostInput
-    } else {
-        BlockReason::Retry
-    }))
-}
-
 /// Whether the terminal has input a `read` would return now, pulling
 /// keystrokes from the host to find out.
-fn tty_ready(p: &mut Process, host: &mut dyn Host) -> Result<bool, SyscallResult> {
+pub(crate) fn tty_ready(p: &mut Process, host: &mut dyn Host) -> Result<bool, SyscallResult> {
     loop {
         if p.tty.available() > 0 {
             return Ok(true);

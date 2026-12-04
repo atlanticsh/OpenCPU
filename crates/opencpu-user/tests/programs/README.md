@@ -15,10 +15,17 @@ qemu-riscv64. `build.sh` rebuilds them.
   permission faults, `mprotect`, `mremap`, private and shared memory across
   `fork`, private and shared file mappings, `msync`, `madvise`,
   `/proc/self/maps`, code written at run time, `brk`.
+- `threadtest.c`: threads: create/join, mutexes and atomics under
+  contention, condition variables, semaphores, barriers, rwlocks,
+  `pthread_once`, thread-local storage, timed waits, 50 threads,
+  `pthread_kill`, per-thread masks, `exit`/`fork` in threaded processes.
+- `evtest.c`: event I/O and timers: `eventfd`, `timerfd`, `signalfd`,
+  `epoll` (level, edge, one-shot, nested), `poll`, `select`, `O_NONBLOCK`,
+  `socketpair`, `setitimer`, POSIX timers, `sigtimedwait`.
 
 ## Third-party code in `hello.elf`
 
-`hello.elf`, `interact.elf`, `fstest.elf`, `proctest.elf` and `memtest.elf` are statically linked with:
+`hello.elf`, `interact.elf`, `fstest.elf`, `proctest.elf`, `memtest.elf`, `threadtest.elf` and `evtest.elf` are statically linked with:
 
 - **musl libc** 1.2.6 (Alpine package `musl-dev` 1.2.6-r3), MIT license:
   Copyright © 2005-2020 Rich Felker, et al. See

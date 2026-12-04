@@ -18,13 +18,15 @@ com a de um Linux de verdade (qemu-riscv64), como já fazemos.
 | Execução | Interpretador da IR: ~13-16 M instruções/s, **dezenas de vezes mais lento que o qemu** (que tem JIT): 40-90× antes do P1, cerca de 20% menos depois |
 | Binários | ELF estático, static-pie e **dinâmico** (`ld-musl` + `.so`) |
 | Processos | `fork`/`vfork`, `execve` (ELF e `#!`), `wait4`, grupos e sessões, escalonador round-robin |
+| Threads | `clone` com `CLONE_THREAD`, `futex` completo (wait/wake/requeue/wake-op, bitset, timeout), TLS, `pthread_join`, sinais por thread, `exit_group`; uma thread por vez, sem paralelismo |
 | Sinais | Handlers, máscaras, `sigsuspend`, `SA_RESTART`/`EINTR`, `SIGCHLD`, `SIGPIPE`, Ctrl-C no grupo em primeiro plano |
 | Memória | Áreas (VMAs) com permissões e páginas criadas no primeiro acesso, `mprotect`, `mremap`, `MAP_SHARED` com escrita no arquivo, `madvise`, `/proc/self/maps`, copy-on-write no `fork`, TLB de software |
 | Arquivos | Sistema de arquivos em memória (tar), pipes, `ppoll`, `/dev`, `/proc` mínimo, terminal com disciplina de linha |
-| Programas reais | BusyBox (applets e `sh` interativo), C com musl, **Python 3.14 do Alpine** (sqlite, zlib, ctypes, subprocess) |
+| E/S por eventos | `epoll` (level, edge, one-shot), `poll`/`select`, `eventfd`, `timerfd`, `signalfd`, `sigtimedwait`, `setitimer` e timers POSIX, `O_NONBLOCK` em tudo; `socketpair` (o começo do U7) |
+| Programas reais | BusyBox (applets e `sh` interativo), C com musl e pthreads, **Python 3.14 do Alpine** (sqlite, zlib, ctypes, subprocess, `threading`, `asyncio`) |
 | Navegador | Wasm + Web Worker + terminal React rodando programas C interativos |
 
-Falta para "completo", em uma frase: **threads, E/S por eventos, rede,
+Falta para "completo", em uma frase: **rede,
 fidelidade fina de Linux, integração com o navegador e velocidade (JIT)**.
 
 ## Decisões que moldam o roadmap
@@ -61,8 +63,8 @@ P = desempenho, I = imagens). Tamanho: **P** (dias), **M** (1-2 semanas),
 |---|---|---|---|
 | U1 | ✅ Linkagem dinâmica, `/proc` mínimo, `sysinfo`, `sched_getaffinity` | Python e quase todo pacote do Alpine | — |
 | U2 | ✅ **Memória sob demanda (VMAs)**: `mmap` só reserva; a página nasce no primeiro acesso. Permissões por página (`PROT_NONE`, só leitura, execução), `mprotect` real, `mremap`, `MAP_SHARED` gravando no arquivo, `madvise(DONTNEED)`, `/proc/self/maps` | Go e Java (reservam GBs de endereço), guard pages, programas que detectam W^X | M |
-| U3 | **Threads**: `clone` com `CLONE_VM`/`CLONE_THREAD`/`CLONE_SETTLS`/`CLONE_CHILD_CLEARTID`, espaço de endereçamento compartilhado entre tarefas, `futex` (wait/wake/requeue, bitset, timeout), `set_tid_address`, `exit` de thread, `tgkill`, sinais por thread, `exit_group` matando todas | Ruby, Go, Java, Rust, Python com `threading`, OpenSSL/sqlite com threads, `make -j` | G |
-| U4 | **E/S por eventos e timers**: `epoll`, `eventfd`, `timerfd`, `signalfd`, `select`/`pselect6`, `poll` em todo tipo de fd, `alarm`/`setitimer`/`timer_create`, `O_NONBLOCK` coerente em tudo | Event loops (asyncio, libuv, Go netpoller, Ruby, PHP-FPM), `timeout`, `watch` | M |
+| U3 | ✅ **Threads**: `clone` com `CLONE_VM`/`CLONE_THREAD`/`CLONE_SETTLS`/`CLONE_CHILD_CLEARTID`, espaço de endereçamento compartilhado entre tarefas, `futex` (wait/wake/requeue, bitset, timeout), `set_tid_address`, `exit` de thread, `tgkill`, sinais por thread, `exit_group` matando todas | Ruby, Go, Java, Rust, Python com `threading`, OpenSSL/sqlite com threads, `make -j` | G |
+| U4 | ✅ **E/S por eventos e timers**: `epoll`, `eventfd`, `timerfd`, `signalfd`, `select`/`pselect6`, `poll` em todo tipo de fd, `alarm`/`setitimer`/`timer_create`, `O_NONBLOCK` coerente em tudo | Event loops (asyncio, libuv, Go netpoller, Ruby, PHP-FPM), `timeout`, `watch` | M |
 | U5 | **Sinais completos**: handlers para falhas (`SIGSEGV`/`SIGBUS`/`SIGFPE` com `si_addr`), `sigaltstack` real, `SA_ONSTACK`, `SA_SIGINFO` com `si_pid`/`si_status`, preempção por sinal (`SIGURG` do Go) | Go (nil pointer vira panic), JVM, programas que tratam falhas | M |
 | U6 | **Job control e PTYs**: `SIGTSTP`/`SIGCONT`/`SIGTTIN`, estados parado/continuado no `wait4` (`WUNTRACED`), `fg`/`bg`/`jobs`; `/dev/ptmx` e `/dev/pts` para programas que abrem terminais (`script`, `tmux`, `vim :terminal`, `expect`) | Shell interativo completo, editores | M |
 | U7 | **Rede local**: `socket` AF_UNIX (stream, dgram, `socketpair`, passagem de fds) e AF_INET/AF_INET6 em loopback (`bind`/`listen`/`accept`/`connect`/`getsockopt`…) dentro do sistema | Servidores e clientes no mesmo sandbox, bancos (sqlite já vai; Postgres/Redis precisam), testes de apps web | G |

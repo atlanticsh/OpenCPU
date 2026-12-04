@@ -3,7 +3,7 @@
 # come from running them under qemu-riscv64.
 #
 # args.s and illegal.s: static RV64IC executables without libc (clang, ld.lld).
-# hello.c, interact.c, fstest.c, proctest.c and memtest.c: static, linked against musl. Set MUSL to an unpacked Alpine
+# hello.c, interact.c, fstest.c, proctest.c, memtest.c, threadtest.c and evtest.c: static, linked against musl. Set MUSL to an unpacked Alpine
 # riscv64 musl-dev package and COMPILER_RT to libclang_rt.builtins-riscv64.a
 # from Alpine's compiler-rt package; without them the C programs are kept as
 # they are. interact.elf needs a terminal, so it has no recorded output.
@@ -21,7 +21,7 @@ done
 
 if [ -n "${MUSL:-}" ] && [ -n "${COMPILER_RT:-}" ]; then
     lib="$MUSL/usr/lib"
-    for c in hello interact fstest proctest memtest; do
+    for c in hello interact fstest proctest memtest threadtest evtest; do
         clang --target=riscv64-linux-musl -march=rv64gc -mabi=lp64d -O2 \
             -nostdlib -static -fuse-ld=lld -isystem "$MUSL/usr/include" \
             "$lib/crt1.o" "$lib/crti.o" "$c.c" "$lib/libc.a" "$COMPILER_RT" "$lib/crtn.o" \
@@ -57,3 +57,11 @@ status=0
 "$QEMU" ./memtest.elf > memtest.out 2> memtest.err || status=$?
 echo "$status" > memtest.status
 rm -f memtest.err
+status=0
+"$QEMU" ./threadtest.elf > threadtest.out 2> threadtest.err || status=$?
+echo "$status" > threadtest.status
+rm -f threadtest.err
+status=0
+"$QEMU" ./evtest.elf > evtest.out 2> evtest.err || status=$?
+echo "$status" > evtest.status
+rm -f evtest.err

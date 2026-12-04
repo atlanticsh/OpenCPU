@@ -32,17 +32,22 @@
 //! symbolic and hard links and device files, which can be loaded from a tar
 //! archive.
 //!
-//! Programs can start others (`fork`, `vfork`, `execve`, `wait4`), talk
-//! through pipes and handle signals; a round-robin scheduler runs them in
-//! turn. Not yet: threads and job control stops.
+//! Programs can start others (`fork`, `vfork`, `execve`, `wait4`) and
+//! threads (`clone` with `CLONE_THREAD`, `futex`), talk through pipes and
+//! socket pairs, wait on many descriptors (`epoll`, `poll`, `select`), use
+//! event descriptors (`eventfd`, `timerfd`, `signalfd`) and timers, and
+//! handle signals; a round-robin scheduler runs every thread in turn, one at
+//! a time. Not yet: network sockets and job control stops.
 
 #![forbid(unsafe_code)]
 
 mod elf;
 mod errno;
+mod events;
 mod fd;
 mod files;
 mod fs;
+mod futex;
 mod hash;
 mod host;
 mod memory;
@@ -50,8 +55,10 @@ mod mm;
 mod pipe;
 mod process;
 mod signal;
+mod socket;
 mod syscall;
 mod tar;
+mod timers;
 mod tty;
 
 pub use elf::{LoadError, LoadedElf};

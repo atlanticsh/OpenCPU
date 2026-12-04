@@ -1,0 +1,15 @@
+join value 42, same pid 1, own tid 1
+main tid is pid: 1
+four sums: 15005000
+mutex counter 80000, atomic counter 80000
+queue sum 20100
+tls: threads 21, main 5, once ran 1 time(s)
+semaphore: got 3 posts from detached threads
+barrier and rwlock: ok
+timed wait: ETIMEDOUT
+fifty threads: 20825
+pthread_kill handled in the target: 1
+process signal blocked in main: handled by the worker
+exit in a thread: status 3
+fork with threads: child status 7
+main thread exits first: status 0
