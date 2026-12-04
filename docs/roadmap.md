@@ -10,7 +10,7 @@ Regra que vale para tudo abaixo: **arquitetura geral, entrega vertical**. Cada
 etapa termina com um programa real funcionando e um teste que compara a saída
 com a de um Linux de verdade (qemu-riscv64), como já fazemos.
 
-## Onde estamos (2026-12-03)
+## Onde estamos (2026-12-04)
 
 | Área | Estado |
 |---|---|
@@ -19,7 +19,7 @@ com a de um Linux de verdade (qemu-riscv64), como já fazemos.
 | Binários | ELF estático, static-pie e **dinâmico** (`ld-musl` + `.so`) |
 | Processos | `fork`/`vfork`, `execve` (ELF e `#!`), `wait4`, grupos e sessões, escalonador round-robin |
 | Threads | `clone` com `CLONE_THREAD`, `futex` completo (wait/wake/requeue/wake-op, bitset, timeout), TLS, `pthread_join`, sinais por thread, `exit_group`; uma thread por vez, sem paralelismo |
-| Sinais | Handlers, máscaras, `sigsuspend`, `SA_RESTART`/`EINTR`, `SIGCHLD`, `SIGPIPE`, Ctrl-C no grupo em primeiro plano |
+| Sinais | Handlers, máscaras, `sigsuspend`, `SA_RESTART`/`EINTR`, `SIGCHLD`, `SIGPIPE`, Ctrl-C no grupo em primeiro plano; handlers para falhas (`SIGSEGV`/`SIGILL`/`SIGTRAP` com `si_addr` e `si_code`), `sigaltstack` e `SA_ONSTACK`, `siginfo` completo (`si_pid`, `si_status`, `si_value`), sinais de tempo real enfileirados, `sigqueue` |
 | Memória | Áreas (VMAs) com permissões e páginas criadas no primeiro acesso, `mprotect`, `mremap`, `MAP_SHARED` com escrita no arquivo, `madvise`, `/proc/self/maps`, copy-on-write no `fork`, TLB de software |
 | Arquivos | Sistema de arquivos em memória (tar), pipes, `ppoll`, `/dev`, `/proc` mínimo, terminal com disciplina de linha |
 | E/S por eventos | `epoll` (level, edge, one-shot), `poll`/`select`, `eventfd`, `timerfd`, `signalfd`, `sigtimedwait`, `setitimer` e timers POSIX, `O_NONBLOCK` em tudo; `socketpair` (o começo do U7) |
@@ -65,7 +65,7 @@ P = desempenho, I = imagens). Tamanho: **P** (dias), **M** (1-2 semanas),
 | U2 | ✅ **Memória sob demanda (VMAs)**: `mmap` só reserva; a página nasce no primeiro acesso. Permissões por página (`PROT_NONE`, só leitura, execução), `mprotect` real, `mremap`, `MAP_SHARED` gravando no arquivo, `madvise(DONTNEED)`, `/proc/self/maps` | Go e Java (reservam GBs de endereço), guard pages, programas que detectam W^X | M |
 | U3 | ✅ **Threads**: `clone` com `CLONE_VM`/`CLONE_THREAD`/`CLONE_SETTLS`/`CLONE_CHILD_CLEARTID`, espaço de endereçamento compartilhado entre tarefas, `futex` (wait/wake/requeue, bitset, timeout), `set_tid_address`, `exit` de thread, `tgkill`, sinais por thread, `exit_group` matando todas | Ruby, Go, Java, Rust, Python com `threading`, OpenSSL/sqlite com threads, `make -j` | G |
 | U4 | ✅ **E/S por eventos e timers**: `epoll`, `eventfd`, `timerfd`, `signalfd`, `select`/`pselect6`, `poll` em todo tipo de fd, `alarm`/`setitimer`/`timer_create`, `O_NONBLOCK` coerente em tudo | Event loops (asyncio, libuv, Go netpoller, Ruby, PHP-FPM), `timeout`, `watch` | M |
-| U5 | **Sinais completos**: handlers para falhas (`SIGSEGV`/`SIGBUS`/`SIGFPE` com `si_addr`), `sigaltstack` real, `SA_ONSTACK`, `SA_SIGINFO` com `si_pid`/`si_status`, preempção por sinal (`SIGURG` do Go) | Go (nil pointer vira panic), JVM, programas que tratam falhas | M |
+| U5 | ✅ **Sinais completos**: handlers para falhas (`SIGSEGV` com `si_addr` e `SEGV_MAPERR`/`SEGV_ACCERR`, `SIGILL`, `SIGTRAP`; falha bloqueada ou ignorada mata), `sigaltstack` real com `SA_ONSTACK` (estouro de pilha tratado nela), `siginfo` de `kill`/`tkill`/`sigqueue`/`SIGCHLD`/timers, sinais de tempo real enfileirados, preempção de uma thread em laço por `SIGURG`. No RISC-V divisão por zero não gera `SIGFPE` | Go (nil pointer vira panic), JVM, programas que tratam falhas | M |
 | U6 | **Job control e PTYs**: `SIGTSTP`/`SIGCONT`/`SIGTTIN`, estados parado/continuado no `wait4` (`WUNTRACED`), `fg`/`bg`/`jobs`; `/dev/ptmx` e `/dev/pts` para programas que abrem terminais (`script`, `tmux`, `vim :terminal`, `expect`) | Shell interativo completo, editores | M |
 | U7 | **Rede local**: `socket` AF_UNIX (stream, dgram, `socketpair`, passagem de fds) e AF_INET/AF_INET6 em loopback (`bind`/`listen`/`accept`/`connect`/`getsockopt`…) dentro do sistema | Servidores e clientes no mesmo sandbox, bancos (sqlite já vai; Postgres/Redis precisam), testes de apps web | G |
 | U8 | **Rede externa**: saída HTTP/HTTPS por um proxy (WebSocket ou `fetch` com CORS), DNS (`/etc/hosts` + resolução pelo proxy), portas do guest expostas ao navegador (Service Worker que encaminha `localhost:PORT` da aba ao servidor guest) | `pip install`, `gem install`, `go get`, `cargo fetch`, abrir o app de desenvolvimento numa aba | G |
@@ -130,7 +130,7 @@ flowchart LR
     P1 --> U2[U2 memória sob demanda]
     U2 --> U3[U3 threads]
     U3 --> U4[U4 epoll/timers]
-    U4 --> U5[U5 sinais completos]
+    U4 --> U5[U5 sinais completos ✅]
     U4 --> U7[U7 sockets locais]
     U7 --> U8[U8 rede externa]
     B5 --> B6[B6 FS persistente]

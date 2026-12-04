@@ -51,14 +51,32 @@ terminal widget.
   a handler, as on Linux (`EINTR` even with `SA_RESTART`).
 - Timers that send signals: `setitimer`/`getitimer` (`ITIMER_REAL`, what
   `alarm` uses) and POSIX timers (`timer_create`…, `SIGEV_SIGNAL`,
-  `SIGEV_THREAD_ID`). Not the CPU-time ones (`ITIMER_VIRTUAL`,
-  `ITIMER_PROF`), and handlers get no `si_value`.
+  `SIGEV_THREAD_ID`), whose signals carry `SI_TIMER`, the
+  `sigev_value` and overruns. Not the CPU-time ones (`ITIMER_VIRTUAL`,
+  `ITIMER_PROF`).
 - Sockets: only `socketpair` (connected Unix stream sockets, which event
   loops use to wake themselves) with `send`/`recv`, `MSG_PEEK`,
   `MSG_DONTWAIT`, `MSG_NOSIGNAL`, `shutdown` and the basic socket options.
-- Signals: `rt_sigaction`, masks (`rt_sigprocmask`, `rt_sigsuspend`),
-  handlers on a Linux-layout frame (`siginfo_t`, `ucontext_t`) returning
-  through `rt_sigreturn`, `SA_RESTART`/`EINTR`, `SIGCHLD`; `nanosleep`.
+- Signals: `rt_sigaction`, masks (`rt_sigprocmask`, `rt_sigsuspend`,
+  `rt_sigpending`), handlers on a Linux-layout frame (`siginfo_t`,
+  `ucontext_t`) returning through `rt_sigreturn`, so a handler can change
+  where the code resumes; `SA_RESTART`/`EINTR`, `SA_RESETHAND`,
+  `SA_NODEFER`; `nanosleep`.
+- The `siginfo_t` Linux fills in: the sender's pid and uid for `kill`
+  (`SI_USER`) and `tkill` (`SI_TKILL`), `SIGCHLD`'s child, `CLD_EXITED` or
+  `CLD_KILLED` and status, `SI_KERNEL` for the terminal and `alarm`, and
+  any `siginfo` a process queues with `sigqueue`/`rt_sigqueueinfo`.
+  Real-time signals queue, each with its own value; standard ones
+  coalesce. Handlers, `sigtimedwait` and `signalfd` all see it.
+- Faults run handlers: `SIGSEGV` with the faulting address and
+  `SEGV_MAPERR` or `SEGV_ACCERR` (loads, stores and instruction fetches),
+  `SIGILL` and `SIGTRAP` (`ebreak`) at the instruction. Returning retries
+  the instruction, so a handler can `mprotect` the page and go on, or
+  move the saved `pc`. A fault that is blocked or ignored kills, as on
+  Linux, and faults are delivered before other pending signals.
+- `sigaltstack` with `SA_ONSTACK` handlers (nested ones stay on it, a
+  thread's stack overflow is handled there, `SS_AUTODISARM`), per thread:
+  new threads start without one, `fork` keeps it, `execve` drops it.
 - Nothing blocks the host: a call that must wait (keyboard, pipe, child,
   timer) is retried later. When every process waits, `step` returns
   `StepStatus::Blocked` and the host waits for input or until
@@ -80,11 +98,11 @@ terminal widget.
   blocks, one at a time (no parallelism), so atomics need nothing more.
   Futexes are per process: `PTHREAD_PROCESS_SHARED` objects in memory
   shared between processes do not wake each other.
-- Faults end the process with the signal Linux would send (`SIGSEGV`,
-  `SIGILL`, `SIGBUS`, `SIGTRAP`).
+- Unhandled faults end the process with the signal Linux would send
+  (`SIGSEGV`, `SIGILL`, `SIGBUS`, `SIGTRAP`).
 
-Not yet: job control stops
-(`SIGTSTP`), handlers for faults (`SIGSEGV` always kills); no permission
+Not yet: job control stops (`SIGTSTP`); a process signal goes to one of
+its threads when sent, not to whichever unblocks it first; no permission
 checks (one user owns every file).
 
 ## Testing
@@ -98,7 +116,8 @@ editing, raw mode, Ctrl-C and waiting for input. `fstest.c` exercises the
 file system (create, append, seek, `pread`, `dup`, links, rename, unlink of
 an open file, directories, errors, `/dev` files…); its output must match a
 real Linux kernel's, recorded under qemu-riscv64 in an empty directory.
-`proctest.c` does the same for processes, pipes and signals.
+`proctest.c` does the same for processes, pipes and signals, and
+`sigtest.c` for fault handlers, `sigaltstack` and `siginfo`.
 
 `tests/busybox.rs` runs BusyBox applets (`cat`, `wc`, `grep`, `sed`, `ls
 -R`, `stat`, `md5sum`, `sha256sum`…) and `busybox sh` scripts (pipelines,

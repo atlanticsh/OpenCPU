@@ -8,8 +8,9 @@
 //! timers, as on Linux. The CPU-time timers (`ITIMER_VIRTUAL`,
 //! `ITIMER_PROF`, CPU-time clocks) are not supported (`EINVAL`).
 //!
-//! Signals carry no `siginfo` here, so a handler does not see the timer's
-//! `sigev_value`.
+//! A POSIX timer's signal carries `SI_TIMER`, the timer's id and its
+//! `sigev_value`; while it is still pending, further expirations count as
+//! overruns instead of queueing more signals, as on Linux.
 //!
 //! [`Process::fire_timers`]: crate::process::Process
 //! [`Process::timer_deadline`]: crate::process::Process::timer_deadline
@@ -22,11 +23,11 @@ use crate::errno::*;
 use crate::events::{deadline, itimerspec, monotonic, read_timespec, timer_clock};
 use crate::host::Host;
 use crate::process::{Pid, Process};
-use crate::signal;
+use crate::signal::{self, SigInfo};
 use crate::syscall::{read_guest, write_if_nonnull, write_or_fault};
 
 const ITIMER_REAL: u64 = 0;
-const SIGALRM: u8 = 14;
+use crate::signal::SIGALRM;
 const TIMER_ABSTIME: u64 = 1;
 
 const SIGEV_SIGNAL: i32 = 0;
@@ -78,6 +79,8 @@ struct PosixTimer {
     notify: Notify,
     /// Expirations beyond the first of the last signal (`timer_getoverrun`).
     overrun: u32,
+    /// `sigev_value`, given to the handler in `si_value`.
+    value: u64,
 }
 
 /// A process's timers.
@@ -108,21 +111,22 @@ impl Timers {
 
     /// The signals due by `now`: `(signal, thread)`, the thread for
     /// `SIGEV_THREAD_ID` timers.
-    pub fn expire(&mut self, now: i128) -> Vec<(u8, Option<Pid>)> {
+    pub fn expire(&mut self, now: i128) -> Vec<(SigInfo, Option<Pid>)> {
         let mut out = Vec::new();
         if self.real.expire(now) > 0 {
-            out.push((SIGALRM, None));
+            out.push((SigInfo::kernel(SIGALRM), None));
         }
-        for t in self.posix.values_mut() {
+        for (&id, t) in self.posix.iter_mut() {
             let n = t.countdown.expire(now);
             if n == 0 {
                 continue;
             }
             t.overrun = (n - 1).min(u64::from(i32::MAX as u32)) as u32;
+            let info = |sig| SigInfo::timer(sig, id, t.overrun, t.value);
             match t.notify {
                 Notify::None => {}
-                Notify::Process(sig) => out.push((sig, None)),
-                Notify::Thread(sig, tid) => out.push((sig, Some(tid))),
+                Notify::Process(sig) => out.push((info(sig), None)),
+                Notify::Thread(sig, tid) => out.push((info(sig), Some(tid))),
             }
         }
         out
@@ -200,6 +204,8 @@ pub(crate) fn timer_create(p: &mut Process, clock: u64, sevp: u64, idp: u64) -> 
     let id = (0..i32::MAX)
         .find(|i| !p.timers.posix.contains_key(i))
         .unwrap_or(0);
+    // Without a sigevent: SIGALRM, with the timer's id as its value.
+    let mut value = id as u64;
     let notify = if sevp == 0 {
         Notify::Process(SIGALRM)
     } else {
@@ -211,6 +217,7 @@ pub(crate) fn timer_create(p: &mut Process, clock: u64, sevp: u64, idp: u64) -> 
         let signo = i32::from_le_bytes(b[8..12].try_into().unwrap());
         let kind = i32::from_le_bytes(b[12..16].try_into().unwrap());
         let tid = u32::from_le_bytes(b[16..20].try_into().unwrap());
+        value = u64::from_le_bytes(b[0..8].try_into().unwrap());
         let valid = (1..=i32::from(signal::NSIG)).contains(&signo);
         match kind {
             SIGEV_NONE => Notify::None,
@@ -229,6 +236,7 @@ pub(crate) fn timer_create(p: &mut Process, clock: u64, sevp: u64, idp: u64) -> 
             countdown: Countdown::default(),
             notify,
             overrun: 0,
+            value,
         },
     );
     0

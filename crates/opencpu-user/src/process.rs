@@ -32,7 +32,7 @@ use crate::fs::{Fs, Ino, NodeKind, ROOT};
 use crate::hash::U64Map;
 use crate::host::Host;
 use crate::memory::{Backing, GuestMemory, PAGE_SIZE, Prot};
-use crate::signal::{self, Delivery, Sigaction, Signals, UNBLOCKABLE};
+use crate::signal::{self, Delivery, SigInfo, Sigaction, Signals, UNBLOCKABLE};
 use crate::syscall::{self, BlockReason, SyscallResult};
 use crate::timers::Timers;
 use crate::tty::Tty;
@@ -445,14 +445,14 @@ impl Process {
         for (pid, timers) in std::iter::once((self.pid, &mut self.timers))
             .chain(self.procs.iter_mut().map(|(&pid, s)| (pid, &mut s.timers)))
         {
-            for (sig, tid) in timers.expire(now) {
-                due.push((pid, sig, tid));
+            for (info, tid) in timers.expire(now) {
+                due.push((pid, info, tid));
             }
         }
-        for (pid, sig, tid) in due {
-            let sent = tid.is_some_and(|tid| self.signal_thread(tid, sig));
+        for (pid, info, tid) in due {
+            let sent = tid.is_some_and(|tid| self.signal_thread(tid, info));
             if !sent {
-                self.signal_pid(pid, sig);
+                self.signal_pid(pid, info);
             }
         }
     }
@@ -466,7 +466,7 @@ impl Process {
     /// foreground process group), after the host's
     /// [`window_size`](Host::window_size) changed.
     pub fn window_resized(&mut self) {
-        self.signal_group(self.tty_pgrp, signal::SIGWINCH);
+        self.signal_group(self.tty_pgrp, SigInfo::kernel(signal::SIGWINCH));
     }
 
     /// The guest's file system.
@@ -711,30 +711,70 @@ impl Process {
                     self.flush_translations();
                     self.pc = next_pc;
                 }
-                ExitReason::Breakpoint => self.fault(5, pc),
-                _ => self.fault(4, pc),
+                ExitReason::Breakpoint => {
+                    self.fault(SigInfo::fault(signal::SIGTRAP, signal::TRAP_BRKPT, pc), pc);
+                }
+                _ => self.fault(SigInfo::fault(signal::SIGILL, signal::ILL_ILLOPC, pc), pc),
             },
             BlockExit::Trap { kind, pc } => {
-                let sig = match kind {
-                    TrapKind::FetchFault => 11,
-                    TrapKind::MisalignedAccess => 7,
-                    TrapKind::DivideError => 8,
-                    _ => 4,
+                let info = match kind {
+                    TrapKind::FetchFault => self.segv(pc),
+                    TrapKind::MisalignedAccess => {
+                        SigInfo::fault(signal::SIGBUS, signal::BUS_ADRALN, pc)
+                    }
+                    TrapKind::DivideError => SigInfo::fault(signal::SIGFPE, signal::FPE_INTDIV, pc),
+                    _ => SigInfo::fault(signal::SIGILL, signal::ILL_ILLOPC, pc),
                 };
-                self.fault(sig, pc);
+                self.fault(info, pc);
             }
-            BlockExit::MemoryFault { pc, .. } => self.fault(11, pc),
+            BlockExit::MemoryFault { pc, addr, .. } => {
+                let info = self.segv(addr);
+                self.fault(info, pc);
+            }
         }
         Ok(())
     }
 
-    /// A synchronous fault: the process dies of `sig` (handlers for faults
-    /// are not run yet).
-    fn fault(&mut self, sig: u8, pc: u64) {
-        self.exit_task(Exit::Signal {
-            signal: Signal::from_number(sig),
-            pc,
-        });
+    /// The `SIGSEGV` for an access to `addr`: `SEGV_MAPERR` where nothing
+    /// is mapped, `SEGV_ACCERR` where the permissions forbid it.
+    fn segv(&self, addr: u64) -> SigInfo {
+        let code = if self.mem.is_covered(addr, addr.saturating_add(1)) {
+            signal::SEGV_ACCERR
+        } else {
+            signal::SEGV_MAPERR
+        };
+        SigInfo::fault(signal::SIGSEGV, code, addr)
+    }
+
+    /// A fault raised by the instruction at `pc`, delivered at once, with
+    /// `pc` as where the handler returns to (it runs the instruction again
+    /// unless the handler moves on). As Linux's `force_sig_fault` does, a
+    /// fault signal that is blocked or ignored is unblocked and reset to
+    /// its default action, which kills the process: the instruction could
+    /// never complete.
+    fn fault(&mut self, info: SigInfo, pc: u64) {
+        self.pc = pc;
+        let sig = info.signo();
+        let idx = usize::from(sig - 1);
+        let blocked = self.sig.mask & signal::bit(sig) != 0;
+        if blocked || self.sig.actions[idx].handler == signal::SIG_IGN {
+            self.sig.actions[idx] = Sigaction::default();
+            self.sync_sigactions();
+            self.sig.mask &= !signal::bit(sig);
+        }
+        self.sig.send(info);
+        self.deliver_signals();
+    }
+
+    /// A signal frame could not be written or read back: `SIGSEGV`, with
+    /// its handler reset first if it was the one being entered (Linux's
+    /// `force_sigsegv`), so this cannot repeat forever.
+    fn force_sigsegv(&mut self, sig: u8) {
+        if sig == signal::SIGSEGV {
+            self.sig.actions[usize::from(sig - 1)] = Sigaction::default();
+            self.sync_sigactions();
+        }
+        self.fault(SigInfo::kernel(signal::SIGSEGV), self.pc);
     }
 
     fn syscall(&mut self, host: &mut dyn Host, ecall_pc: u64) {
@@ -765,10 +805,11 @@ impl Process {
 
     // ---- Signals ------------------------------------------------------
 
-    /// Sends `sig` to process `pid`: to one of its threads that does not
+    /// Sends a signal to process `pid`: to one of its threads that does not
     /// block it, or to its first thread. Returns false if there is no such
-    /// process (a zombie counts, and gets nothing).
-    pub(crate) fn signal_pid(&mut self, pid: Pid, sig: u8) -> bool {
+    /// process (a zombie counts, and gets nothing). Signal 0 only checks.
+    pub(crate) fn signal_pid(&mut self, pid: Pid, info: SigInfo) -> bool {
+        let sig = info.signo();
         let zombie = if pid == self.pid {
             self.zombie.is_some()
         } else {
@@ -798,54 +839,57 @@ impl Process {
             }
         }
         if let Some(tid) = chosen.or(first) {
-            self.signal_thread(tid, sig);
+            self.signal_thread(tid, info);
         }
         true
     }
 
-    /// Sends `sig` to thread `tid`. Returns false if there is no such
+    /// Sends a signal to thread `tid`. Returns false if there is no such
     /// thread.
-    pub(crate) fn signal_thread(&mut self, tid: Pid, sig: u8) -> bool {
+    pub(crate) fn signal_thread(&mut self, tid: Pid, info: SigInfo) -> bool {
+        if info.signo() == 0 {
+            return tid == self.tid || self.threads.contains_key(&tid);
+        }
         if tid == self.tid && self.state != State::Exited {
-            self.sig.send(sig);
+            self.sig.send(info);
             return true;
         }
         match self.threads.get_mut(&tid) {
             Some(t) => {
-                t.sig.send(sig);
+                t.sig.send(info);
                 true
             }
             None => false,
         }
     }
 
-    /// Sends `sig` to the running thread.
-    pub(crate) fn signal_self(&mut self, sig: u8) {
-        self.sig.send(sig);
+    /// Sends a signal to the running thread.
+    pub(crate) fn signal_self(&mut self, info: SigInfo) {
+        self.sig.send(info);
     }
 
-    /// Sends `sig` to every process of group `pgid`. Returns whether there
-    /// was one.
-    pub(crate) fn signal_group(&mut self, pgid: Pid, sig: u8) -> bool {
+    /// Sends a signal to every process of group `pgid`. Returns whether
+    /// there was one.
+    pub(crate) fn signal_group(&mut self, pgid: Pid, info: SigInfo) -> bool {
         let pids: Vec<Pid> = std::iter::once((self.pid, self.pgid, self.zombie))
             .chain(self.procs.values().map(|s| (s.pid, s.pgid, s.zombie)))
             .filter(|&(_, g, zombie)| g == pgid && zombie.is_none())
             .map(|(pid, _, _)| pid)
             .collect();
         for &pid in &pids {
-            self.signal_pid(pid, sig);
+            self.signal_pid(pid, info);
         }
         !pids.is_empty()
     }
 
-    /// Sends `sig` to every process but the first (`kill(-1, sig)`).
-    fn signal_all(&mut self, sig: u8) -> bool {
+    /// Sends a signal to every process but the first (`kill(-1, sig)`).
+    fn signal_all(&mut self, info: SigInfo) -> bool {
         let pids: Vec<Pid> = std::iter::once(self.pid)
             .chain(self.procs.keys().copied())
             .filter(|&p| p != self.init)
             .collect();
         for &pid in &pids {
-            self.signal_pid(pid, sig);
+            self.signal_pid(pid, info);
         }
         !pids.is_empty()
     }
@@ -864,7 +908,8 @@ impl Process {
     /// sets up one handler.
     fn deliver_signals(&mut self) {
         while let Some(sig) = self.sig.next_deliverable() {
-            match self.sig.take(sig) {
+            let (delivery, info) = self.sig.take(sig);
+            match delivery {
                 Delivery::Ignore => {}
                 Delivery::Terminate => {
                     self.exit_task(Exit::Signal {
@@ -877,14 +922,15 @@ impl Process {
                     if action.flags & signal::SA_RESETHAND != 0 {
                         self.sync_sigactions();
                     }
-                    self.enter_handler(sig, action);
+                    self.enter_handler(&info, action);
                     return;
                 }
             }
         }
     }
 
-    fn enter_handler(&mut self, sig: u8, action: Sigaction) {
+    fn enter_handler(&mut self, info: &SigInfo, action: Sigaction) {
+        let sig = info.signo();
         if let State::Blocked(_) = self.state {
             // Interrupted in a system call: restart it after the handler,
             // or fail it with EINTR.
@@ -909,12 +955,13 @@ impl Process {
             &mut self.mem,
             &mut self.regs,
             &mut self.pc,
-            sig,
+            info,
             action,
             old_mask,
+            &mut self.sig.altstack,
             SIGRETURN_TRAMPOLINE,
         ) {
-            self.fault(11, self.pc);
+            self.force_sigsegv(sig);
             return;
         }
         let own = if action.flags & signal::SA_NODEFER != 0 {
@@ -953,7 +1000,11 @@ impl Process {
             self.system_exit = Some(exit);
             return;
         }
-        self.signal_pid(self.ppid, signal::SIGCHLD);
+        let info = match exit {
+            Exit::Code(code) => SigInfo::child(signal::CLD_EXITED, pid, code & 0xff),
+            Exit::Signal { signal, .. } => SigInfo::child(signal::CLD_KILLED, pid, signal.number()),
+        };
+        self.signal_pid(self.ppid, info);
         self.wake_vfork_parent(pid);
     }
 
@@ -1081,10 +1132,14 @@ impl Process {
             pc: self.pc,
             tid,
             pid: if thread { self.pid } else { tid },
-            sig: Signals {
-                actions: self.sig.actions,
-                mask: self.sig.mask,
-                pending: 0,
+            sig: {
+                let mut sig = self.sig.inherit();
+                // A thread (or another task sharing the memory) starts without
+                // the alternate stack, which belongs to its creator.
+                if flags & (CLONE_VM | CLONE_VFORK) == CLONE_VM {
+                    sig.altstack = signal::AltStack::default();
+                }
+                sig
             },
             state: State::Running,
             sleep_until: None,
@@ -1316,13 +1371,18 @@ impl Process {
 
     /// `rt_sigreturn`: back from a handler to the interrupted code.
     pub(crate) fn sys_sigreturn(&mut self) -> SyscallResult {
-        match signal::pop_frame(&mut self.mem, &mut self.regs, &mut self.pc) {
+        match signal::pop_frame(
+            &mut self.mem,
+            &mut self.regs,
+            &mut self.pc,
+            &mut self.sig.altstack,
+        ) {
             Some(mask) => {
                 self.sig.mask = mask & !UNBLOCKABLE;
                 SyscallResult::Done
             }
             None => {
-                self.fault(11, self.pc);
+                self.force_sigsegv(0);
                 SyscallResult::Done
             }
         }
@@ -1346,14 +1406,69 @@ impl Process {
         if sig > u64::from(signal::NSIG) {
             return EINVAL;
         }
-        let sig = sig as u8;
+        let info = SigInfo::sender(sig as u8, signal::SI_USER, self.pid);
         let found = match pid {
-            -1 => self.signal_all(sig),
-            0 => self.signal_group(self.pgid, sig),
-            p if p < -1 => self.signal_group((-p) as Pid, sig),
-            p => self.signal_pid(p as Pid, sig),
+            -1 => self.signal_all(info),
+            0 => self.signal_group(self.pgid, info),
+            p if p < -1 => self.signal_group((-p) as Pid, info),
+            p => self.signal_pid(p as Pid, info),
         };
         if found { 0 } else { ESRCH }
+    }
+
+    /// `rt_sigqueueinfo(pid, sig, info)` and, with `tid`,
+    /// `rt_tgsigqueueinfo(pid, tid, sig, info)`: sends a signal with a
+    /// `siginfo` of the caller's making. Only a process signalling itself
+    /// may claim to be the kernel or `kill` (a code ≥ 0) or `tkill`.
+    pub(crate) fn sys_sigqueueinfo(
+        &mut self,
+        pid: i64,
+        tid: Option<i64>,
+        sig: u64,
+        uinfo: u64,
+    ) -> i64 {
+        if sig > u64::from(signal::NSIG) || pid <= 0 || tid.is_some_and(|t| t <= 0) {
+            return EINVAL;
+        }
+        let bytes = match syscall::read_guest(self, uinfo, SigInfo::SIZE as u64) {
+            Ok(b) => b,
+            Err(e) => return e,
+        };
+        let info = SigInfo::from_guest(sig as u8, &bytes);
+        if (info.code() >= 0 || info.code() == signal::SI_TKILL) && pid as Pid != self.pid {
+            return EPERM;
+        }
+        let found = match tid {
+            None => self.signal_pid(pid as Pid, info),
+            Some(tid) => {
+                let tid = tid as Pid;
+                let owner = if tid == self.tid && self.state != State::Exited {
+                    Some(self.pid)
+                } else {
+                    self.threads.get(&tid).map(|t| t.pid)
+                };
+                owner == Some(pid as Pid) && self.signal_thread(tid, info)
+            }
+        };
+        if found { 0 } else { ESRCH }
+    }
+
+    /// `sigaltstack(ss, old)`.
+    pub(crate) fn sys_sigaltstack(&mut self, ss: u64, old: u64) -> i64 {
+        let sp = self.reg(Reg::SP);
+        let previous = self.sig.altstack.report(sp);
+        if ss != 0 {
+            let b = match syscall::read_guest(self, ss, 24) {
+                Ok(b) => b,
+                Err(e) => return e,
+            };
+            let word = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+            let flags = u32::from_le_bytes(b[8..12].try_into().unwrap());
+            if let Err(e) = self.sig.altstack.set(word(0), flags, word(16), sp) {
+                return e;
+            }
+        }
+        syscall::write_if_nonnull(self, old, &previous)
     }
 
     /// `tkill(tid, sig)` and `tgkill(pid, tid, sig)` (`pid` checked when
@@ -1370,7 +1485,7 @@ impl Process {
         };
         match owner {
             Some(owner) if pid.is_none_or(|p| p as Pid == owner) => {
-                self.signal_thread(tid, sig as u8);
+                self.signal_thread(tid, SigInfo::sender(sig as u8, signal::SI_TKILL, self.pid));
                 0
             }
             _ => ESRCH,

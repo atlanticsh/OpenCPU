@@ -15,6 +15,13 @@ and from 0.7.0 on each one is tagged `vX.Y.Z` in git.
 
 ## [Unreleased]
 
+### Added
+
+- Complete signals in user mode (roadmap U5): handlers for faults with
+  `si_addr`, `sigaltstack`, full `siginfo_t`, queued real-time signals
+  and `sigqueue`, checked by a new test program (`sigtest.c`) against
+  qemu-riscv64. This closes the user-mode work of milestone 2.
+
 ## [0.7.0] - 2026-12-04
 
 ### Added
