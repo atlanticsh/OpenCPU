@@ -24,7 +24,7 @@ com a de um Linux de verdade (qemu-riscv64), como já fazemos.
 | Arquivos | Sistema de arquivos em memória (tar), pipes, `ppoll`, `/dev`, `/proc` mínimo, terminal com disciplina de linha |
 | E/S por eventos | `epoll` (level, edge, one-shot), `poll`/`select`, `eventfd`, `timerfd`, `signalfd`, `sigtimedwait`, `setitimer` e timers POSIX, `O_NONBLOCK` em tudo; `socketpair` (o começo do U7) |
 | Programas reais | BusyBox (applets e `sh` interativo), C com musl e pthreads, **Python 3.14 do Alpine** (sqlite, zlib, ctypes, subprocess, `threading`, `asyncio`) |
-| Navegador | Wasm + Web Worker + terminal React rodando programas C interativos |
+| Navegador | Wasm + Web Worker + terminal React: o shell do BusyBox com sistema de arquivos vindo de imagem tar (`vi`, pipes, Ctrl-C, redimensionamento) e programas C interativos |
 
 Falta para "completo", em uma frase: **rede,
 fidelidade fina de Linux, integração com o navegador e velocidade (JIT)**.
@@ -89,7 +89,7 @@ Sem isso o produto não é viável: Python leva ~8 s só para abrir.
 
 | # | Entrega | Tam. |
 |---|---|---|
-| B5 | `busybox sh` no terminal React: imagem tar baixada, sistema de arquivos montado no worker, Ctrl-C, redimensionamento, timers | P |
+| B5 | ✅ `busybox sh` no terminal React: imagem tar baixada, sistema de arquivos montado no worker, Ctrl-C, redimensionamento, timers | P |
 | B6 | Sistema de arquivos persistente: rootfs somente leitura baixado sob demanda (range requests, formato tipo erofs) + overlay gravável em OPFS | M |
 | B7 | SDK JS (`@opencpu/...`): API para montar arquivos, rodar comandos, ler saída, expor portas; base do produto (Wemux) | M |
 | B8 | Várias abas/terminais sobre a mesma máquina; editor de arquivos ligado ao sistema de arquivos | P |

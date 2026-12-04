@@ -53,9 +53,10 @@ Add `--strace` before the program to see its system calls, and
 `--image root.tar` to give it a file system from a tar archive (the program
 can then be a path inside it, like `/bin/busybox`).
 
-Run one in the browser: [examples/hello](examples/hello) compiles OpenCPU to
-WebAssembly and runs a RISC-V C program in a Web Worker, with an xterm.js
-terminal (`cd examples/hello && bun install && bun run dev`).
+Run them in the browser: [examples/hello](examples/hello) compiles OpenCPU to
+WebAssembly and, in a Web Worker with an xterm.js terminal, boots Alpine's
+BusyBox shell from a tar image or runs RISC-V C programs
+(`cd examples/hello && bun install && bun run dev`).
 
 See also:
 
