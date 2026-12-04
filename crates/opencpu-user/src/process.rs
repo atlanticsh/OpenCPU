@@ -460,6 +460,13 @@ impl Process {
         &self.mem
     }
 
+    /// Tells the programs that the terminal changed size (`SIGWINCH` to its
+    /// foreground process group), after the host's
+    /// [`window_size`](Host::window_size) changed.
+    pub fn window_resized(&mut self) {
+        self.signal_group(self.tty_pgrp, signal::SIGWINCH);
+    }
+
     /// The guest's file system.
     pub fn fs(&self) -> &Fs {
         &self.fs

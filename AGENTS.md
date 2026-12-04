@@ -125,4 +125,5 @@ Ask before downloading anything new, and say what, from where and how big.
   memory with areas and permissions"), then a body describing what changed
   and why, with measured results when relevant.
 - Do not commit build products (`target/`, `examples/hello/opencpu/`,
-  `examples/hello/public/*.elf`), core dumps, or anything in `linkedin/`.
+  `examples/hello/public/*.elf`, `examples/hello/public/*.tar`, which holds
+  GPL BusyBox), core dumps, or anything in `linkedin/`.

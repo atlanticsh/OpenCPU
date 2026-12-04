@@ -17,6 +17,10 @@
 //! console.log(p.exit_description)
 //! ```
 //!
+//! A whole system starts from a tar image (`GuestProcess.fromImage`): its
+//! files become the guest's file system, and one of its programs runs
+//! (a shell, for instance), able to start the others.
+//!
 //! The program runs in slices (`step`), so a Web Worker can interleave it
 //! with messages from the page. Output reaches JavaScript through the
 //! callback; keyboard input goes in with `push_input`, and the guest's
@@ -25,7 +29,7 @@
 use std::collections::VecDeque;
 
 use js_sys::{Function, Reflect, Uint8Array};
-use opencpu_user::{Exit, Host, Process, StepStatus, WOULD_BLOCK};
+use opencpu_user::{Exit, Fs, Host, Process, ROOT, StepStatus, WOULD_BLOCK};
 use wasm_bindgen::prelude::*;
 
 /// The browser side of the guest: output callback, keyboard input, terminal
@@ -146,6 +150,39 @@ impl GuestProcess {
         envp: Vec<String>,
         on_output: Function,
     ) -> Result<GuestProcess, JsError> {
+        GuestProcess::start(Fs::new(), "/", elf, argv, envp, on_output)
+    }
+
+    /// Unpacks the tar archive `image` as the guest's file system (over
+    /// `/dev`, `/proc`, `/tmp`), then runs the executable at `path` in it,
+    /// starting in directory `cwd`. Dynamically linked programs find their
+    /// loader and libraries in the image.
+    #[wasm_bindgen(js_name = fromImage)]
+    pub fn from_image(
+        image: &[u8],
+        path: String,
+        cwd: String,
+        argv: Vec<String>,
+        envp: Vec<String>,
+        on_output: Function,
+    ) -> Result<GuestProcess, JsError> {
+        let mut fs = Fs::new();
+        fs.extract_tar(image)?;
+        let elf = fs
+            .read_file(path.as_bytes())
+            .map_err(|_| JsError::new(&format!("{path}: not found in the image")))?
+            .to_vec();
+        GuestProcess::start(fs, &cwd, &elf, argv, envp, on_output)
+    }
+
+    fn start(
+        fs: Fs,
+        cwd: &str,
+        elf: &[u8],
+        argv: Vec<String>,
+        envp: Vec<String>,
+        on_output: Function,
+    ) -> Result<GuestProcess, JsError> {
         let mut host = JsHost {
             on_output,
             input: VecDeque::new(),
@@ -153,9 +190,12 @@ impl GuestProcess {
         };
         let mut seed = [0u8; 16];
         host.random(&mut seed);
+        let cwd = fs
+            .lookup(ROOT, cwd.as_bytes(), true)
+            .map_err(|_| JsError::new(&format!("{cwd}: no such directory")))?;
         let argv: Vec<&[u8]> = argv.iter().map(|s| s.as_bytes()).collect();
         let envp: Vec<&[u8]> = envp.iter().map(|s| s.as_bytes()).collect();
-        let process = Process::load(elf, &argv, &envp, seed)?;
+        let process = Process::load_with_fs(fs, cwd, elf, &argv, &envp, seed)?;
         Ok(GuestProcess {
             process,
             host,
@@ -199,9 +239,14 @@ impl GuestProcess {
         self.host.input.extend(bytes);
     }
 
-    /// Sets the terminal size the program sees (`TIOCGWINSZ`).
+    /// Sets the terminal size the program sees (`TIOCGWINSZ`); a change
+    /// sends `SIGWINCH` to the programs in the foreground, as a terminal
+    /// does.
     pub fn set_window_size(&mut self, rows: u16, cols: u16) {
-        self.host.size = (rows, cols);
+        if self.host.size != (rows, cols) {
+            self.host.size = (rows, cols);
+            self.process.window_resized();
+        }
     }
 
     /// The exit status a shell would show (128 + signal when killed), once

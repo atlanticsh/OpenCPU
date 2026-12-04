@@ -149,6 +149,7 @@ pub(crate) mod nr {
     pub const GETEUID: u64 = 175;
     pub const GETGID: u64 = 176;
     pub const GETEGID: u64 = 177;
+    pub const GETGROUPS: u64 = 158;
     pub const GETTID: u64 = 178;
     pub const BRK: u64 = 214;
     pub const MUNMAP: u64 = 215;
@@ -223,6 +224,12 @@ pub(crate) fn dispatch(
         }
         nr::GETPPID => i64::from(p.ppid),
         nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => UID as i64,
+        // One supplementary group: the user's own.
+        nr::GETGROUPS => match a[0] {
+            0 => 1,
+            n if (n as i32) < 0 => EINVAL,
+            _ => write_or_fault(p, a[1], &(UID as u32).to_le_bytes(), 1),
+        },
         nr::CLONE => p.sys_clone(a[0], a[1], a[2], a[3], a[4]),
         nr::EXECVE => return p.sys_execve(host, a[0], a[1], a[2]),
         nr::WAIT4 => return p.sys_wait4(a[0] as i32 as i64, a[1], a[2], a[3]),

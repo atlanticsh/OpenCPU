@@ -125,7 +125,8 @@ pub(crate) fn dispatch(
         nr::MKDIRAT => Ok(match parent_at(p, a[0] as i32, a[1]) {
             Ok((dir, name)) => {
                 let perm = a[2] as u32 & !p.umask;
-                p.fs.mkdir(dir, &name, perm).map_or_else(|e| e, |_| 0)
+                p.fs.mkdir(dir, &name, perm)
+                    .map_or_else(|e| e, |ino| owned_by_user(p, ino))
             }
             Err(e) => e,
         }),
@@ -341,7 +342,10 @@ fn openat(
             }
             let perm = mode & 0o7777 & !p.umask;
             match p.fs.create(dir, &name, NodeKind::File(Rc::default()), perm) {
-                Ok(ino) => ino,
+                Ok(ino) => {
+                    owned_by_user(p, ino);
+                    ino
+                }
                 Err(e) => return e,
             }
         }
@@ -939,7 +943,7 @@ fn symlinkat(p: &mut Process, target: u64, dirfd: i32, path: u64) -> i64 {
     match parent_at(p, dirfd, path) {
         Ok((dir, name)) => {
             p.fs.create(dir, &name, NodeKind::Symlink(target), 0o777)
-                .map_or_else(|e| e, |_| 0)
+                .map_or_else(|e| e, |ino| owned_by_user(p, ino))
         }
         Err(e) => e,
     }
@@ -1042,6 +1046,14 @@ fn set_perm(p: &mut Process, ino: Ino, mode: u32) {
     let node = p.fs.node_mut(ino);
     node.perm = mode & 0o7777;
     node.ctime = now;
+}
+
+/// Files the guest creates belong to its user, as on Linux. Returns 0.
+fn owned_by_user(p: &mut Process, ino: Ino) -> i64 {
+    let node = p.fs.node_mut(ino);
+    node.uid = UID as u32;
+    node.gid = UID as u32;
+    0
 }
 
 fn set_owner(p: &mut Process, ino: Ino, uid: u64, gid: u64) {
