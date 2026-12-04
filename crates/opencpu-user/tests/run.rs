@@ -251,6 +251,34 @@ fn memory_matches_linux() {
 }
 
 #[test]
+fn threads_match_linux() {
+    let elf = read("tests/programs/threadtest.elf");
+    let mut process = Process::load(&elf, &[b"threadtest"], &[], [7; 16]).unwrap();
+    let mut host = TestHost::default();
+    let exit = process.run(&mut host).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&host.stdout),
+        String::from_utf8_lossy(&read("tests/programs/threadtest.out"))
+    );
+    let status = String::from_utf8(read("tests/programs/threadtest.status")).unwrap();
+    assert_eq!(exit.status().to_string(), status.trim());
+}
+
+#[test]
+fn events_and_timers_match_linux() {
+    let elf = read("tests/programs/evtest.elf");
+    let mut process = Process::load(&elf, &[b"evtest"], &[], [7; 16]).unwrap();
+    let mut host = TestHost::default();
+    let exit = process.run(&mut host).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&host.stdout),
+        String::from_utf8_lossy(&read("tests/programs/evtest.out"))
+    );
+    let status = String::from_utf8(read("tests/programs/evtest.status")).unwrap();
+    assert_eq!(exit.status().to_string(), status.trim());
+}
+
+#[test]
 fn processes_pipes_and_signals_match_linux() {
     // proctest runs itself with execve, by the path in argv[0].
     let elf = read("tests/programs/proctest.elf");

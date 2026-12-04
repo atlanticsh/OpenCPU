@@ -1,6 +1,6 @@
 //! Alpine's python3, a dynamically linked program: the musl dynamic loader,
-//! shared libraries (libpython, sqlite, zlib, libffi…), file-backed `mmap`
-//! and `/proc/self`. Expected output recorded from qemu-riscv64.
+//! shared libraries (libpython, sqlite, zlib, libffi…), file-backed `mmap`,
+//! `/proc/self` and threads. Expected output recorded from qemu-riscv64.
 //!
 //! Python is not part of the repository: run `tests/python/fetch.sh DIR` and
 //! set `OPENCPU_PYTHON=DIR/python.tar` to enable this test (run it with
@@ -55,6 +55,20 @@ with open("f.txt", "w") as f:
     f.write("x\ny\n")
 print(open("f.txt").read().split(), os.listdir("."), os.readlink("/proc/self/exe"))
 os.remove("f.txt")
+import threading, queue
+q = queue.Queue()
+got = []
+lock = threading.Lock()
+def consumer():
+    while (item := q.get()) is not None:
+        with lock:
+            got.append(item)
+ts = [threading.Thread(target=consumer) for _ in range(3)]
+for t in ts: t.start()
+for i in range(30): q.put(i)
+for t in ts: q.put(None)
+for t in ts: t.join()
+print(sum(got), len(got), threading.active_count())
 "#;
 
 #[test]
@@ -95,6 +109,7 @@ fn python_matches_linux() {
          1919e8169724f6053fbd8c9a621bbe918e96962b6e0cede73262cd31f9263caf\n\
          285 18\n\
          6\n\
-         ['x', 'y'] ['f.txt'] /usr/bin/python3.14\n"
+         ['x', 'y'] ['f.txt'] /usr/bin/python3.14\n\
+         435 30 1\n"
     );
 }

@@ -1,12 +1,17 @@
-//! Guest processes: their memory, registers, scheduling and lifecycle.
+//! Guest processes and threads: their memory, registers, scheduling and
+//! lifecycle.
 //!
-//! A [`Process`] holds the first program loaded and every process it
-//! starts (`fork`, `clone`, `execve`). They share the file system and the
-//! terminal; each has its own memory, registers, file descriptors, working
-//! directory and signal state. The process running at the moment keeps its
-//! state in [`Process`]'s fields, where the system calls find it; the others
-//! wait in a table, and the scheduler swaps them in turn (round robin,
-//! a slice of blocks each).
+//! A [`Process`] holds the first program loaded and every process and
+//! thread it starts (`fork`, `clone`, `execve`). Everything shares the file
+//! system and the terminal. A process has its own memory, file descriptors,
+//! working directory and signal handlers, which its threads share; a thread
+//! has its own registers, signal mask and pending signals.
+//!
+//! The running thread keeps its state, and its process's, in [`Process`]'s
+//! fields, where the system calls find it; the other threads and processes
+//! wait in tables, and the scheduler swaps them in turn (round robin by
+//! thread, a slice of blocks each). Threads interleave only between blocks,
+//! one at a time, so guest atomics need no host atomics.
 //!
 //! The whole system ends when the first process exits; its exit is what
 //! [`Process::run`] and [`Process::step`] report.
@@ -29,6 +34,7 @@ use crate::host::Host;
 use crate::memory::{Backing, GuestMemory, PAGE_SIZE, Prot};
 use crate::signal::{self, Delivery, Sigaction, Signals, UNBLOCKABLE};
 use crate::syscall::{self, BlockReason, SyscallResult};
+use crate::timers::Timers;
 use crate::tty::Tty;
 
 /// Top of the initial stack.
@@ -159,7 +165,7 @@ pub enum StepStatus {
     Exited(Exit),
 }
 
-/// Where a process is in its life.
+/// Where a thread is in its life.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Running,
@@ -167,15 +173,42 @@ enum State {
     Blocked(BlockReason),
     /// Suspended until its `vfork` child calls `execve` or exits.
     Vfork(Pid),
-    /// Exited; waiting for its parent to collect the status.
-    Zombie(Exit),
+    /// Finished (`exit`, or its process ended); dropped once switched out.
+    Exited,
 }
 
-/// A process that is not running at the moment.
-struct Task {
-    mem: GuestMemory,
+/// A `futex` wait in progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FutexWait {
+    pub addr: u64,
+    pub bitset: u32,
+    /// Set by a `FUTEX_WAKE`: the wait returns 0 when the thread runs.
+    pub woken: bool,
+    /// Order of arrival: wakes go to the oldest waiters first.
+    pub seq: u64,
+}
+
+/// A thread that is not running at the moment.
+struct Thread {
     regs: RegFile,
     pc: u64,
+    tid: Pid,
+    /// Its process.
+    pid: Pid,
+    sig: Signals,
+    state: State,
+    sleep_until: Option<i128>,
+    suspend_mask: Option<u64>,
+    write_progress: usize,
+    clear_tid: u64,
+    futex: Option<FutexWait>,
+    wake_hint: Option<i128>,
+}
+
+/// What the threads of a process share, for a process none of whose
+/// threads is running.
+struct Shared {
+    mem: GuestMemory,
     brk_start: u64,
     brk: u64,
     fds: FdTable,
@@ -187,20 +220,39 @@ struct Task {
     ppid: Pid,
     pgid: Pid,
     sid: Pid,
-    sig: Signals,
-    state: State,
-    sleep_until: Option<i128>,
-    suspend_mask: Option<u64>,
-    write_progress: usize,
+    zombie: Option<Exit>,
+    timers: Timers,
 }
 
 /// A guest process loaded from a Linux RV64 executable, with every
-/// process it starts.
+/// process and thread it starts.
 pub struct Process {
-    // The running process.
-    pub(crate) mem: GuestMemory,
+    // The running thread.
     pub(crate) regs: RegFile,
     pub(crate) pc: u64,
+    pub(crate) tid: Pid,
+    /// Signal handlers (the same in every thread of a process), this
+    /// thread's mask and pending signals.
+    pub(crate) sig: Signals,
+    state: State,
+    /// Deadline (monotonic nanoseconds) of a `nanosleep`, `poll` or `futex`
+    /// timeout in progress.
+    pub(crate) sleep_until: Option<i128>,
+    /// The mask `rt_sigsuspend` (or a `ppoll`-like call with a mask)
+    /// replaced, restored when the handler returns.
+    pub(crate) suspend_mask: Option<u64>,
+    /// Bytes of a blocked pipe `write` already written.
+    pub(crate) write_progress: usize,
+    /// `set_tid_address`/`CLONE_CHILD_CLEARTID`: zeroed and woken (as a
+    /// futex) when the thread exits.
+    pub(crate) clear_tid: u64,
+    pub(crate) futex: Option<FutexWait>,
+    /// When a timer a blocked wait depends on expires (a `timerfd` in a
+    /// `poll`), for [`timer_deadline`](Self::timer_deadline).
+    pub(crate) wake_hint: Option<i128>,
+
+    // Its process, shared by the process's threads.
+    pub(crate) mem: GuestMemory,
     pub(crate) brk_start: u64,
     pub(crate) brk: u64,
     pub(crate) fds: FdTable,
@@ -213,27 +265,28 @@ pub struct Process {
     pub(crate) ppid: Pid,
     pub(crate) pgid: Pid,
     pub(crate) sid: Pid,
-    pub(crate) sig: Signals,
-    state: State,
-    /// Deadline (monotonic nanoseconds) of a `nanosleep` in progress.
-    pub(crate) sleep_until: Option<i128>,
-    /// The mask `rt_sigsuspend` replaced, restored when the handler returns.
-    suspend_mask: Option<u64>,
-    /// Bytes of a blocked pipe `write` already written.
-    pub(crate) write_progress: usize,
+    zombie: Option<Exit>,
+    pub(crate) timers: Timers,
 
-    // Shared by every process.
+    // Shared by everything.
     pub(crate) tty: Tty,
     /// The terminal's foreground process group: it gets Ctrl-C.
     pub(crate) tty_pgrp: Pid,
     pub(crate) fs: Fs,
-    others: BTreeMap<Pid, Task>,
+    /// The other threads, by thread id.
+    threads: BTreeMap<Pid, Thread>,
+    /// The other processes (zombies included), by process id.
+    procs: BTreeMap<Pid, Shared>,
     next_pid: Pid,
     init: Pid,
     system_exit: Option<Exit>,
     interp: Interpreter,
     blocks_executed: u64,
     instructions_executed: u64,
+    /// Next [`FutexWait::seq`].
+    pub(crate) futex_seq: u64,
+    /// `sched_yield`: end the running thread's slice.
+    pub(crate) yield_now: bool,
 }
 
 impl Process {
@@ -264,9 +317,18 @@ impl Process {
         let image = load_image(&fs, cwd, elf, &exe, argv, envp, random)?;
         let pid = FIRST_PID;
         Ok(Process {
-            mem: image.mem,
             regs: image.regs,
             pc: image.entry,
+            tid: pid,
+            sig: Signals::default(),
+            state: State::Running,
+            sleep_until: None,
+            suspend_mask: None,
+            write_progress: 0,
+            clear_tid: 0,
+            futex: None,
+            wake_hint: None,
+            mem: image.mem,
             brk_start: image.end,
             brk: image.end,
             fds: FdTable::standard(),
@@ -278,21 +340,21 @@ impl Process {
             ppid: 1,
             pgid: pid,
             sid: pid,
-            sig: Signals::default(),
-            state: State::Running,
-            sleep_until: None,
-            suspend_mask: None,
-            write_progress: 0,
+            zombie: None,
+            timers: Timers::default(),
             tty: Tty::default(),
             tty_pgrp: pid,
             fs,
-            others: BTreeMap::new(),
+            threads: BTreeMap::new(),
+            procs: BTreeMap::new(),
             next_pid: pid + 1,
             init: pid,
             system_exit: None,
             interp: Interpreter::new(),
             blocks_executed: 0,
             instructions_executed: 0,
+            futex_seq: 0,
+            yield_now: false,
         })
     }
 
@@ -307,7 +369,7 @@ impl Process {
         }
     }
 
-    /// Runs at most `max_blocks` blocks across all processes, stopping early
+    /// Runs at most `max_blocks` blocks across all threads, stopping early
     /// if the first process exits or everything waits for input. Lets a
     /// caller (a browser event loop) interleave other work.
     pub fn step(
@@ -318,8 +380,9 @@ impl Process {
         if host.is_tty(0) {
             crate::files::pump_tty(self, host);
         }
+        self.fire_timers(host);
         // Input may have arrived: keyboard readers get another try.
-        self.for_each_task(|state| {
+        self.for_each_thread(|state| {
             if *state == State::Blocked(BlockReason::HostInput) {
                 *state = State::Blocked(BlockReason::Retry);
             }
@@ -330,9 +393,9 @@ impl Process {
             if let Some(exit) = self.system_exit {
                 return Ok(StepStatus::Exited(exit));
             }
-            let candidates = self
-                .count_tasks(|t| matches!(t, State::Running | State::Blocked(BlockReason::Retry)))
-                + self.signalled_waiters();
+            let candidates = self.count_threads(|t| {
+                matches!(t, State::Running | State::Blocked(BlockReason::Retry))
+            }) + self.signalled_waiters();
             if candidates == 0 || idle > candidates {
                 // Nobody can make progress until input arrives or a timer
                 // expires.
@@ -351,17 +414,45 @@ impl Process {
         }
     }
 
-    /// The earliest time a sleeping process wakes up (`nanosleep`, a `poll`
-    /// timeout), in nanoseconds of the host's monotonic clock
+    /// The earliest time a sleeping thread wakes up (`nanosleep`, a `poll`
+    /// or `futex` timeout), in nanoseconds of the host's monotonic clock
     /// ([`Host::clock`] 1). A host that got [`StepStatus::Blocked`] waits
     /// for input or until then.
     pub fn timer_deadline(&self) -> Option<i128> {
-        let alive = |s: &State| !matches!(s, State::Zombie(_));
-        std::iter::once((&self.state, self.sleep_until))
-            .chain(self.others.values().map(|t| (&t.state, t.sleep_until)))
-            .filter(|(s, _)| alive(s))
-            .filter_map(|(_, d)| d)
-            .min()
+        let threads = std::iter::once((&self.state, self.sleep_until, self.wake_hint))
+            .chain(
+                self.threads
+                    .values()
+                    .map(|t| (&t.state, t.sleep_until, t.wake_hint)),
+            )
+            .filter(|(s, _, _)| **s != State::Exited)
+            .flat_map(|(_, sleep, hint)| sleep.into_iter().chain(hint));
+        let timers = std::iter::once(&self.timers)
+            .chain(self.procs.values().map(|s| &s.timers))
+            .filter_map(Timers::next);
+        threads.chain(timers).min()
+    }
+
+    /// Sends the signals of the timers that have expired, in every process.
+    fn fire_timers(&mut self, host: &mut dyn Host) {
+        if self.timers.is_empty() && self.procs.values().all(|s| s.timers.is_empty()) {
+            return;
+        }
+        let now = crate::events::monotonic(host);
+        let mut due = Vec::new();
+        for (pid, timers) in std::iter::once((self.pid, &mut self.timers))
+            .chain(self.procs.iter_mut().map(|(&pid, s)| (pid, &mut s.timers)))
+        {
+            for (sig, tid) in timers.expire(now) {
+                due.push((pid, sig, tid));
+            }
+        }
+        for (pid, sig, tid) in due {
+            let sent = tid.is_some_and(|tid| self.signal_thread(tid, sig));
+            if !sent {
+                self.signal_pid(pid, sig);
+            }
+        }
     }
 
     /// The running process's address space.
@@ -379,12 +470,12 @@ impl Process {
         &mut self.fs
     }
 
-    /// The running process's next instruction.
+    /// The running thread's next instruction.
     pub fn pc(&self) -> u64 {
         self.pc
     }
 
-    /// Value of one of the running process's integer registers.
+    /// Value of one of the running thread's integer registers.
     pub fn reg(&self, reg: Reg) -> u64 {
         self.regs.get(reg_id(reg)) as u64
     }
@@ -396,10 +487,15 @@ impl Process {
 
     /// Processes alive or not yet collected, the first one included.
     pub fn process_count(&self) -> usize {
-        1 + self.others.len()
+        1 + self.procs.len()
     }
 
-    /// Blocks run so far, by every process.
+    /// Threads alive, in every process.
+    pub fn thread_count(&self) -> usize {
+        usize::from(self.state != State::Exited) + self.threads.len()
+    }
+
+    /// Blocks run so far, by every thread.
     pub fn blocks_executed(&self) -> u64 {
         self.blocks_executed
     }
@@ -423,15 +519,15 @@ impl Process {
 
     // ---- Scheduling ---------------------------------------------------
 
-    fn for_each_task(&mut self, mut f: impl FnMut(&mut State)) {
+    fn for_each_thread(&mut self, mut f: impl FnMut(&mut State)) {
         f(&mut self.state);
-        for t in self.others.values_mut() {
+        for t in self.threads.values_mut() {
             f(&mut t.state);
         }
     }
 
-    fn count_tasks(&self, f: impl Fn(&State) -> bool) -> usize {
-        usize::from(f(&self.state)) + self.others.values().filter(|t| f(&t.state)).count()
+    fn count_threads(&self, f: impl Fn(&State) -> bool) -> usize {
+        usize::from(f(&self.state)) + self.threads.values().filter(|t| f(&t.state)).count()
     }
 
     /// Keyboard waiters with a signal to handle: they can run.
@@ -441,26 +537,28 @@ impl Process {
         };
         usize::from(has(&self.state, &self.sig))
             + self
-                .others
+                .threads
                 .values()
                 .filter(|t| has(&t.state, &t.sig))
                 .count()
     }
 
-    /// Whether the running process can run now.
+    /// Whether the running thread can run now.
     fn runnable(&self) -> bool {
         match self.state {
             State::Running | State::Blocked(BlockReason::Retry) => true,
             State::Blocked(BlockReason::HostInput) => self.sig.next_deliverable().is_some(),
-            State::Vfork(_) | State::Zombie(_) => false,
+            State::Vfork(_) | State::Exited => false,
         }
     }
 
-    /// Runs the current process for a slice. Returns whether it made
+    /// Runs the current thread for a slice. Returns whether it made
     /// progress (ran a block that did not just block again).
     fn run_slice(&mut self, host: &mut dyn Host, budget: &mut u64) -> Result<bool, InterpError> {
+        self.fire_timers(host);
         self.update_counters(host);
         let mut progressed = false;
+        self.yield_now = false;
         for _ in 0..SLICE.min(*budget) {
             if self.sig.next_deliverable().is_some() {
                 self.deliver_signals();
@@ -469,7 +567,7 @@ impl Process {
             match self.state {
                 State::Running => {}
                 State::Blocked(BlockReason::Retry) => self.state = State::Running,
-                State::Blocked(BlockReason::HostInput) | State::Vfork(_) | State::Zombie(_) => {
+                State::Blocked(BlockReason::HostInput) | State::Vfork(_) | State::Exited => {
                     break;
                 }
             }
@@ -478,58 +576,72 @@ impl Process {
             match self.state {
                 State::Running => progressed = true,
                 State::Blocked(_) => break,
-                State::Vfork(_) | State::Zombie(_) => {
+                State::Vfork(_) | State::Exited => {
                     progressed = true;
                     break;
                 }
+            }
+            if self.yield_now {
+                break;
             }
         }
         Ok(progressed)
     }
 
-    /// Makes the next process (round robin by pid) the running one.
+    /// Makes the next thread (round robin by thread id) the running one.
     fn switch_to_next(&mut self) {
         let next = self
-            .others
-            .range(self.pid + 1..)
-            .chain(self.others.range(..self.pid))
-            .find(|(_, t)| !matches!(t.state, State::Zombie(_)))
-            .map(|(&pid, _)| pid);
-        if let Some(pid) = next {
-            self.switch_to(pid);
+            .threads
+            .range(self.tid + 1..)
+            .chain(self.threads.range(..self.tid))
+            .map(|(&tid, _)| tid)
+            .next();
+        if let Some(tid) = next {
+            self.switch_to(tid);
         }
     }
 
-    /// Swaps process `pid` in and the running one out.
-    fn switch_to(&mut self, pid: Pid) {
-        let Some(mut t) = self.others.remove(&pid) else {
+    /// Swaps thread `tid` in and the running one out (with their processes,
+    /// if they differ). A thread that has exited is dropped.
+    fn switch_to(&mut self, tid: Pid) {
+        let Some(mut t) = self.threads.remove(&tid) else {
             return;
         };
-        macro_rules! swap {
+        let old_pid = self.pid;
+        if t.pid != self.pid {
+            let mut s = self
+                .procs
+                .remove(&t.pid)
+                .expect("a thread's process exists");
+            macro_rules! swap_shared {
+                ($($field:ident),*) => { $(std::mem::swap(&mut self.$field, &mut s.$field);)* };
+            }
+            swap_shared!(
+                mem, brk_start, brk, fds, cwd, umask, cache, pid, exe, ppid, pgid, sid, zombie,
+                timers
+            );
+            self.procs.insert(s.pid, s);
+        }
+        macro_rules! swap_thread {
             ($($field:ident),*) => { $(std::mem::swap(&mut self.$field, &mut t.$field);)* };
         }
-        swap!(
-            mem,
+        swap_thread!(
             regs,
             pc,
-            brk_start,
-            brk,
-            fds,
-            cwd,
-            umask,
-            cache,
-            pid,
-            exe,
-            ppid,
-            pgid,
-            sid,
+            tid,
             sig,
             state,
             sleep_until,
             suspend_mask,
-            write_progress
+            write_progress,
+            clear_tid,
+            futex,
+            wake_hint
         );
-        self.others.insert(t.pid, t);
+        t.pid = old_pid;
+        if t.state != State::Exited {
+            self.threads.insert(t.tid, t);
+        }
     }
 
     /// Refreshes the `time` (10 MHz, from the host's monotonic clock) and
@@ -609,6 +721,10 @@ impl Process {
                 host.trace_syscall(nr, args, 0);
                 self.exit_task(Exit::Code(code));
             }
+            SyscallResult::ExitThread(code) => {
+                host.trace_syscall(nr, args, 0);
+                self.exit_thread(code);
+            }
             SyscallResult::Block(reason) => {
                 // Run the ecall again later.
                 self.pc = ecall_pc;
@@ -619,26 +735,61 @@ impl Process {
 
     // ---- Signals ------------------------------------------------------
 
-    /// Sends `sig` to process `pid`. Returns false if there is no such
-    /// process.
+    /// Sends `sig` to process `pid`: to one of its threads that does not
+    /// block it, or to its first thread. Returns false if there is no such
+    /// process (a zombie counts, and gets nothing).
     pub(crate) fn signal_pid(&mut self, pid: Pid, sig: u8) -> bool {
-        if pid == self.pid {
-            if !matches!(self.state, State::Zombie(_)) {
-                self.sig.send(sig);
+        let zombie = if pid == self.pid {
+            self.zombie.is_some()
+        } else {
+            match self.procs.get(&pid) {
+                Some(s) => s.zombie.is_some(),
+                None => return false,
             }
+        };
+        if zombie || sig == 0 {
             return true;
         }
-        match self.others.get_mut(&pid) {
+        let blocked = |mask: u64| mask & signal::bit(sig) & !UNBLOCKABLE != 0;
+        let mut first = None;
+        let mut chosen = None;
+        let running =
+            (pid == self.pid && self.state != State::Exited).then_some((self.tid, self.sig.mask));
+        let others = self
+            .threads
+            .values()
+            .filter(|t| t.pid == pid)
+            .map(|t| (t.tid, t.sig.mask));
+        for (tid, mask) in running.into_iter().chain(others) {
+            first.get_or_insert(tid);
+            if !blocked(mask) {
+                chosen = Some(tid);
+                break;
+            }
+        }
+        if let Some(tid) = chosen.or(first) {
+            self.signal_thread(tid, sig);
+        }
+        true
+    }
+
+    /// Sends `sig` to thread `tid`. Returns false if there is no such
+    /// thread.
+    pub(crate) fn signal_thread(&mut self, tid: Pid, sig: u8) -> bool {
+        if tid == self.tid && self.state != State::Exited {
+            self.sig.send(sig);
+            return true;
+        }
+        match self.threads.get_mut(&tid) {
             Some(t) => {
-                if !matches!(t.state, State::Zombie(_)) {
-                    t.sig.send(sig);
-                }
+                t.sig.send(sig);
                 true
             }
             None => false,
         }
     }
 
+    /// Sends `sig` to the running thread.
     pub(crate) fn signal_self(&mut self, sig: u8) {
         self.sig.send(sig);
     }
@@ -646,24 +797,21 @@ impl Process {
     /// Sends `sig` to every process of group `pgid`. Returns whether there
     /// was one.
     pub(crate) fn signal_group(&mut self, pgid: Pid, sig: u8) -> bool {
-        let mut found = false;
-        if self.pgid == pgid && !matches!(self.state, State::Zombie(_)) {
-            self.sig.send(sig);
-            found = true;
+        let pids: Vec<Pid> = std::iter::once((self.pid, self.pgid, self.zombie))
+            .chain(self.procs.values().map(|s| (s.pid, s.pgid, s.zombie)))
+            .filter(|&(_, g, zombie)| g == pgid && zombie.is_none())
+            .map(|(pid, _, _)| pid)
+            .collect();
+        for &pid in &pids {
+            self.signal_pid(pid, sig);
         }
-        for t in self.others.values_mut() {
-            if t.pgid == pgid && !matches!(t.state, State::Zombie(_)) {
-                t.sig.send(sig);
-                found = true;
-            }
-        }
-        found
+        !pids.is_empty()
     }
 
     /// Sends `sig` to every process but the first (`kill(-1, sig)`).
     fn signal_all(&mut self, sig: u8) -> bool {
         let pids: Vec<Pid> = std::iter::once(self.pid)
-            .chain(self.others.keys().copied())
+            .chain(self.procs.keys().copied())
             .filter(|&p| p != self.init)
             .collect();
         for &pid in &pids {
@@ -672,7 +820,17 @@ impl Process {
         !pids.is_empty()
     }
 
-    /// Delivers the running process's pending signals: ignores, kills, or
+    /// Gives every thread of the running process the running thread's
+    /// signal handlers (they share them, as `CLONE_SIGHAND` threads do).
+    pub(crate) fn sync_sigactions(&mut self) {
+        let pid = self.pid;
+        let actions = self.sig.actions;
+        for t in self.threads.values_mut().filter(|t| t.pid == pid) {
+            t.sig.actions = actions;
+        }
+    }
+
+    /// Delivers the running thread's pending signals: ignores, kills, or
     /// sets up one handler.
     fn deliver_signals(&mut self) {
         while let Some(sig) = self.sig.next_deliverable() {
@@ -686,6 +844,9 @@ impl Process {
                     return;
                 }
                 Delivery::Handle(action) => {
+                    if action.flags & signal::SA_RESETHAND != 0 {
+                        self.sync_sigactions();
+                    }
                     self.enter_handler(sig, action);
                     return;
                 }
@@ -702,12 +863,16 @@ impl Process {
                 // A write cut short returns what it wrote.
                 self.regs.set(reg_id(Reg::A0), written as u128);
                 self.pc += 4;
-            } else if action.flags & signal::SA_RESTART == 0 {
+            } else if action.flags & signal::SA_RESTART == 0
+                || syscall::never_restarted(self.reg(Reg::A7))
+            {
                 self.regs.set(reg_id(Reg::A0), u128::from(EINTR as u64));
                 self.pc += 4;
             }
             self.state = State::Running;
             self.sleep_until = None;
+            self.futex = None;
+            self.wake_hint = None;
         }
         let old_mask = self.suspend_mask.take().unwrap_or(self.sig.mask);
         if !signal::push_frame(
@@ -732,34 +897,107 @@ impl Process {
 
     // ---- Process lifecycle --------------------------------------------
 
-    /// Ends the running process with `exit`.
+    /// Ends the running process (`exit_group`, a fatal signal) and all its
+    /// threads.
     fn exit_task(&mut self, exit: Exit) {
-        if matches!(self.state, State::Zombie(_)) {
+        if self.zombie.is_some() {
             return;
         }
         let pid = self.pid;
+        self.threads.retain(|_, t| t.pid != pid);
+        self.state = State::Exited;
+        self.zombie = Some(exit);
+        self.timers = Timers::default();
         // Closing the descriptors gives pipe readers their end of file.
         self.fds = FdTable::default();
         self.sync_shared_mappings();
         self.mem = GuestMemory::new();
         self.cache.clear();
-        self.state = State::Zombie(exit);
         let init = self.init;
-        for t in self.others.values_mut() {
-            if t.ppid == pid {
-                t.ppid = init;
+        for s in self.procs.values_mut() {
+            if s.ppid == pid {
+                s.ppid = init;
             }
         }
         if pid == self.init {
             self.system_exit = Some(exit);
             return;
         }
-        if let Some(parent) = self.others.get_mut(&self.ppid) {
-            parent.sig.send(signal::SIGCHLD);
-            if parent.state == State::Vfork(pid) {
-                parent.state = State::Running;
+        self.signal_pid(self.ppid, signal::SIGCHLD);
+        self.wake_vfork_parent(pid);
+    }
+
+    /// Ends the running thread (`exit`). The last thread to go ends the
+    /// process with its status.
+    fn exit_thread(&mut self, code: i32) {
+        let pid = self.pid;
+        if !self.threads.values().any(|t| t.pid == pid) {
+            self.exit_task(Exit::Code(code));
+            return;
+        }
+        // pthread_join waits on this word.
+        if self.clear_tid != 0 && self.mem.write(self.clear_tid, &0u32.to_le_bytes()).is_ok() {
+            self.futex_wake(self.clear_tid, 1, u32::MAX);
+        }
+        self.state = State::Exited;
+    }
+
+    /// Lets the thread that `vfork`ed `child` continue.
+    fn wake_vfork_parent(&mut self, child: Pid) {
+        for t in self.threads.values_mut() {
+            if t.state == State::Vfork(child) {
+                t.state = State::Running;
             }
         }
+    }
+
+    /// Wakes up to `count` threads of the running process waiting on the
+    /// futex at `addr` whose bitset meets `bitset`, oldest first. Returns
+    /// how many it woke.
+    pub(crate) fn futex_wake(&mut self, addr: u64, count: u32, bitset: u32) -> u32 {
+        let pid = self.pid;
+        let mut waiters: Vec<(u64, Pid)> = self
+            .threads
+            .values()
+            .filter(|t| t.pid == pid)
+            .filter_map(|t| {
+                let w = t.futex?;
+                (w.addr == addr && !w.woken && w.bitset & bitset != 0).then_some((w.seq, t.tid))
+            })
+            .collect();
+        waiters.sort_unstable();
+        let mut woken = 0;
+        for (_, tid) in waiters.into_iter().take(count as usize) {
+            if let Some(w) = self.threads.get_mut(&tid).and_then(|t| t.futex.as_mut()) {
+                w.woken = true;
+                woken += 1;
+            }
+        }
+        woken
+    }
+
+    /// Moves up to `count` threads waiting on `from` (after a wake) to wait
+    /// on `to` instead. Returns how many moved.
+    pub(crate) fn futex_requeue(&mut self, from: u64, to: u64, count: u32) -> u32 {
+        let pid = self.pid;
+        let mut waiters: Vec<(u64, Pid)> = self
+            .threads
+            .values()
+            .filter(|t| t.pid == pid)
+            .filter_map(|t| {
+                let w = t.futex?;
+                (w.addr == from && !w.woken).then_some((w.seq, t.tid))
+            })
+            .collect();
+        waiters.sort_unstable();
+        let mut moved = 0;
+        for (_, tid) in waiters.into_iter().take(count as usize) {
+            if let Some(w) = self.threads.get_mut(&tid).and_then(|t| t.futex.as_mut()) {
+                w.addr = to;
+                moved += 1;
+            }
+        }
+        moved
     }
 
     /// Writes the running process's shared file mappings back to their
@@ -769,11 +1007,13 @@ impl Process {
         crate::mm::write_back(self, writebacks);
     }
 
-    /// `clone(flags, stack, parent_tid, tls, child_tid)`: `fork` and
-    /// `vfork` (threads are not supported). The child gets a copy of the
-    /// memory, even with `CLONE_VM`: a `vfork` parent waits until the child
-    /// calls `execve` or exits, so it never sees the difference unless the
-    /// child writes to memory first, which programs avoid.
+    /// `clone(flags, stack, parent_tid, tls, child_tid)`: a thread
+    /// (`CLONE_THREAD`, which shares the process's memory, descriptors and
+    /// handlers), or a new process (`fork`, `vfork`). A new process gets a
+    /// copy of the memory, even with `CLONE_VM`: a `vfork` parent waits
+    /// until the child calls `execve` or exits, so it never sees the
+    /// difference unless the child writes to memory first, which programs
+    /// avoid.
     pub(crate) fn sys_clone(
         &mut self,
         flags: u64,
@@ -782,31 +1022,35 @@ impl Process {
         tls: u64,
         ctid: u64,
     ) -> i64 {
+        const CLONE_VM: u64 = 0x100;
+        const CLONE_SIGHAND: u64 = 0x800;
         const CLONE_VFORK: u64 = 0x4000;
         const CLONE_THREAD: u64 = 0x1_0000;
         const CLONE_SETTLS: u64 = 0x8_0000;
         const CLONE_PARENT_SETTID: u64 = 0x10_0000;
+        const CLONE_CHILD_CLEARTID: u64 = 0x20_0000;
         const CLONE_CHILD_SETTID: u64 = 0x100_0000;
-        if flags & CLONE_THREAD != 0 {
-            return ENOSYS;
+        let thread = flags & CLONE_THREAD != 0;
+        if (thread && flags & CLONE_SIGHAND == 0)
+            || (flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0)
+        {
+            return EINVAL;
         }
-        let child_pid = self.next_pid;
+        let tid = self.next_pid;
         self.next_pid += 1;
-        let mut child = Task {
-            mem: self.mem.clone(),
-            regs: self.regs.clone(),
+        let mut regs = self.regs.clone();
+        regs.set(reg_id(Reg::A0), 0);
+        if stack != 0 {
+            regs.set(reg_id(Reg::SP), u128::from(stack));
+        }
+        if flags & CLONE_SETTLS != 0 {
+            regs.set(reg_id(Reg::TP), u128::from(tls));
+        }
+        let child = Thread {
+            regs,
             pc: self.pc,
-            brk_start: self.brk_start,
-            brk: self.brk,
-            fds: self.fds.clone(),
-            cwd: self.cwd,
-            umask: self.umask,
-            cache: self.cache.clone(),
-            pid: child_pid,
-            exe: self.exe.clone(),
-            ppid: self.pid,
-            pgid: self.pgid,
-            sid: self.sid,
+            tid,
+            pid: if thread { self.pid } else { tid },
             sig: Signals {
                 actions: self.sig.actions,
                 mask: self.sig.mask,
@@ -816,27 +1060,53 @@ impl Process {
             sleep_until: None,
             suspend_mask: None,
             write_progress: 0,
+            clear_tid: if flags & CLONE_CHILD_CLEARTID != 0 {
+                ctid
+            } else {
+                0
+            },
+            futex: None,
+            wake_hint: None,
         };
-        child.regs.set(reg_id(Reg::A0), 0);
-        if stack != 0 {
-            child.regs.set(reg_id(Reg::SP), u128::from(stack));
-        }
-        if flags & CLONE_SETTLS != 0 {
-            child.regs.set(reg_id(Reg::TP), u128::from(tls));
-        }
-        let tid = child_pid.to_le_bytes();
+        let id = tid.to_le_bytes();
         if flags & CLONE_PARENT_SETTID != 0 {
-            let _ = self.mem.write(ptid, &tid);
-            let _ = child.mem.write(ptid, &tid);
+            let _ = self.mem.write(ptid, &id);
         }
-        if flags & CLONE_CHILD_SETTID != 0 {
-            let _ = child.mem.write(ctid, &tid);
+        if thread {
+            if flags & CLONE_CHILD_SETTID != 0 {
+                let _ = self.mem.write(ctid, &id);
+            }
+        } else {
+            let mut mem = self.mem.clone();
+            if flags & CLONE_CHILD_SETTID != 0 {
+                let _ = mem.write(ctid, &id);
+            }
+            self.procs.insert(
+                tid,
+                Shared {
+                    mem,
+                    brk_start: self.brk_start,
+                    brk: self.brk,
+                    fds: self.fds.clone(),
+                    cwd: self.cwd,
+                    umask: self.umask,
+                    cache: self.cache.clone(),
+                    pid: tid,
+                    exe: self.exe.clone(),
+                    ppid: self.pid,
+                    pgid: self.pgid,
+                    sid: self.sid,
+                    zombie: None,
+                    // Timers are not inherited.
+                    timers: Timers::default(),
+                },
+            );
+            if flags & CLONE_VFORK != 0 {
+                self.state = State::Vfork(tid);
+            }
         }
-        self.others.insert(child_pid, child);
-        if flags & CLONE_VFORK != 0 {
-            self.state = State::Vfork(child_pid);
-        }
-        i64::from(child_pid)
+        self.threads.insert(tid, child);
+        i64::from(tid)
     }
 
     /// `wait4(pid, status, options, rusage)`.
@@ -850,28 +1120,26 @@ impl Process {
         const WNOHANG: u64 = 1;
         let me = self.pid;
         let pgid = self.pgid;
-        let matches = |t: &Task| {
-            t.ppid == me
+        let matches = |s: &Shared| {
+            s.ppid == me
                 && match pid {
                     -1 => true,
-                    0 => t.pgid == pgid,
-                    p if p < -1 => i64::from(t.pgid) == -p,
-                    p => i64::from(t.pid) == p,
+                    0 => s.pgid == pgid,
+                    p if p < -1 => i64::from(s.pgid) == -p,
+                    p => i64::from(s.pid) == p,
                 }
         };
-        let children: Vec<(Pid, State)> = self
-            .others
+        let children: Vec<(Pid, Option<Exit>)> = self
+            .procs
             .values()
-            .filter(|t| matches(t))
-            .map(|t| (t.pid, t.state))
+            .filter(|s| matches(s))
+            .map(|s| (s.pid, s.zombie))
             .collect();
         if children.is_empty() {
             return SyscallResult::Return(ECHILD);
         }
-        if let Some(&(child, State::Zombie(exit))) =
-            children.iter().find(|(_, s)| matches!(s, State::Zombie(_)))
-        {
-            self.others.remove(&child);
+        if let Some(&(child, Some(exit))) = children.iter().find(|(_, z)| z.is_some()) {
+            self.procs.remove(&child);
             if status != 0
                 && self
                     .mem
@@ -892,7 +1160,9 @@ impl Process {
     }
 
     /// `execve(path, argv, envp)`: replaces the running program. Supports
-    /// ELF executables (static or dynamic) and `#!` scripts.
+    /// ELF executables (static or dynamic) and `#!` scripts. The process's
+    /// other threads end, and the caller takes the process id as its
+    /// thread id, as on Linux.
     pub(crate) fn sys_execve(
         &mut self,
         host: &mut dyn Host,
@@ -953,6 +1223,12 @@ impl Process {
             Ok(r) => r,
             Err(e) => return SyscallResult::Return(e),
         };
+        let pid = self.pid;
+        self.threads.retain(|_, t| t.pid != pid);
+        self.tid = pid;
+        self.clear_tid = 0;
+        self.futex = None;
+        self.timers.exec();
         self.exe = exe;
         self.sync_shared_mappings();
         self.mem = image.mem;
@@ -967,12 +1243,7 @@ impl Process {
             }
         }
         self.sig.reset_handlers();
-        let me = self.pid;
-        if let Some(parent) = self.others.get_mut(&self.ppid)
-            && parent.state == State::Vfork(me)
-        {
-            parent.state = State::Running;
-        }
+        self.wake_vfork_parent(pid);
         SyscallResult::Done
     }
 
@@ -1040,7 +1311,7 @@ impl Process {
         SyscallResult::Block(BlockReason::Retry)
     }
 
-    /// `kill(pid, sig)`, `tkill`, `tgkill`.
+    /// `kill(pid, sig)`.
     pub(crate) fn sys_kill(&mut self, pid: i64, sig: u64) -> i64 {
         if sig > u64::from(signal::NSIG) {
             return EINVAL;
@@ -1050,15 +1321,30 @@ impl Process {
             -1 => self.signal_all(sig),
             0 => self.signal_group(self.pgid, sig),
             p if p < -1 => self.signal_group((-p) as Pid, sig),
-            p => {
-                if sig == 0 {
-                    p as Pid == self.pid || self.others.contains_key(&(p as Pid))
-                } else {
-                    self.signal_pid(p as Pid, sig)
-                }
-            }
+            p => self.signal_pid(p as Pid, sig),
         };
         if found { 0 } else { ESRCH }
+    }
+
+    /// `tkill(tid, sig)` and `tgkill(pid, tid, sig)` (`pid` checked when
+    /// given).
+    pub(crate) fn sys_tkill(&mut self, pid: Option<i64>, tid: i64, sig: u64) -> i64 {
+        if sig > u64::from(signal::NSIG) || tid <= 0 || pid.is_some_and(|p| p <= 0) {
+            return EINVAL;
+        }
+        let tid = tid as Pid;
+        let owner = if tid == self.tid && self.state != State::Exited {
+            Some(self.pid)
+        } else {
+            self.threads.get(&tid).map(|t| t.pid)
+        };
+        match owner {
+            Some(owner) if pid.is_none_or(|p| p as Pid == owner) => {
+                self.signal_thread(tid, sig as u8);
+                0
+            }
+            _ => ESRCH,
+        }
     }
 
     /// `setpgid(pid, pgid)`.
@@ -1069,9 +1355,9 @@ impl Process {
             self.pgid = pgid;
             return 0;
         }
-        match self.others.get_mut(&target) {
-            Some(t) if t.ppid == self.pid || t.pid == self.pid => {
-                t.pgid = pgid;
+        match self.procs.get_mut(&target) {
+            Some(s) if s.ppid == self.pid => {
+                s.pgid = pgid;
                 0
             }
             Some(_) => EPERM,
@@ -1085,8 +1371,8 @@ impl Process {
         if pid == 0 || pid as Pid == self.pid {
             return ids(self.pgid, self.sid);
         }
-        match self.others.get(&(pid as Pid)) {
-            Some(t) => ids(t.pgid, t.sid),
+        match self.procs.get(&(pid as Pid)) {
+            Some(s) => ids(s.pgid, s.sid),
             None => ESRCH,
         }
     }

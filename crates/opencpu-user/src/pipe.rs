@@ -17,6 +17,10 @@ pub struct Buffer {
     pub data: VecDeque<u8>,
     pub readers: usize,
     pub writers: usize,
+    /// Counts changes (data in or out, an end closed), so that
+    /// edge-triggered `epoll` sees new data even if the pipe was already
+    /// readable.
+    pub generation: u64,
 }
 
 /// One end of a pipe. Dropping it (when its description is closed for
@@ -30,6 +34,7 @@ pub struct End {
 impl Drop for End {
     fn drop(&mut self) {
         let mut b = self.buffer.borrow_mut();
+        b.generation += 1;
         if self.write {
             b.writers -= 1;
         } else {
@@ -44,6 +49,7 @@ pub fn new() -> (End, End) {
         data: VecDeque::new(),
         readers: 1,
         writers: 1,
+        generation: 0,
     }));
     (
         End {

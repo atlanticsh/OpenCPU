@@ -1,0 +1,44 @@
+eventfd: 7, then Resource temporarily unavailable
+semaphore: 1 1, then Resource temporarily unavailable
+short read: Invalid argument
+one-shot timerfd: 1 expiration
+disarmed after: 1
+periodic timerfd: at least 5 expirations: 1
+still armed: 1, interval 10 ms
+unarmed nonblocking timerfd: Resource temporarily unavailable
+absolute realtime timerfd via poll: 1 POLLIN
+epoll empty: 0
+epoll level: 1 event, data 1234, IN 1, again 1
+add twice: File exists
+epoll edge: 1 0, after new data 1
+epoll one-shot: 1 0, rearmed 1
+writer closed: HUP 1
+delete: ok, delete again: No such file or directory
+regular file: Operation not permitted
+epoll wakes on the timer: 1 event, data 7
+then the eventfd: 1 event, data 8
+level-triggered eventfd stays ready: 1
+nested epoll: 1 event, data 9
+loop: Symbolic link loop
+nested, nothing inside: 0
+poll: 1 ready, read end 0, write end 4
+select timeout: 0
+select: 2, readable 1, writable 1
+nonblocking empty pipe: Resource temporarily unavailable
+socketpair: ok
+peek: pi
+exchange: ping pong
+empty, MSG_DONTWAIT: Resource temporarily unavailable
+SO_TYPE stream: 1
+peer shut down: 1 event, RDHUP 1, read 0
+send to a closed peer: Broken pipe
+signalfd empty: Resource temporarily unavailable, short buffer: Invalid argument
+signalfd: POLLIN 1, signal 10
+sigtimedwait timeout: Resource temporarily unavailable
+sigtimedwait: 10
+setitimer: 1 alarms, still armed 1
+stopped: 1
+timer_create: ok
+POSIX timer signal: 12
+one-shot done: 1
+timer_delete: ok

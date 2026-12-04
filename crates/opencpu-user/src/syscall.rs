@@ -8,22 +8,54 @@
 use opencpu_interp::Memory;
 
 use crate::errno::*;
+use crate::events;
 use crate::files;
+use crate::futex;
 use crate::host::Host;
 use crate::mm;
 use crate::process::{Process, STACK_SIZE, UID};
 use crate::signal::{self, Sigaction, UNBLOCKABLE};
+use crate::socket;
+use crate::timers;
 
 pub(crate) enum SyscallResult {
     /// Put this in `a0` and continue.
     Return(i64),
     /// The call set the registers itself (`execve`, `rt_sigreturn`).
     Done,
-    /// The process exits with this status.
+    /// The process exits with this status (`exit_group`).
     Exit(i32),
+    /// The calling thread exits (`exit`); the last one ends the process.
+    ExitThread(i32),
     /// The call cannot complete yet: suspend the process and run the call
     /// again later.
     Block(BlockReason),
+}
+
+impl From<Result<i64, SyscallResult>> for SyscallResult {
+    fn from(r: Result<i64, SyscallResult>) -> SyscallResult {
+        match r {
+            Ok(v) => SyscallResult::Return(v),
+            Err(stop) => stop,
+        }
+    }
+}
+
+/// Calls a signal handler always interrupts with `EINTR`, even with
+/// `SA_RESTART` (`signal(7)`): waiting on many descriptors, sleeping, and
+/// waiting for signals.
+pub(crate) fn never_restarted(number: u64) -> bool {
+    matches!(
+        number,
+        nr::PPOLL
+            | nr::PSELECT6
+            | nr::EPOLL_PWAIT
+            | nr::EPOLL_PWAIT2
+            | nr::NANOSLEEP
+            | nr::CLOCK_NANOSLEEP
+            | nr::RT_SIGTIMEDWAIT
+            | nr::RT_SIGSUSPEND
+    )
 }
 
 /// Why a call waits.
@@ -138,6 +170,33 @@ pub(crate) mod nr {
     pub const STATX: u64 = 291;
     pub const CLOSE_RANGE: u64 = 436;
     pub const FACCESSAT2: u64 = 439;
+    pub const EVENTFD2: u64 = 19;
+    pub const EPOLL_CREATE1: u64 = 20;
+    pub const EPOLL_CTL: u64 = 21;
+    pub const EPOLL_PWAIT: u64 = 22;
+    pub const PSELECT6: u64 = 72;
+    pub const SIGNALFD4: u64 = 74;
+    pub const TIMERFD_CREATE: u64 = 85;
+    pub const TIMERFD_SETTIME: u64 = 86;
+    pub const TIMERFD_GETTIME: u64 = 87;
+    pub const GETITIMER: u64 = 102;
+    pub const SETITIMER: u64 = 103;
+    pub const TIMER_CREATE: u64 = 107;
+    pub const TIMER_GETTIME: u64 = 108;
+    pub const TIMER_GETOVERRUN: u64 = 109;
+    pub const TIMER_SETTIME: u64 = 110;
+    pub const TIMER_DELETE: u64 = 111;
+    pub const CLOCK_GETRES: u64 = 114;
+    pub const RT_SIGTIMEDWAIT: u64 = 137;
+    pub const SOCKETPAIR: u64 = 199;
+    pub const GETSOCKNAME: u64 = 204;
+    pub const GETPEERNAME: u64 = 205;
+    pub const SENDTO: u64 = 206;
+    pub const RECVFROM: u64 = 207;
+    pub const SETSOCKOPT: u64 = 208;
+    pub const GETSOCKOPT: u64 = 209;
+    pub const SHUTDOWN: u64 = 210;
+    pub const EPOLL_PWAIT2: u64 = 441;
 }
 
 pub(crate) fn dispatch(
@@ -154,16 +213,22 @@ pub(crate) fn dispatch(
         return result;
     }
     let r = match number {
-        nr::EXIT | nr::EXIT_GROUP => return Exit(a[0] as i32),
-        nr::SET_TID_ADDRESS | nr::GETPID | nr::GETTID => i64::from(p.pid),
+        nr::EXIT => return SyscallResult::ExitThread(a[0] as i32),
+        nr::EXIT_GROUP => return Exit(a[0] as i32),
+        nr::GETPID => i64::from(p.pid),
+        nr::GETTID => i64::from(p.tid),
+        nr::SET_TID_ADDRESS => {
+            p.clear_tid = a[0];
+            i64::from(p.tid)
+        }
         nr::GETPPID => i64::from(p.ppid),
         nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => UID as i64,
         nr::CLONE => p.sys_clone(a[0], a[1], a[2], a[3], a[4]),
         nr::EXECVE => return p.sys_execve(host, a[0], a[1], a[2]),
         nr::WAIT4 => return p.sys_wait4(a[0] as i32 as i64, a[1], a[2], a[3]),
         nr::KILL => p.sys_kill(a[0] as i32 as i64, a[1]),
-        nr::TKILL => p.sys_kill(a[0] as i32 as i64, a[1]),
-        nr::TGKILL => p.sys_kill(a[1] as i32 as i64, a[2]),
+        nr::TKILL => p.sys_tkill(None, a[0] as i32 as i64, a[1]),
+        nr::TGKILL => p.sys_tkill(Some(a[0] as i32 as i64), a[1] as i32 as i64, a[2]),
         nr::RT_SIGACTION => rt_sigaction(p, a[0], a[1], a[2]),
         nr::RT_SIGPROCMASK => rt_sigprocmask(p, a[0], a[1], a[2]),
         nr::RT_SIGRETURN => return p.sys_sigreturn(),
@@ -209,12 +274,47 @@ pub(crate) fn dispatch(
                 Err(e) => e,
             }
         }
-        nr::SET_ROBUST_LIST | nr::SCHED_YIELD => 0,
-        nr::FUTEX => match a[1] & 0x7f {
-            0 => EAGAIN, // FUTEX_WAIT: no other thread can change the value.
-            1 => 0,      // FUTEX_WAKE: nobody is waiting.
-            _ => ENOSYS,
+        nr::SET_ROBUST_LIST => 0,
+        nr::SCHED_YIELD => {
+            p.yield_now = true;
+            0
+        }
+        nr::FUTEX => return futex::futex(p, host, a),
+        nr::EVENTFD2 => events::eventfd2(p, a[0], a[1]),
+        nr::EPOLL_CREATE1 => events::epoll_create1(p, a[0]),
+        nr::EPOLL_CTL => events::epoll_ctl(p, a[0] as i32, a[1], a[2] as i32, a[3]),
+        nr::EPOLL_PWAIT | nr::EPOLL_PWAIT2 => {
+            return events::epoll_pwait(p, host, a, number == nr::EPOLL_PWAIT2).into();
+        }
+        nr::PSELECT6 => return events::pselect6(p, host, a).into(),
+        nr::SIGNALFD4 => events::signalfd4(p, a[0] as i32, a[1], a[2], a[3]),
+        nr::TIMERFD_CREATE => events::timerfd_create(p, a[0], a[1]),
+        nr::TIMERFD_SETTIME => events::timerfd_settime(p, host, a[0] as i32, a[1], a[2], a[3]),
+        nr::TIMERFD_GETTIME => events::timerfd_gettime(p, host, a[0] as i32, a[1]),
+        nr::RT_SIGTIMEDWAIT => return events::rt_sigtimedwait(p, host, a).into(),
+        nr::GETITIMER => timers::getitimer(p, host, a[0], a[1]),
+        nr::SETITIMER => timers::setitimer(p, host, a[0], a[1], a[2]),
+        nr::TIMER_CREATE => timers::timer_create(p, a[0], a[1], a[2]),
+        nr::TIMER_SETTIME => timers::timer_settime(p, host, a[0], a[1], a[2], a[3]),
+        nr::TIMER_GETTIME => timers::timer_gettime(p, host, a[0], a[1]),
+        nr::TIMER_GETOVERRUN => timers::timer_getoverrun(p, a[0]),
+        nr::TIMER_DELETE => timers::timer_delete(p, a[0]),
+        nr::CLOCK_GETRES => match a[0] {
+            // Nanosecond resolution on every clock the host gives.
+            0..=7 => write_if_nonnull(p, a[1], &events::timespec(1)),
+            _ => EINVAL,
         },
+        nr::SOCKETPAIR => socket::socketpair(p, a[0], a[1], a[3]),
+        nr::SENDTO => return socket::sendto(p, a[0] as i32, a[1], a[2], a[3]).into(),
+        nr::RECVFROM => {
+            return socket::recvfrom(p, a[0] as i32, a[1], a[2], a[3], a[4], a[5]).into();
+        }
+        nr::SHUTDOWN => socket::shutdown(p, a[0] as i32, a[1]),
+        nr::GETSOCKOPT => socket::getsockopt(p, a[0] as i32, a[1], a[2], a[3], a[4]),
+        nr::SETSOCKOPT => socket::setsockopt(p, a[0] as i32, a[1]),
+        nr::GETSOCKNAME | nr::GETPEERNAME => {
+            socket::sockname(p, a[0] as i32, a[1], a[2], number == nr::GETPEERNAME)
+        }
         nr::CLOCK_GETTIME => match host.clock(a[0] as i32) {
             Some((sec, nsec)) => {
                 let ts = [sec.to_le_bytes(), nsec.to_le_bytes()].concat();
@@ -329,6 +429,7 @@ fn rt_sigaction(p: &mut Process, sig: u64, act: u64, old: u64) -> i64 {
             Err(e) => return e,
         };
         p.sig.actions[idx] = new;
+        p.sync_sigactions();
         if new.handler == 1
             || (new.handler == 0 && signal::default_action(sig) == signal::Default::Ignore)
         {
