@@ -1,0 +1,162 @@
+# Changelog
+
+All notable changes to `opencpu-user` are documented here. The format
+follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
+crate uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+Versions after 0.0.0 mark the commits where each stage was complete; they
+are not published to crates.io yet. Every feature is checked against the
+same program's output under qemu-riscv64.
+
+## [Unreleased]
+
+### Added
+
+- `Process::syscalls_executed` and `Process::memory_usage` (bytes in use
+  and reserved, in every process), and `GuestMemory::reserved_bytes`, for
+  hosts that show metrics.
+
+## [0.7.0] - 2026-12-04
+
+### Added
+
+- `Process::window_resized`: sends `SIGWINCH` to the terminal's foreground
+  process group after the host's window size changed.
+- `getgroups`: the user's own group, which `id` and others ask for.
+
+### Fixed
+
+- Files, directories and links the guest creates belong to its user
+  (1000), not to root.
+
+## [0.6.0] - 2026-12-04
+
+### Added
+
+- Threads: `clone` with `CLONE_THREAD` (shared memory, descriptors and
+  handlers; per-thread registers, TLS, signal mask and pending signals),
+  `set_tid_address` and `CLONE_CHILD_CLEARTID`, `exit` of one thread and
+  `exit_group` of all, `execve` ending the other threads, `tkill`/`tgkill`,
+  process signals going to a thread that does not block them,
+  `sched_yield`. `Process::thread_count`.
+- `futex`: wait, wake, requeue, cmp-requeue, wake-op, bitsets, timeouts.
+- Event I/O on every kind of descriptor: `ppoll`, `pselect6`, `epoll`
+  (level, edge-triggered, one-shot, nested, with signal masks),
+  `eventfd`, `timerfd`, `signalfd`, `rt_sigtimedwait`, and `O_NONBLOCK`
+  and `FIONBIO` everywhere.
+- Timers that send signals: `setitimer`/`getitimer` and POSIX timers,
+  included in `Process::timer_deadline`.
+- `socketpair` (Unix stream sockets) with `send`/`recv`, which Python's
+  `asyncio` needs to start.
+
+### Fixed
+
+- Waiting calls (the poll family, sleeps, `sigtimedwait`) are never
+  restarted after a signal handler, even with `SA_RESTART`, as on Linux.
+  Before, `pause()` under a `SA_RESTART` handler never returned.
+
+## [0.5.0] - 2026-12-03
+
+### Added
+
+- Guest memory in areas (VMAs) with permissions, whose pages get memory on
+  first touch, behind a software TLB: reserving gigabytes costs nothing.
+- `PROT_NONE`, read-only and non-executable pages fault; ELF segments get
+  their `p_flags`.
+- `mmap` (private and shared, file and anonymous, `MAP_FIXED_NOREPLACE`,
+  address hints), `mprotect`, `mremap`, `msync` with write-back of shared
+  file pages, `madvise(MADV_DONTNEED)`, `mlock` and friends, and
+  `/proc/self/maps`.
+- `fork` shares private pages copy-on-write; `MAP_SHARED` pages stay
+  shared.
+
+### Changed
+
+- `GuestMemory`'s API follows the new model: areas instead of mapped
+  pages, `unmap` is crate-private, and `fetch_u16`/`read_cstr` take
+  `&self`. `NodeKind::File` holds `Rc<Vec<u8>>`, so `mmap` no longer
+  copies whole files.
+- Interpreter-bound programs run 6-21% faster; the Python test went from
+  142 s to 60 s.
+- License: AGPL-3.0-only, also offered under a commercial license (was
+  MIT).
+
+## [0.4.0] - 2026-12-03
+
+### Added
+
+- Dynamically linked executables: the loader a program names
+  (`PT_INTERP`, musl's `ld-musl-riscv64.so.1`) is read from the guest file
+  system, mapped at its own base and started with `AT_BASE` and the
+  program's `AT_ENTRY`; it loads the shared libraries itself.
+- A minimal `/proc`: `cpuinfo`, `meminfo`, `version`, and `readlink` of
+  `/proc/self/exe` and `/proc/self/fd/N`.
+- `sysinfo` and `sched_getaffinity`.
+- Alpine's Python 3 (libpython, sqlite, zlib, ctypes) runs.
+
+## [0.3.0] - 2026-12-03
+
+### Added
+
+- Processes: `fork`/`vfork` (`clone`), `execve` of ELF files and `#!`
+  scripts, `exit`, `wait4`, `kill`, process groups and sessions, run by a
+  round-robin scheduler.
+- Pipes (`pipe2`) shared across processes, with blocking, end of file and
+  `SIGPIPE`/`EPIPE`.
+- Signals: `rt_sigaction`, `rt_sigprocmask`, `rt_sigsuspend`, handlers on
+  a Linux-layout frame returning through `rt_sigreturn`,
+  `SA_RESTART`/`EINTR`, `SIGCHLD`. Ctrl-C goes to the terminal's
+  foreground process group.
+- `nanosleep`, `clock_nanosleep` and `ppoll`; `Process::timer_deadline`
+  lets hosts sleep while every process waits.
+- Keystrokes are pulled into the terminal on every step, so Ctrl-C
+  reaches a running child while the shell waits for it.
+
+## [0.2.0] - 2026-12-03
+
+### Added
+
+- A terminal line discipline like the kernel's: canonical line editing,
+  echo, raw mode through `termios` ioctls, output processing, window size,
+  and Ctrl-C/Ctrl-\ as `SIGINT`/`SIGQUIT`.
+- `Process::step` and `StepStatus::Blocked`: a read that finds no input
+  suspends the process instead of blocking the host.
+- An in-memory file system with files, directories, symbolic and hard
+  links and `/dev` devices, loadable from tar archives (ustar, GNU, pax).
+- File descriptors that share offsets as on Linux, and about 40 file
+  system calls (`openat`, `getdents64`, `stat`/`statx`, `renameat2`,
+  `linkat`, `fcntl`, `dup3`, file-backed `mmap`…).
+- Static-pie executables; the `time`/`cycle` counters for
+  `rdtime`/`rdcycle`; guest instruction counts; `AT_HWCAP` reports F and
+  D.
+- BusyBox applets run.
+
+## [0.1.0] - 2026-12-02
+
+The first functional version: a static RV64 Linux executable runs as a
+guest process.
+
+### Added
+
+- ELF loader and the initial stack as Linux builds it (`argv`, `envp`,
+  auxiliary vector).
+- Guest memory in 4 KiB pages, with `brk` and anonymous `mmap`.
+- About 40 Linux system calls answered in place of a kernel.
+- Faults end the process with the signal Linux would send.
+- The `Host` trait: the only way to the outside world (terminal, clocks,
+  randomness).
+
+## [0.0.0] - 2026-12-02
+
+### Added
+
+- The crate name, reserved on crates.io (no functionality).
+
+[Unreleased]: https://github.com/atlanticsh/OpenCPU/commits/main/crates/opencpu-user
+[0.7.0]: https://github.com/atlanticsh/OpenCPU/tree/06795b2/crates/opencpu-user
+[0.6.0]: https://github.com/atlanticsh/OpenCPU/tree/528b2a6/crates/opencpu-user
+[0.5.0]: https://github.com/atlanticsh/OpenCPU/tree/7d02ef4/crates/opencpu-user
+[0.4.0]: https://github.com/atlanticsh/OpenCPU/tree/5824fb5/crates/opencpu-user
+[0.3.0]: https://github.com/atlanticsh/OpenCPU/tree/f2b5b80/crates/opencpu-user
+[0.2.0]: https://github.com/atlanticsh/OpenCPU/tree/3053101/crates/opencpu-user
+[0.1.0]: https://github.com/atlanticsh/OpenCPU/tree/477cd89/crates/opencpu-user
+[0.0.0]: https://crates.io/crates/opencpu-user/0.0.0

@@ -1,7 +1,7 @@
 [package]
 name = "opencpu-cli"
 description = "Command-line tool to run RISC-V Linux programs with OpenCPU."
-version.workspace = true
+version = "0.4.1"
 edition.workspace = true
 license = "AGPL-3.0-only"
 repository.workspace = true

@@ -1,0 +1,146 @@
+# Changelog
+
+All notable changes to OpenCPU as a whole are documented here: the
+project's milestones, the browser example and playground, benchmarks,
+documentation and licensing. Each crate keeps its own `CHANGELOG.md` with
+its own version history.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and the project and its crates use
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html). In 0.x, a
+version that adds features or breaks an API bumps the minor number. Crates
+are versioned independently, and a placeholder that only reserves its name
+stays at 0.0.0. Versions mark the commits where each stage was complete;
+apart from the 0.0.0 placeholders and `opencpu-decode-riscv` 0.0.1, nothing
+is published to crates.io yet.
+
+## [Unreleased]
+
+### Added
+
+- `CHANGELOG.md` for the project and for every crate, and each crate's
+  version in `Cargo.toml` set from its history.
+- A metrics panel beside the playground's terminal: instructions per
+  second with a 30-second sparkline, processes, threads, system calls per
+  second, translated blocks and guest memory, sampled every 500 ms by the
+  worker.
+
+## [0.6.1] - 2026-12-04
+
+### Fixed
+
+- The playground fits the viewport: on short screens the page was taller
+  than the window and scrolled, leaving space at the bottom.
+
+## [0.6.0] - 2026-12-04
+
+### Added
+
+- The OpenCPU playground (`examples/hello`), deployed at
+  https://atlantic.sh/opencpu/playground: BusyBox's shell boots on page
+  load from a tar image, with `neofetch`, `about` and `help`; a dock
+  switches between the shell, two C programs and an uploaded ELF.
+- Browser bindings boot a file system image (`GuestProcess.fromImage`) and
+  send `SIGWINCH` on resize.
+
+### Fixed
+
+- The example's `.gitignore` rule for the generated `opencpu/` package
+  also ignored `src/opencpu/`, so the browser example's worker, runner and
+  protocol sources were missing from the repository.
+
+## [0.5.0] - 2026-12-04
+
+### Added
+
+- Threads and `futex`; event I/O (`epoll`, `poll`, `select`, `eventfd`,
+  `timerfd`, `signalfd`) and signal timers; `socketpair`. Python's
+  `threading` and `asyncio` run.
+- `AGENTS.md`: guidance for coding agents and contributors.
+
+## [0.4.0] - 2026-12-03
+
+### Added
+
+- On-demand guest memory: areas with permissions, pages created on first
+  touch behind a software TLB, `mprotect`, `mremap`, shared mappings and
+  copy-on-write `fork`.
+- `LICENSING.md`, `CONTRIBUTING.md` (contributor license agreement) and
+  `NOTICE`.
+
+### Changed
+
+- License: the translation core is Apache-2.0, and the platform crates
+  (`opencpu-runtime`, `opencpu-user`, `opencpu-system`, `opencpu-wasm`,
+  `opencpu-cli`) are AGPL-3.0-only, also offered under a commercial
+  license. Everything was MIT before.
+- Interpreter-bound programs run 6-21% faster; the Python test went from
+  142 s to 60 s.
+
+## [0.3.0] - 2026-12-03
+
+### Added
+
+- Processes, pipes and signals in user mode: BusyBox's interactive shell
+  runs, Ctrl-C included.
+- Dynamically linked programs: Alpine's Python 3.14 runs.
+- The user-mode roadmap (`docs/roadmap.md`, in Portuguese).
+
+## [0.2.0] - 2026-12-03
+
+### Added
+
+- F, D and Zicsr: floating point in software, bit for bit with
+  qemu-riscv64; the official riscv-tests (111 tests) pass.
+- A terminal line discipline and an in-memory file system loaded from tar
+  archives in user mode; BusyBox applets run; `--image`, `--cwd` and
+  `--stats` in the CLI.
+- Benchmarks (`bench/`) against native code and qemu-riscv64.
+
+## [0.1.0] - 2026-12-02
+
+The first working version: RISC-V code runs end to end through decoder →
+lifter → IR → interpreter.
+
+### Added
+
+- RV64IMAC decoder and disassembler checked against llvm-mc, OpenCPU's IR,
+  the RV64 lifter and the reference interpreter. The official riscv-tests
+  rv64ui, rv64uc, rv64um and rv64ua pass.
+- User mode: static RV64 Linux executables run as guest processes.
+- The `opencpu run` command.
+- WebAssembly bindings and a browser example that runs a RISC-V program
+  in a Web Worker with an xterm.js terminal.
+
+## [0.0.0] - 2026-12-02
+
+### Added
+
+- The project: the Cargo workspace, the crate names reserved on crates.io,
+  the vision (`docs/visao.md`, in Portuguese) with two execution models,
+  user mode and system mode, and what a CPU requires from the IR
+  (`docs/requisitos-cpu.md`).
+
+## Crate versions
+
+| Crate | Version | License |
+|---|---|---|
+| [`opencpu-ir`](crates/opencpu-ir/CHANGELOG.md) | 0.4.0 | Apache-2.0 |
+| [`opencpu-decode-riscv`](crates/opencpu-decode-riscv/CHANGELOG.md) | 0.3.0 | Apache-2.0 |
+| [`opencpu-lift-riscv`](crates/opencpu-lift-riscv/CHANGELOG.md) | 0.5.0 | Apache-2.0 |
+| [`opencpu-interp`](crates/opencpu-interp/CHANGELOG.md) | 0.4.0 | Apache-2.0 |
+| [`opencpu-user`](crates/opencpu-user/CHANGELOG.md) | 0.7.0 | AGPL-3.0-only |
+| [`opencpu-cli`](crates/opencpu-cli/CHANGELOG.md) | 0.4.1 | AGPL-3.0-only |
+| [`opencpu-wasm`](crates/opencpu-wasm/CHANGELOG.md) | 0.4.0 | AGPL-3.0-only |
+| `opencpu`, `opencpu-opt`, `opencpu-decode-aarch64`, `opencpu-decode-x86`, `opencpu-lift-aarch64`, `opencpu-lift-x86`, `opencpu-backend-wasm`, `opencpu-backend-cranelift` | 0.0.0 (placeholders) | Apache-2.0 |
+| `opencpu-runtime`, `opencpu-system` | 0.0.0 (placeholders) | AGPL-3.0-only |
+
+[Unreleased]: https://github.com/atlanticsh/OpenCPU/compare/ef20d06...HEAD
+[0.6.1]: https://github.com/atlanticsh/OpenCPU/tree/ef20d06
+[0.6.0]: https://github.com/atlanticsh/OpenCPU/tree/b7c8d6c
+[0.5.0]: https://github.com/atlanticsh/OpenCPU/tree/528b2a6
+[0.4.0]: https://github.com/atlanticsh/OpenCPU/tree/7d02ef4
+[0.3.0]: https://github.com/atlanticsh/OpenCPU/tree/889c5e2
+[0.2.0]: https://github.com/atlanticsh/OpenCPU/tree/e1405a5
+[0.1.0]: https://github.com/atlanticsh/OpenCPU/tree/477cd89
+[0.0.0]: https://github.com/atlanticsh/OpenCPU/tree/ce8a81c

@@ -283,6 +283,7 @@ pub struct Process {
     interp: Interpreter,
     blocks_executed: u64,
     instructions_executed: u64,
+    syscalls_executed: u64,
     /// Next [`FutexWait::seq`].
     pub(crate) futex_seq: u64,
     /// `sched_yield`: end the running thread's slice.
@@ -353,6 +354,7 @@ impl Process {
             interp: Interpreter::new(),
             blocks_executed: 0,
             instructions_executed: 0,
+            syscalls_executed: 0,
             futex_seq: 0,
             yield_now: false,
         })
@@ -511,6 +513,26 @@ impl Process {
     /// short by a fault counts in full).
     pub fn instructions_executed(&self) -> u64 {
         self.instructions_executed
+    }
+
+    /// System calls made so far, by every thread (a call that waits counts
+    /// each time it is tried).
+    pub fn syscalls_executed(&self) -> u64 {
+        self.syscalls_executed
+    }
+
+    /// Memory of every process: bytes of pages in use (touched at least
+    /// once) and bytes of address space reserved. Pages that processes
+    /// share after `fork` count once per process.
+    pub fn memory_usage(&self) -> (u64, u64) {
+        std::iter::once(&self.mem)
+            .chain(self.procs.values().map(|s| &s.mem))
+            .fold((0, 0), |(used, reserved), m| {
+                (
+                    used + m.mapped_pages() as u64 * PAGE_SIZE,
+                    reserved + m.reserved_bytes(),
+                )
+            })
     }
 
     /// Distinct blocks the running process has translated (since its last
@@ -716,6 +738,7 @@ impl Process {
     }
 
     fn syscall(&mut self, host: &mut dyn Host, ecall_pc: u64) {
+        self.syscalls_executed += 1;
         let nr = self.reg(Reg::A7);
         let args = [Reg::A0, Reg::A1, Reg::A2, Reg::A3, Reg::A4, Reg::A5].map(|r| self.reg(r));
         match syscall::dispatch(self, host, nr, args) {

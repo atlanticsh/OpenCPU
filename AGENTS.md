@@ -117,6 +117,27 @@ Ask before downloading anything new, and say what, from where and how big.
   with scripts. musl and compiler-rt are linked into the test programs under
   their permissive licenses, credited in `tests/programs/README.md`.
 
+## Versions and changelogs
+
+- Every crate has a `CHANGELOG.md`, and the repository has one for the
+  project as a whole (example, benchmarks, docs, licensing, releases).
+  Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), in
+  English.
+- Every change that a user of a crate or of the project would notice gets
+  an entry under `## [Unreleased]` in the changelogs it touches, in the
+  same commit: `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`,
+  `Security`. Internal refactors and tests alone do not need one.
+- Crates are versioned independently with Semantic Versioning. While in
+  0.x, a breaking change bumps the minor version (0.1 → 0.2) and anything
+  else the patch version. A placeholder that only reserves its name stays
+  at 0.0.0.
+- A crate's `version` in `Cargo.toml` is its last released version, and
+  the `[workspace.dependencies]` entries must match it. Bump it only when
+  releasing: move the `Unreleased` entries under the new version and
+  date, update the root changelog's crate table, and tag the release
+  (`vX.Y.Z` for the project). Releasing and publishing to crates.io or npm
+  happen only when the user asks.
+
 ## Git
 
 - Commit only when asked; push only when asked. Work on `main` unless told

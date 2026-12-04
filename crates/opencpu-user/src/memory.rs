@@ -468,6 +468,11 @@ impl GuestMemory {
         self.table.len()
     }
 
+    /// Bytes of address space the areas reserve, touched or not.
+    pub fn reserved_bytes(&self) -> u64 {
+        self.areas.iter().map(|(&start, a)| a.end - start).sum()
+    }
+
     /// The areas overlapping `[start, end)`, clipped to it, as `(start,
     /// end, area)`.
     fn areas_in(&self, start: u64, end: u64) -> impl Iterator<Item = (u64, u64, &Area)> {

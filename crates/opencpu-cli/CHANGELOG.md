@@ -1,0 +1,73 @@
+# Changelog
+
+All notable changes to `opencpu-cli` (the `opencpu` command) are documented
+here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate uses
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions mark
+the commits where each stage was complete; the crate is not published to
+crates.io yet (`publish = false`).
+
+## [Unreleased]
+
+## [0.4.1] - 2026-12-04
+
+### Added
+
+- `--strace` names the event, timer and socket system calls (`epoll_*`,
+  `eventfd2`, `timerfd_*`, `signalfd4`, `pselect6`, timers,
+  `rt_sigtimedwait`, `socketpair`, `sendto`, `recvfrom`…).
+
+## [0.4.0] - 2026-12-03
+
+### Added
+
+- `--strace` names `mremap`, `msync` and `madvise`.
+
+### Changed
+
+- License: AGPL-3.0-only, also offered under a commercial license (was
+  MIT).
+
+## [0.3.1] - 2026-12-03
+
+### Added
+
+- More system call names in `--strace`, and a usage text that explains
+  `--image` and dynamically linked programs.
+
+## [0.3.0] - 2026-12-03
+
+### Added
+
+- Non-blocking terminal input, so Ctrl-C reaches a running child while the
+  shell waits for it.
+- The CLI sleeps while every guest process waits, until input arrives or a
+  guest timer is due, instead of spinning.
+
+## [0.2.0] - 2026-12-03
+
+### Added
+
+- `--image FILE.tar` fills the guest file system from a tar archive (the
+  program may then be a path inside it), and `--cwd DIR` starts in a
+  directory of it.
+- `--stats` prints the instructions and blocks run and the speed at exit.
+- On a terminal, raw mode, so the guest's line discipline handles editing
+  and Ctrl-C.
+
+## [0.1.0] - 2026-12-02
+
+The first version.
+
+### Added
+
+- `opencpu run [--strace] PROGRAM [ARGS...]`: runs a static RISC-V Linux
+  executable in user mode; `--strace` prints its system calls to stderr.
+
+[Unreleased]: https://github.com/atlanticsh/OpenCPU/commits/main/crates/opencpu-cli
+[0.4.1]: https://github.com/atlanticsh/OpenCPU/tree/528b2a6/crates/opencpu-cli
+[0.4.0]: https://github.com/atlanticsh/OpenCPU/tree/7d02ef4/crates/opencpu-cli
+[0.3.1]: https://github.com/atlanticsh/OpenCPU/tree/5824fb5/crates/opencpu-cli
+[0.3.0]: https://github.com/atlanticsh/OpenCPU/tree/f2b5b80/crates/opencpu-cli
+[0.2.0]: https://github.com/atlanticsh/OpenCPU/tree/3053101/crates/opencpu-cli
+[0.1.0]: https://github.com/atlanticsh/OpenCPU/tree/477cd89/crates/opencpu-cli
