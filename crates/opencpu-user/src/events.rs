@@ -20,7 +20,7 @@ use crate::files::tty_ready;
 use crate::host::Host;
 use crate::pipe;
 use crate::process::Process;
-use crate::signal::{self, UNBLOCKABLE};
+use crate::signal::UNBLOCKABLE;
 use crate::syscall::{BlockReason, SyscallResult, read_guest, write_or_fault};
 
 pub(crate) const POLLIN: u32 = 0x1;
@@ -845,14 +845,6 @@ pub(crate) fn signalfd4(p: &mut Process, fd: i32, mask: u64, size: u64, flags: u
     }
 }
 
-/// The `siginfo_t` (or the start of a `signalfd_siginfo`, which begins the
-/// same way) of a signal sent by `kill` from an unknown sender.
-fn siginfo(sig: u8) -> [u8; SIGNALFD_INFO_SIZE] {
-    let mut b = [0u8; SIGNALFD_INFO_SIZE];
-    b[0..4].copy_from_slice(&u32::from(sig).to_le_bytes());
-    b
-}
-
 /// Reading a signalfd: the pending signals of its mask, one
 /// `signalfd_siginfo` each.
 pub(crate) fn signalfd_read(
@@ -866,13 +858,10 @@ pub(crate) fn signalfd_read(
     }
     let mut out = Vec::new();
     while out.len() + SIGNALFD_INFO_SIZE <= max {
-        let ready = p.sig.pending & s.mask;
-        if ready == 0 {
+        let Some(info) = p.sig.next_in(s.mask).and_then(|sig| p.sig.dequeue(sig)) else {
             break;
-        }
-        let sig = ready.trailing_zeros() as u8 + 1;
-        p.sig.pending &= !signal::bit(sig);
-        out.extend_from_slice(&siginfo(sig));
+        };
+        out.extend_from_slice(&info.signalfd_record());
     }
     if out.is_empty() {
         return Err(if nonblock {
@@ -958,15 +947,12 @@ pub(crate) fn rt_sigtimedwait(
         return Err(EINVAL.into());
     }
     let set = read_mask(p, a[0])?.unwrap_or(0) & !UNBLOCKABLE;
-    let ready = p.sig.pending & set;
-    if ready != 0 {
+    if let Some(info) = p.sig.next_in(set).and_then(|sig| p.sig.dequeue(sig)) {
         done(p);
-        let sig = ready.trailing_zeros() as u8 + 1;
-        p.sig.pending &= !signal::bit(sig);
-        if a[1] != 0 && p.mem.write(a[1], &siginfo(sig)).is_err() {
+        if a[1] != 0 && p.mem.write(a[1], info.bytes()).is_err() {
             return Ok(EFAULT);
         }
-        return Ok(i64::from(sig));
+        return Ok(i64::from(info.signo()));
     }
     let timeout = if a[2] == 0 {
         None

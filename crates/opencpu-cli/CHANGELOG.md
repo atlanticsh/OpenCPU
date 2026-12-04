@@ -9,6 +9,11 @@ crates.io yet (`publish = false`).
 
 ## [Unreleased]
 
+### Added
+
+- `--strace` names `sigaltstack`, `rt_sigpending`, `rt_sigqueueinfo` and
+  `rt_tgsigqueueinfo`.
+
 ## [0.4.1] - 2026-12-04
 
 ### Added

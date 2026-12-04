@@ -19,13 +19,21 @@ qemu-riscv64. `build.sh` rebuilds them.
   contention, condition variables, semaphores, barriers, rwlocks,
   `pthread_once`, thread-local storage, timed waits, 50 threads,
   `pthread_kill`, per-thread masks, `exit`/`fork` in threaded processes.
+- `sigtest.c`: signals in depth: handlers for `SIGSEGV` (null, unmapped,
+  `PROT_NONE`, read-only and non-executable pages), `SIGILL` and
+  `SIGTRAP` with `si_addr`/`si_code`, fixing a fault and returning,
+  faults that kill when blocked or ignored, stack overflow handled on
+  `sigaltstack`, `SA_ONSTACK` and nesting, the `siginfo` of `kill`,
+  `tkill`, `sigqueue`, `SIGCHLD`, `SIGPIPE` and timers, queued real-time
+  signals through handlers, `sigtimedwait` and `signalfd`, and a
+  spinning thread preempted by `SIGURG` (how Go preempts goroutines).
 - `evtest.c`: event I/O and timers: `eventfd`, `timerfd`, `signalfd`,
   `epoll` (level, edge, one-shot, nested), `poll`, `select`, `O_NONBLOCK`,
   `socketpair`, `setitimer`, POSIX timers, `sigtimedwait`.
 
 ## Third-party code in `hello.elf`
 
-`hello.elf`, `interact.elf`, `fstest.elf`, `proctest.elf`, `memtest.elf`, `threadtest.elf` and `evtest.elf` are statically linked with:
+`hello.elf`, `interact.elf`, `fstest.elf`, `proctest.elf`, `memtest.elf`, `threadtest.elf`, `evtest.elf` and `sigtest.elf` are statically linked with:
 
 - **musl libc** 1.2.6 (Alpine package `musl-dev` 1.2.6-r3), MIT license:
   Copyright © 2005-2020 Rich Felker, et al. See

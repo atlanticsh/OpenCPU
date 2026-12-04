@@ -133,7 +133,10 @@ pub(crate) mod nr {
     pub const RT_SIGSUSPEND: u64 = 133;
     pub const RT_SIGACTION: u64 = 134;
     pub const RT_SIGPROCMASK: u64 = 135;
+    pub const RT_SIGPENDING: u64 = 136;
+    pub const RT_SIGQUEUEINFO: u64 = 138;
     pub const RT_SIGRETURN: u64 = 139;
+    pub const RT_TGSIGQUEUEINFO: u64 = 240;
     pub const TIMES: u64 = 153;
     pub const SETPGID: u64 = 154;
     pub const GETPGID: u64 = 155;
@@ -243,13 +246,21 @@ pub(crate) fn dispatch(
             Ok(m) => return p.sys_sigsuspend(u64::from_le_bytes(m.try_into().unwrap())),
             Err(e) => e,
         },
-        nr::SIGALTSTACK => write_if_nonnull(
-            p,
-            a[1],
-            &[
-                0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            ],
-        ),
+        nr::SIGALTSTACK => p.sys_sigaltstack(a[0], a[1]),
+        nr::RT_SIGPENDING => {
+            // The pending signals that are blocked (the others would have
+            // been delivered).
+            if a[1] > 8 {
+                EINVAL
+            } else {
+                let set = (p.sig.pending & p.sig.mask).to_le_bytes();
+                write_or_fault(p, a[0], &set[..a[1] as usize], 0)
+            }
+        }
+        nr::RT_SIGQUEUEINFO => p.sys_sigqueueinfo(a[0] as i32 as i64, None, a[1], a[2]),
+        nr::RT_TGSIGQUEUEINFO => {
+            p.sys_sigqueueinfo(a[0] as i32 as i64, Some(a[1] as i32 as i64), a[2], a[3])
+        }
         nr::SETPGID => p.sys_setpgid(a[0], a[1]),
         nr::GETPGID => p.sys_get_group(a[0], false),
         nr::GETSID => p.sys_get_group(a[0], true),
@@ -441,7 +452,7 @@ fn rt_sigaction(p: &mut Process, sig: u64, act: u64, old: u64) -> i64 {
             || (new.handler == 0 && signal::default_action(sig) == signal::Default::Ignore)
         {
             // Setting SIG_IGN discards a pending one.
-            p.sig.pending &= !signal::bit(sig);
+            p.sig.discard(sig);
         }
     }
     write_if_nonnull(p, old, &previous.to_bytes())

@@ -9,6 +9,30 @@ against the same program's output under qemu-riscv64.
 
 ## [Unreleased]
 
+### Added
+
+- Handlers for faults: `SIGSEGV` with the faulting address and
+  `SEGV_MAPERR`/`SEGV_ACCERR` (loads, stores, instruction fetches),
+  `SIGILL` and `SIGTRAP` at the instruction. Returning from the handler
+  retries the instruction; a blocked or ignored fault kills, as on Linux.
+  Faults are delivered before other pending signals.
+- `sigaltstack` and `SA_ONSTACK`, with `SS_AUTODISARM`: a stack overflow
+  can be handled on the alternate stack. New threads start without one,
+  `fork` keeps it and `execve` drops it.
+- The `siginfo_t` Linux fills in, for handlers, `sigtimedwait` and
+  `signalfd`: the sender of `kill` (`SI_USER`) and `tkill` (`SI_TKILL`),
+  `SIGCHLD`'s child and status, `SI_KERNEL` for the terminal and `alarm`,
+  POSIX timers' `SI_TIMER` with `sigev_value` and overruns.
+- Queued real-time signals, each with its own `siginfo`;
+  `rt_sigqueueinfo`, `rt_tgsigqueueinfo` (`sigqueue`) and
+  `rt_sigpending`.
+
+### Fixed
+
+- A blocked signal is kept pending even when its action is to ignore it,
+  so `sigwaitinfo` can take a blocked `SIGCHLD`.
+- `sigaltstack` reported a disabled stack and ignored new ones.
+
 ## [0.7.1] - 2026-12-04
 
 ### Added

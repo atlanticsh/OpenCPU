@@ -18,7 +18,7 @@ use crate::fs::{Device, Ino, NodeKind, PATH_MAX, S_IFCHR, Timespec};
 use crate::host::{Host, WOULD_BLOCK};
 use crate::pipe;
 use crate::process::{Process, UID};
-use crate::signal::SIGPIPE;
+use crate::signal::{SI_USER, SIGPIPE, SigInfo};
 use crate::syscall::{BlockReason, SyscallResult, nr, read_guest, write_or_fault};
 use crate::tty::TERMIOS_SIZE;
 
@@ -582,7 +582,7 @@ fn read_host(
                         // Ctrl-C and friends go to the foreground process
                         // group; the read waits for more input (or is
                         // interrupted, if the signal is for the reader).
-                        p.signal_group(p.tty_pgrp, signal.number() as u8);
+                        p.signal_group(p.tty_pgrp, SigInfo::kernel(signal.number() as u8));
                         return Err(SyscallResult::Block(BlockReason::HostInput));
                     }
                 }
@@ -636,7 +636,7 @@ fn write_fd(p: &mut Process, host: &mut dyn Host, fd: i32, data: &[u8], at: Opti
             match &s.tx {
                 Some(tx) => pipe_write(p, tx, data, nonblock, true),
                 None => {
-                    p.signal_self(SIGPIPE);
+                    p.signal_self(SigInfo::sender(SIGPIPE, SI_USER, p.pid));
                     EPIPE
                 }
             }
@@ -720,7 +720,7 @@ pub(crate) fn pipe_write(
     if b.readers == 0 {
         drop(b);
         if sigpipe {
-            p.signal_self(SIGPIPE);
+            p.signal_self(SigInfo::sender(SIGPIPE, SI_USER, p.pid));
         }
         return EPIPE;
     }
@@ -1387,7 +1387,7 @@ pub(crate) fn tty_ready(p: &mut Process, host: &mut dyn Host) -> Result<bool, Sy
                     host.write(1, &echo);
                 }
                 if let Some(signal) = signal {
-                    p.signal_group(p.tty_pgrp, signal.number() as u8);
+                    p.signal_group(p.tty_pgrp, SigInfo::kernel(signal.number() as u8));
                     return Ok(false);
                 }
             }
@@ -1411,7 +1411,7 @@ pub(crate) fn pump_tty(p: &mut Process, host: &mut dyn Host) {
             host.write(1, &echo);
         }
         if let Some(signal) = signal {
-            p.signal_group(p.tty_pgrp, signal.number() as u8);
+            p.signal_group(p.tty_pgrp, SigInfo::kernel(signal.number() as u8));
         }
     }
 }

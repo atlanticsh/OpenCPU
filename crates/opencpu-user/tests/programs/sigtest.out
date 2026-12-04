@@ -1,0 +1,44 @@
+write near null: sig 11 code 1 addr 16
+read null: sig 11 code 1 addr 0
+unmapped page: code 1 offset 4104
+PROT_NONE read: code 2 offset 24
+execute RW page: sig 11 code 2 offset 0
+jump to unmapped: code 1 addr 0x1000
+read-only write: code 2 offset 100, retried: 7
+illegal instruction: sig 4 code 1 at label 1
+ebreak: sig 5 code 1 at label 1
+fault with SIGSEGV blocked: killed by signal 11
+fault with SIGSEGV ignored: killed by signal 11
+fault inside the SIGSEGV handler: killed by signal 11
+fault handled: exited 3
+illegal instruction, default action: killed by signal 4
+stack overflow, no alternate stack: killed by signal 11
+stack overflow, alternate stack (exit 5 = handled there): exited 5
+altstack at start: flags 2 size 0
+too small: -1 Out of memory
+bad flags: -1 Invalid argument
+set: 0
+now: flags 0 size 65536 same 1
+SA_ONSTACK handler: on alt 1, flags 1, EPERM 1, uc_stack ok 1 flags 0, nested below 1
+handler without SA_ONSTACK: on alt 0, flags 0
+after the handlers: flags 0
+new thread's altstack flags: 2
+fork keeps the altstack: 1
+disabled: flags 2 size 0, handler on alt 0
+kill: code 0, pid ok 1, uid ok 1
+raise (tkill): code -6, pid ok 1
+sigqueue: code -1, value 42, pid ok 1
+rt_sigqueueinfo to self: 0, code -60, value 7
+SIGPIPE: write -1 Broken pipe, code 0, pid ok 1
+pending: SIGRTMIN 1, SIGUSR2 1
+delivered after unblocking: 123U
+sigtimedwait: 0/4 0/5 0/6 (Resource temporarily unavailable)
+signalfd: 2 records
+  signo SIGUSR2 code 0 pid ok 1 uid ok 1 int 0
+  signo SIGRTMIN code -1 pid ok 1 uid ok 1 int 8
+SIGCHLD: signo 17 code 1 pid ok 1 status 7
+SIGCHLD: signo 17 code 2 pid ok 1 status 15
+SIGCHLD: signo 17 code 2 pid ok 1 status 11
+POSIX timer: signo +1 code -2 value 99 overrun 0
+setitimer: signo 14 code 0x80 pid 0
+spinning thread preempted by SIGURG: 1
