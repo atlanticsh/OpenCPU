@@ -86,6 +86,8 @@ fn prepare(process: Result<Process, LoadError>) -> Result<Process, LoadError> {
     if JIT.get() {
         process.set_jit(Box::new(opencpu_user::WasmtimeJit::new().unwrap()));
         process.set_jit_threshold(1);
+        // Start over often, to exercise freeing compiled code.
+        process.set_jit_limit(300);
     }
     Ok(process)
 }

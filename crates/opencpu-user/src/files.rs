@@ -213,6 +213,8 @@ pub(crate) fn dispatch(
             },
             None => EBADF,
         }),
+        nr::FALLOCATE => Ok(fallocate(p, fd, a[1], a[2] as i64, a[3] as i64)),
+        nr::FLOCK => flock(p, fd, a[1]),
         nr::FCNTL => Ok(fcntl(p, fd, a[1], a[2])),
         nr::DUP => Ok(match p.fds.get(fd) {
             Some(d) => p.fds.alloc(d, false, 0).map_or(EMFILE, i64::from),
@@ -1082,6 +1084,82 @@ fn truncate(p: &mut Process, ino: Ino, len: u64) -> i64 {
         NodeKind::Dir { .. } => EISDIR,
         _ => EINVAL,
     }
+}
+
+/// `fallocate(fd, mode, offset, len)`: makes room for `[offset, offset +
+/// len)`. Files live in memory, so this only grows a file when it is
+/// shorter (mode 0) and does nothing with `FALLOC_FL_KEEP_SIZE`; punching
+/// holes and the other modes are `EOPNOTSUPP`, as on file systems without
+/// them. Go's linker calls it before mapping its output.
+fn fallocate(p: &mut Process, fd: i32, mode: u64, offset: i64, len: i64) -> i64 {
+    const FALLOC_FL_KEEP_SIZE: u64 = 1;
+    let Some(d) = p.fds.get(fd) else {
+        return EBADF;
+    };
+    if offset < 0 || len <= 0 {
+        return EINVAL;
+    }
+    if !d.borrow().writable() {
+        return EBADF;
+    }
+    let ino = match d.borrow().target {
+        Target::Node(ino) => ino,
+        Target::Pipe(_) => return ESPIPE,
+        _ => return ENODEV,
+    };
+    let NodeKind::File(contents) = &p.fs.node(ino).kind else {
+        return ENODEV;
+    };
+    let end = offset.saturating_add(len) as u64;
+    match mode {
+        0 if end > contents.len() as u64 => truncate(p, ino, end),
+        0 | FALLOC_FL_KEEP_SIZE => 0,
+        _ => EOPNOTSUPP,
+    }
+}
+
+/// `flock(fd, operation)`: advisory locks on a file, shared (`LOCK_SH`) or
+/// exclusive (`LOCK_EX`), held by the open file description, as on Linux:
+/// descriptors from `dup` and `fork` share it, and it goes when the last of
+/// them is closed. A lock that conflicts waits, or fails with
+/// `EWOULDBLOCK` with `LOCK_NB`.
+fn flock(p: &mut Process, fd: i32, op: u64) -> Result<i64, SyscallResult> {
+    const LOCK_SH: u64 = 1;
+    const LOCK_EX: u64 = 2;
+    const LOCK_NB: u64 = 4;
+    const LOCK_UN: u64 = 8;
+    let Some(d) = p.fds.get(fd) else {
+        return Ok(EBADF);
+    };
+    let Target::Node(ino) = d.borrow().target else {
+        // Only files are shared between processes here: other descriptors
+        // can be locked, but nothing else could contend for them.
+        return Ok(0);
+    };
+    let holders = p.flocks.entry(ino).or_default();
+    // Closed descriptions release their locks.
+    holders.retain(|(h, _)| h.strong_count() > 0);
+    let mine = |h: &std::rc::Weak<RefCell<Description>>| h.ptr_eq(&Rc::downgrade(&d));
+    let exclusive = match op & !LOCK_NB {
+        LOCK_UN => {
+            holders.retain(|(h, _)| !mine(h));
+            return Ok(0);
+        }
+        LOCK_SH => false,
+        LOCK_EX => true,
+        _ => return Ok(EINVAL),
+    };
+    let conflict = holders.iter().any(|(h, ex)| !mine(h) && (exclusive || *ex));
+    if conflict {
+        return if op & LOCK_NB != 0 {
+            Ok(EAGAIN)
+        } else {
+            Err(SyscallResult::Block(BlockReason::Retry))
+        };
+    }
+    holders.retain(|(h, _)| !mine(h));
+    holders.push((Rc::downgrade(&d), exclusive));
+    Ok(0)
 }
 
 /// `utimensat(dirfd, path, times, flags)`: a null `path` means `dirfd`

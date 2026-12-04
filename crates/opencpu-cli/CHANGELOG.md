@@ -15,8 +15,8 @@ crates.io yet (`publish = false`).
   WebAssembly and run by wasmtime. `--no-jit` interprets everything,
   `--jit-threshold N` sets how many runs make a block hot, and `--stats`
   reports compiled blocks.
-- `--strace` names `sigaltstack`, `rt_sigpending`, `rt_sigqueueinfo` and
-  `rt_tgsigqueueinfo`.
+- `--strace` names `sigaltstack`, `rt_sigpending`, `rt_sigqueueinfo`,
+  `rt_tgsigqueueinfo`, `flock`, `fallocate` and `riscv_flush_icache`.
 
 ## [0.4.1] - 2026-12-04
 

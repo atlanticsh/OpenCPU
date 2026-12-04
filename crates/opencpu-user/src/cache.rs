@@ -49,12 +49,11 @@ pub(crate) struct Entry {
     next: [Link; 2],
     /// For an indirect jump: the last target and the block found there.
     indirect: (u64, Link),
-    /// Times the interpreter ran it.
-    pub hits: u32,
-    /// Its table slot, once compiled.
+    /// Its shared block ([`Jit::shared`](crate::jit::Jit)), once it ran
+    /// interpreted with a JIT present.
+    pub shared: Option<u32>,
+    /// Its table slot, once compiled (or adopted from another process).
     pub slot: Option<u32>,
-    /// Queued for compilation, or found not compilable.
-    pub queued: bool,
 }
 
 impl Entry {
@@ -84,10 +83,6 @@ pub(crate) struct Translations {
     translated: u64,
     /// The process's JIT context (its lookup table), once it has one.
     pub ctx: Option<u32>,
-    /// Hot blocks waiting to be compiled.
-    pub hot: Vec<Link>,
-    /// The process's block count when the oldest of them was queued.
-    pub hot_since: u64,
     /// Addresses of compiled blocks dropped since the lookup table was last
     /// updated: their entries must go before compiled code runs again.
     pub dead: Vec<u64>,
@@ -115,19 +110,27 @@ impl Translations {
         (entry.generation == link.generation).then_some(entry)
     }
 
-    /// The blocks a child process starts with (`fork`): the same, but not
-    /// compiled, since compiled code belongs to the parent's context.
+    /// The blocks a child process starts with (`fork`): the same, without
+    /// the parent's context, adopting compiled code as they run.
     pub fn for_child(&self) -> Translations {
         let mut t = self.clone();
         t.ctx = None;
-        t.hot.clear();
         t.dead.clear();
         for e in t.slots.iter_mut().flatten() {
             e.slot = None;
-            e.queued = false;
-            e.hits = 0;
         }
         t
+    }
+
+    /// After the JIT started over: no context and nothing compiled or
+    /// shared.
+    pub fn forget_jit(&mut self) {
+        self.ctx = None;
+        self.dead.clear();
+        for e in self.slots.iter_mut().flatten() {
+            e.slot = None;
+            e.shared = None;
+        }
     }
 
     /// The block at `pc`, if translated.
@@ -165,9 +168,8 @@ impl Translations {
             pages,
             next: [Link::NONE; 2],
             indirect: (u64::MAX, Link::NONE),
-            hits: 0,
+            shared: None,
             slot: None,
-            queued: false,
         });
         self.translated += 1;
         Link { slot, generation }

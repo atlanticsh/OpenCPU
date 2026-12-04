@@ -25,8 +25,11 @@ and from 0.7.0 on each one is tagged `vX.Y.Z` in git.
   qemu-riscv64 (milestone 2): optional tests `tests/ruby.rs` and
   `tests/go.rs` with fetch scripts. A Go program with goroutines, timers,
   a recovered nil-pointer panic and preemption takes 11 s with the JIT
-  and 164 s interpreted. `go build` inside the guest does not finish in an
-  hour yet (roadmap P7).
+  and 164 s interpreted.
+- The JIT shares compiled code between processes running the same code
+  and frees it past 100,000 blocks (roadmap P7); with `fallocate` and
+  `flock`, `go build` inside the guest compiles and runs a program in
+  17.5 minutes (it did not finish in an hour before).
 - Speed (roadmap P2-P4): a translation cache invalidated by page, an IR
   optimizer, and a JIT that compiles hot blocks to WebAssembly, run by
   wasmtime in the CLI and by the browser in the playground. The `cpu`

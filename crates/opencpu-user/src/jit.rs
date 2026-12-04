@@ -8,14 +8,28 @@
 //! without coming back to the runtime until something needs it: a system
 //! call, a fault, a block that is not compiled, or the end of the slice.
 //!
+//! Compiled code is shared by every process. A block is known by its
+//! address and the bytes of its code, so processes that run the same
+//! program (a shell starting `cc` a hundred times, `go build` starting the
+//! compiler for every package) count runs together and compile each block
+//! once; a process adopts a compiled block the first time it interprets it.
+//! The compiled functions take the process's context as an argument, so
+//! one function serves them all.
+//!
+//! Engines free compiled code only all at once, so past [`MAX_SLOTS`]
+//! compiled blocks the JIT starts over: a fresh engine, nothing compiled,
+//! and what is still hot is compiled again.
+//!
 //! The backend documents the ABI. Here: per process, a context (the lookup
 //! table from guest addresses to compiled blocks) in the engine's state
-//! memory; table slots handed out in order and never reused; and the
-//! helpers' meaning, shared by every engine ([`load`], [`store`],
-//! [`float`]).
+//! memory; table slots handed out in order; and the helpers' meaning,
+//! shared by every engine ([`load`], [`store`], [`float`]).
+
+use std::collections::HashMap;
 
 use opencpu_backend_wasm as backend;
 use opencpu_interp::Memory;
+use opencpu_ir::Block;
 
 use crate::memory::GuestMemory;
 
@@ -27,6 +41,8 @@ pub(crate) const BATCH: usize = 64;
 /// Interpreted blocks after which queued blocks are compiled even if the
 /// batch is not full, so that a small program's few hot loops do not wait.
 pub(crate) const BATCH_WAIT: u64 = 100_000;
+/// Compiled blocks after which the JIT starts over to free their code.
+pub(crate) const MAX_SLOTS: u32 = 100_000;
 
 /// What runs compiled blocks: instantiates modules and calls their
 /// functions, with the backend's imports (see [`opencpu_backend_wasm`]).
@@ -49,6 +65,10 @@ pub trait JitEngine {
 
     /// Reads the state memory at `offset` into `buf`.
     fn read_state(&mut self, offset: u32, buf: &mut [u8]);
+
+    /// Drops every compiled module and context: what was compiled is gone,
+    /// and slots and contexts start over. The memory goes back to the host.
+    fn reset(&mut self);
 
     /// Calls the block in `slot` with context `ctx` and returns the
     /// [`ExitCode`](opencpu_backend_wasm::ExitCode) number. The helpers
@@ -90,13 +110,95 @@ pub fn float(op: i32, fmt: i32, a: i64, b: i64, c: i64, rm: i32) -> (i64, i32) {
     (r as u64 as i64, (r >> 64) as i32)
 }
 
-/// The JIT of a [`Process`](crate::Process): the engine and the table
-/// slots handed out so far.
+/// The JIT of a [`Process`](crate::Process) and every process it starts.
 pub(crate) struct Jit {
     pub engine: Box<dyn JitEngine>,
+    /// The next free table slot: also the number of blocks compiled since
+    /// the last reset.
     pub next_slot: u32,
+    /// Blocks compiled in total, across resets.
+    pub compiled: u64,
     /// Runs after which a block is compiled ([`HOT`] by default).
     pub hot: u32,
+    /// Compiled blocks after which the JIT starts over ([`MAX_SLOTS`] by
+    /// default).
+    pub max_slots: u32,
+    /// Shared blocks by address and code bytes.
+    ids: HashMap<(u64, Box<[u8]>), u32>,
+    pub shared: Vec<Shared>,
+    /// Shared blocks waiting to be compiled.
+    pub queue: Vec<u32>,
+    /// The block count when the oldest of them was queued.
+    pub queue_since: u64,
+}
+
+/// A block as every process sees it: its runs in all processes, and its
+/// compiled code.
+#[derive(Debug, Default)]
+pub(crate) struct Shared {
+    pub hits: u32,
+    /// Queued for compilation, or found not compilable.
+    pub queued: bool,
+    pub slot: Option<u32>,
+    /// The block to compile, while queued.
+    pub block: Option<Block>,
+}
+
+impl Jit {
+    pub fn new(engine: Box<dyn JitEngine>) -> Jit {
+        Jit {
+            engine,
+            next_slot: 0,
+            compiled: 0,
+            hot: HOT,
+            max_slots: MAX_SLOTS,
+            ids: HashMap::new(),
+            shared: Vec::new(),
+            queue: Vec::new(),
+            queue_since: 0,
+        }
+    }
+
+    /// The shared block at `pc` with this code, created if new. `code` is
+    /// `None` when the code could not be read: the block is then not
+    /// shared with anything.
+    pub fn intern(&mut self, pc: u64, code: Option<Box<[u8]>>) -> u32 {
+        let new = self.shared.len() as u32;
+        let Some(code) = code else {
+            self.shared.push(Shared::default());
+            return new;
+        };
+        *self.ids.entry((pc, code)).or_insert_with(|| {
+            self.shared.push(Shared::default());
+            new
+        })
+    }
+
+    /// Starts over: no compiled code, no shared blocks. Every process must
+    /// forget its compiled blocks and context too
+    /// ([`Translations::forget_jit`](crate::cache::Translations::forget_jit)).
+    pub fn reset(&mut self) {
+        self.engine.reset();
+        self.next_slot = 0;
+        self.ids.clear();
+        self.shared.clear();
+        self.queue.clear();
+    }
+}
+
+/// The bytes of a block's code, to tell blocks apart across processes.
+pub(crate) fn code_bytes(mem: &GuestMemory, block: &Block) -> Option<Box<[u8]>> {
+    let end = block
+        .insts
+        .last()
+        .map_or(block.start, |i| i.addr + u64::from(i.len));
+    let mut bytes = Vec::with_capacity((end - block.start) as usize + 1);
+    let mut a = block.start;
+    while a < end {
+        bytes.extend_from_slice(&mem.fetch_u16(a)?.to_le_bytes());
+        a += 2;
+    }
+    Some(bytes.into_boxed_slice())
 }
 
 /// Writes the lookup entry for the block at `pc` in `slot`.

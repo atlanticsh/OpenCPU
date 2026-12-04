@@ -90,6 +90,8 @@ pub(crate) mod nr {
     pub const FSTATFS: u64 = 44;
     pub const TRUNCATE: u64 = 45;
     pub const FTRUNCATE: u64 = 46;
+    pub const FALLOCATE: u64 = 47;
+    pub const FLOCK: u64 = 32;
     pub const FACCESSAT: u64 = 48;
     pub const CHDIR: u64 = 49;
     pub const FCHDIR: u64 = 50;
