@@ -164,7 +164,7 @@ function Playground() {
     selection.kind === 'builtin' && selection.name === name
 
   return (
-    <main className="relative flex min-h-dvh flex-col overflow-hidden bg-black text-[#f7f6f7]">
+    <main className="relative flex h-dvh min-h-[36rem] flex-col overflow-hidden bg-black text-[#f7f6f7]">
       <div aria-hidden className="dots pointer-events-none absolute inset-0" />
       <div
         aria-hidden
@@ -204,12 +204,12 @@ function Playground() {
         </a>
       </header>
 
-      <section className="relative z-10 flex flex-1 flex-col items-center px-3 pt-2 pb-32 sm:px-6 sm:pt-6">
+      <section className="relative z-10 flex min-h-0 flex-1 flex-col items-center justify-center px-3 pt-2 pb-28 sm:px-6 sm:pt-4">
         <div
           className={
             expanded
               ? 'fixed inset-x-2 top-2 bottom-24 z-40 flex flex-col sm:inset-x-4 sm:top-4'
-              : 'flex h-[clamp(22rem,calc(100dvh-15rem),46rem)] w-full max-w-5xl flex-col'
+              : 'flex max-h-[46rem] min-h-[20rem] w-full max-w-5xl flex-1 flex-col'
           }
         >
           <div className="flex h-full flex-col overflow-hidden rounded-2xl border border-line bg-surface/85 shadow-[0_40px_120px_-30px_rgba(0,0,0,0.9)] ring-1 ring-white/[0.03] backdrop-blur-xl">
@@ -252,7 +252,7 @@ function Playground() {
           </div>
         </div>
 
-        <footer className="mt-6 max-w-3xl text-center text-xs leading-relaxed text-muted">
+        <footer className="mt-4 max-w-3xl shrink-0 text-center text-xs leading-relaxed text-muted">
           OpenCPU is free software:{' '}
           <a className="underline hover:text-[#f7f6f7]" href={REPOSITORY}>
             source code
