@@ -8,6 +8,8 @@ published to crates.io or npm yet (`publish = false`).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-04
+
 ### Added
 
 - Getters for metrics: `instructions_executed`, `syscalls_executed`,
@@ -58,7 +60,8 @@ The first version: JavaScript bindings (`wasm-bindgen`) for user mode.
 - `step(maxBlocks)`, so a Web Worker can run the guest in slices.
 - `exit_status`, `exit_description` and `blocks_executed`.
 
-[Unreleased]: https://github.com/atlanticsh/OpenCPU/commits/main/crates/opencpu-wasm
+[Unreleased]: https://github.com/atlanticsh/OpenCPU/compare/v0.7.0...HEAD
+[0.4.1]: https://github.com/atlanticsh/OpenCPU/tree/v0.7.0/crates/opencpu-wasm
 [0.4.0]: https://github.com/atlanticsh/OpenCPU/tree/06795b2/crates/opencpu-wasm
 [0.3.0]: https://github.com/atlanticsh/OpenCPU/tree/f2b5b80/crates/opencpu-wasm
 [0.2.0]: https://github.com/atlanticsh/OpenCPU/tree/3053101/crates/opencpu-wasm

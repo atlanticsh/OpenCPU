@@ -1,7 +1,7 @@
 [package]
 name = "opencpu-user"
 description = "OpenCPU user-mode platform: ELF loader, Linux syscall layer and process snapshots."
-version = "0.7.0"
+version = "0.7.1"
 edition.workspace = true
 license = "AGPL-3.0-only"
 repository.workspace = true

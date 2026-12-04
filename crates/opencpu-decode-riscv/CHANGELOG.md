@@ -3,8 +3,8 @@
 All notable changes to `opencpu-decode-riscv` are documented here. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 the crate uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
-Versions after 0.0.1 mark the commits where each stage was complete; they
-are not published to crates.io yet.
+Versions after 0.0.1 mark the commits where each stage was complete; 0.3.0
+is the first of them published to crates.io.
 
 ## [Unreleased]
 

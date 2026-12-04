@@ -10,14 +10,18 @@ and the project and its crates use
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). In 0.x, a
 version that adds features or breaks an API bumps the minor number. Crates
 are versioned independently, and a placeholder that only reserves its name
-stays at 0.0.0. Versions mark the commits where each stage was complete;
-apart from the 0.0.0 placeholders and `opencpu-decode-riscv` 0.0.1, nothing
-is published to crates.io yet.
+stays at 0.0.0. Versions mark the commits where each stage was complete,
+and from 0.7.0 on each one is tagged `vX.Y.Z` in git.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-04
+
 ### Added
 
+- The first releases on crates.io: `opencpu-ir` 0.4.0,
+  `opencpu-decode-riscv` 0.3.0, `opencpu-lift-riscv` 0.5.0,
+  `opencpu-interp` 0.4.0 and `opencpu-user` 0.7.1.
 - `CHANGELOG.md` for the project and for every crate, and each crate's
   version in `Cargo.toml` set from its history.
 - A metrics panel beside the playground's terminal: instructions per
@@ -129,13 +133,14 @@ lifter → IR → interpreter.
 | [`opencpu-decode-riscv`](crates/opencpu-decode-riscv/CHANGELOG.md) | 0.3.0 | Apache-2.0 |
 | [`opencpu-lift-riscv`](crates/opencpu-lift-riscv/CHANGELOG.md) | 0.5.0 | Apache-2.0 |
 | [`opencpu-interp`](crates/opencpu-interp/CHANGELOG.md) | 0.4.0 | Apache-2.0 |
-| [`opencpu-user`](crates/opencpu-user/CHANGELOG.md) | 0.7.0 | AGPL-3.0-only |
+| [`opencpu-user`](crates/opencpu-user/CHANGELOG.md) | 0.7.1 | AGPL-3.0-only |
 | [`opencpu-cli`](crates/opencpu-cli/CHANGELOG.md) | 0.4.1 | AGPL-3.0-only |
-| [`opencpu-wasm`](crates/opencpu-wasm/CHANGELOG.md) | 0.4.0 | AGPL-3.0-only |
+| [`opencpu-wasm`](crates/opencpu-wasm/CHANGELOG.md) | 0.4.1 | AGPL-3.0-only |
 | `opencpu`, `opencpu-opt`, `opencpu-decode-aarch64`, `opencpu-decode-x86`, `opencpu-lift-aarch64`, `opencpu-lift-x86`, `opencpu-backend-wasm`, `opencpu-backend-cranelift` | 0.0.0 (placeholders) | Apache-2.0 |
 | `opencpu-runtime`, `opencpu-system` | 0.0.0 (placeholders) | AGPL-3.0-only |
 
-[Unreleased]: https://github.com/atlanticsh/OpenCPU/compare/ef20d06...HEAD
+[Unreleased]: https://github.com/atlanticsh/OpenCPU/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/atlanticsh/OpenCPU/tree/v0.7.0
 [0.6.1]: https://github.com/atlanticsh/OpenCPU/tree/ef20d06
 [0.6.0]: https://github.com/atlanticsh/OpenCPU/tree/b7c8d6c
 [0.5.0]: https://github.com/atlanticsh/OpenCPU/tree/528b2a6
