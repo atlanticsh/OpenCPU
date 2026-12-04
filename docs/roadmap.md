@@ -23,7 +23,7 @@ com a de um Linux de verdade (qemu-riscv64), como já fazemos.
 | Memória | Áreas (VMAs) com permissões e páginas criadas no primeiro acesso, `mprotect`, `mremap`, `MAP_SHARED` com escrita no arquivo, `madvise`, `/proc/self/maps`, copy-on-write no `fork`, TLB de software |
 | Arquivos | Sistema de arquivos em memória (tar), pipes, `ppoll`, `/dev`, `/proc` mínimo, terminal com disciplina de linha |
 | E/S por eventos | `epoll` (level, edge, one-shot), `poll`/`select`, `eventfd`, `timerfd`, `signalfd`, `sigtimedwait`, `setitimer` e timers POSIX, `O_NONBLOCK` em tudo; `socketpair` (o começo do U7) |
-| Programas reais | BusyBox (applets e `sh` interativo), C com musl e pthreads, **Python 3.14 do Alpine** (sqlite, zlib, ctypes, subprocess, `threading`, `asyncio`), **Ruby 4.0** (threads, fibers, JSON, YAML, OpenSSL) e **Go 1.27** (`go`, `gofmt`, `go doc` e programas com goroutines, timers, `panic` de ponteiro nulo e preempção). `go build` dentro do guest ainda não termina em 1 h (ver P7) |
+| Programas reais | BusyBox (applets e `sh` interativo), C com musl e pthreads, **Python 3.14 do Alpine** (sqlite, zlib, ctypes, subprocess, `threading`, `asyncio`), **Ruby 4.0** (threads, fibers, JSON, YAML, OpenSSL) e **Go 1.27** (`go`, `gofmt`, `go doc` e programas com goroutines, timers, `panic` de ponteiro nulo e preempção). `go build` compila e roda o programa dentro do guest em 17,5 min |
 | Navegador | Wasm + Web Worker + terminal React: o shell do BusyBox com sistema de arquivos vindo de imagem tar (`vi`, pipes, Ctrl-C, redimensionamento) e programas C interativos |
 
 Falta para "completo", em uma frase: **rede,
@@ -84,7 +84,7 @@ Sem isso o produto não é viável: Python leva ~8 s só para abrir.
 | P4 | ✅ **JIT para Wasm** (`opencpu-backend-wasm`): blocos executados 50 vezes são compilados em lotes, um módulo por lote, com registradores em locais e tail calls entre blocos. **Medido:** `cpu` 53→4,4 s (2,8× do qemu), `sha256sum` 152×→7× do qemu, `fp` 9× do qemu; no navegador `cpu` roda em 6,4 s. Próximos: TLB inline no código gerado, regiões maiores (traces) | 10-30×: meta de ficar a 2-5× do qemu | G |
 | P5 | Cranelift para o CLI nativo | Paridade com qemu fora do navegador | M |
 | P6 | Snapshot e restauração (fase 3): `Process` serializável, memória copy-on-write a partir da imagem | Python pronto em milissegundos, sem pagar os 100 M instruções de inicialização | M |
-| P7 | JIT entre processos: código compilado compartilhado por executável (hoje cada processo recompila tudo) e módulos liberados quando seus blocos morrem (hoje ficam até o fim). **Medido:** `go build` de um hello world, que roda um `compile` por pacote, não termina em 1 h e passa de 2 GB; no qemu leva 1,5 min (5,4 min de CPU em paralelo) | Ferramentas de build (`go build`, `make`, `gcc`), shells que rodam muitos programas | M |
+| P7 | ✅ JIT entre processos: blocos identificados por endereço e bytes do código, contagem de execuções e código compilado compartilhados por todos os processos; acima de 100 mil blocos compilados o JIT recomeça e libera a memória. Com `fallocate` e `flock`, o `go build` completa. **Medido:** `go build` de um programa com goroutines **17,5 min** (antes não terminava em 1 h e passava de 2 GB; 1,3 GB agora; qemu: 1,5 min com 12 núcleos, 5,4 min de CPU); 20 execuções de `gofmt` 3,8 s → 2,0 s | Ferramentas de build (`go build`, `make`, `gcc`), shells que rodam muitos programas | M |
 
 ### B — Navegador
 

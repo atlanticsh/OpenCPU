@@ -15,6 +15,13 @@ against the same program's output under qemu-riscv64.
   (`opencpu-backend-wasm`) and run by a `JitEngine` (`Process::set_jit`,
   `set_jit_threshold`, `blocks_compiled`); `WasmtimeJit` with the
   `wasmtime` feature. The `cpu` benchmark runs 13× faster (53 s to 4.1 s).
+- Compiled code is shared by every process: blocks are known by address
+  and code bytes, runs are counted across processes, and a process adopts
+  a block another one compiled. Past 100,000 compiled blocks the JIT
+  starts over to free their code (`Process::set_jit_limit`).
+- `fallocate` (grows a file; other modes `EOPNOTSUPP`) and `flock`
+  (shared and exclusive locks held by the open file description, waiting
+  or `EWOULDBLOCK`), which Go's linker and build cache need.
 - Blocks are optimized (`opencpu-opt`) before they run.
 - The translation cache is indexed by page and links blocks to their
   successors: `munmap`, `mprotect` and `mremap` drop only the blocks of the

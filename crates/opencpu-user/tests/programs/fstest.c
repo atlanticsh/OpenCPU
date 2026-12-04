@@ -2,13 +2,16 @@
 // qemu-riscv64): run in an empty working directory, it creates, reads,
 // links, renames and removes files and directories, printing results that
 // do not depend on the machine (no inode numbers, no current times).
+#define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define CHECK(expr) report(#expr, (long)(expr))
@@ -195,5 +198,50 @@ int main(void) {
     CHECK(rmdir("d/sub"));
     CHECK(rmdir("d"));
     show_stat("d", 1);
+
+    // fallocate: grows a file (mode 0), or leaves its size (KEEP_SIZE).
+    fd = open("big", O_CREAT | O_RDWR, 0644);
+    printf("fallocate: %d", fallocate(fd, 0, 0, 10000));
+    fstat(fd, &st);
+    printf(" size %lld", (long long)st.st_size);
+    printf(", keep size %d", fallocate(fd, FALLOC_FL_KEEP_SIZE, 0, 50000));
+    fstat(fd, &st);
+    printf(" size %lld", (long long)st.st_size);
+    printf(", bad length %d %s\n", fallocate(fd, 0, 0, 0), strerror(errno));
+    close(fd);
+
+    // flock: locks belong to the open file description.
+    int a = open("big", O_RDONLY), b = open("big", O_RDONLY);
+    int a2 = dup(a);
+    printf("flock ex: %d", flock(a, LOCK_EX));
+    printf(", other ex nb: %d %s", flock(b, LOCK_EX | LOCK_NB), strerror(errno));
+    printf(", other sh nb: %d", flock(b, LOCK_SH | LOCK_NB));
+    printf(", dup ex: %d\n", flock(a2, LOCK_EX | LOCK_NB));
+    close(a);
+    printf("after closing one of two: other nb %d", flock(b, LOCK_EX | LOCK_NB));
+    close(a2);
+    printf(", after the last: %d\n", flock(b, LOCK_EX | LOCK_NB));
+    flock(b, LOCK_UN);
+    // Shared locks coexist; a child waits for an exclusive one.
+    int c = open("big", O_RDONLY);
+    printf("two shared: %d %d\n", flock(b, LOCK_SH), flock(c, LOCK_SH | LOCK_NB));
+    flock(c, LOCK_UN);
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int d = open("big", O_RDONLY);
+        int nb = flock(d, LOCK_EX | LOCK_NB);
+        int blocking = flock(d, LOCK_EX);
+        printf("child: nb %d, then waited and got it: %d\n", nb, blocking);
+        fflush(stdout);
+        _exit(0);
+    }
+    usleep(100000);
+    flock(b, LOCK_UN);
+    int status;
+    waitpid(pid, &status, 0);
+    close(b);
+    close(c);
+    CHECK(unlink("big"));
     return 0;
 }

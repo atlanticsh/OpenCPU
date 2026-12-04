@@ -23,7 +23,10 @@ terminal widget.
   Compiled blocks jump to each other inside Wasm and return to the runtime
   only for system calls, faults, uncompiled code or the end of a slice.
   The `JitEngine` trait runs them: `WasmtimeJit` (feature `wasmtime`) on
-  native hosts, the browser's own engine in `opencpu-wasm`.
+  native hosts, the browser's own engine in `opencpu-wasm`. Compiled code
+  is shared by every process running the same code (a shell starting a
+  compiler a hundred times compiles it once), and past 100,000 compiled
+  blocks the JIT starts over, which frees their memory.
 - Guest memory: areas (VMAs) with permissions, where each 4 KiB page gets
   memory on first touch (zeroed or from the mapped file), so reserving
   gigabytes costs nothing. `brk`, `mmap` (anonymous and file, private and
@@ -48,7 +51,8 @@ terminal widget.
   (`dup`, `fcntl`), and the file calls: `openat`, `read`/`write` and their
   `p`/`v` variants, `lseek`, `getdents64`, `stat`/`statx`, `mkdirat`,
   `unlinkat`, `renameat2`, `linkat`, `symlinkat`, `readlinkat`, `chdir`,
-  `getcwd`, `fchmodat`, `utimensat`, `ftruncate`, file-backed `mmap`…
+  `getcwd`, `fchmodat`, `utimensat`, `ftruncate`, `fallocate`, `flock`,
+  file-backed `mmap`…
 - Processes: `fork`/`vfork` (`clone`), `execve` (ELF executables and `#!`
   scripts), `exit`, `wait4`, `kill`, process groups and sessions, with the
   terminal's foreground group getting Ctrl-C. A round-robin scheduler runs

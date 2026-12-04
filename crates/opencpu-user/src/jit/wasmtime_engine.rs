@@ -35,58 +35,10 @@ const PAGE: u64 = 65536;
 
 impl WasmtimeJit {
     pub fn new() -> Result<WasmtimeJit, String> {
-        let err = |e: wasmtime::Error| e.to_string();
         let mut config = Config::new();
         config.wasm_tail_call(true);
-        let engine = Engine::new(&config).map_err(err)?;
-        let mut store = Store::new(
-            &engine,
-            Host {
-                mem: GuestMemory::new(),
-                faulted: false,
-                flags: 0,
-            },
-        );
-        let pages = u64::from(backend::STATE_SIZE).div_ceil(PAGE) as u32;
-        let state =
-            Memory::new(&mut store, MemoryType::new(pages, None).map_err(err)?).map_err(err)?;
-        let table = Table::new(
-            &mut store,
-            TableType::new(RefType::FUNCREF, 0, None).map_err(err)?,
-            Ref::Func(None),
-        )
-        .map_err(err)?;
-        let mut linker = Linker::new(&engine);
-        linker.define(&store, "env", "state", state).map_err(err)?;
-        linker.define(&store, "env", "table", table).map_err(err)?;
-        let load = Func::wrap(&mut store, |mut c: Caller<Host>, addr: i64, size: i32| {
-            let h = c.data_mut();
-            let (v, faulted) = super::load(&mut h.mem, addr, size);
-            h.faulted = faulted;
-            v
-        });
-        let faulted = Func::wrap(&mut store, |c: Caller<Host>| i32::from(c.data().faulted));
-        let store_fn = Func::wrap(
-            &mut store,
-            |mut c: Caller<Host>, addr: i64, size: i32, value: i64| {
-                super::store(&mut c.data_mut().mem, addr, size, value)
-            },
-        );
-        let float = Func::wrap(
-            &mut store,
-            |mut c: Caller<Host>, op: i32, fmt: i32, a: i64, b: i64, cc: i64, rm: i32| {
-                let (v, flags) = super::float(op, fmt, a, b, cc, rm);
-                c.data_mut().flags = flags;
-                v
-            },
-        );
-        let flags = Func::wrap(&mut store, |c: Caller<Host>| c.data().flags);
-        for (h, f) in backend::Helper::ALL
-            .iter()
-            .zip([load, faulted, store_fn, float, flags])
-        {
-            linker.define(&store, "env", h.name(), f).map_err(err)?;
-        }
+        let engine = Engine::new(&config).map_err(|e| e.to_string())?;
+        let (store, linker, state, table) = instance_parts(&engine)?;
         Ok(WasmtimeJit {
             engine,
             store,
@@ -98,6 +50,60 @@ impl WasmtimeJit {
             free_contexts: Vec::new(),
         })
     }
+}
+
+/// A store with the state memory, the table and the helpers, and a linker
+/// that gives them to modules.
+fn instance_parts(engine: &Engine) -> Result<(Store<Host>, Linker<Host>, Memory, Table), String> {
+    let err = |e: wasmtime::Error| e.to_string();
+    let mut store = Store::new(
+        engine,
+        Host {
+            mem: GuestMemory::new(),
+            faulted: false,
+            flags: 0,
+        },
+    );
+    let pages = u64::from(backend::STATE_SIZE).div_ceil(PAGE) as u32;
+    let state = Memory::new(&mut store, MemoryType::new(pages, None).map_err(err)?).map_err(err)?;
+    let table = Table::new(
+        &mut store,
+        TableType::new(RefType::FUNCREF, 0, None).map_err(err)?,
+        Ref::Func(None),
+    )
+    .map_err(err)?;
+    let mut linker = Linker::new(engine);
+    linker.define(&store, "env", "state", state).map_err(err)?;
+    linker.define(&store, "env", "table", table).map_err(err)?;
+    let load = Func::wrap(&mut store, |mut c: Caller<Host>, addr: i64, size: i32| {
+        let h = c.data_mut();
+        let (v, faulted) = super::load(&mut h.mem, addr, size);
+        h.faulted = faulted;
+        v
+    });
+    let faulted = Func::wrap(&mut store, |c: Caller<Host>| i32::from(c.data().faulted));
+    let store_fn = Func::wrap(
+        &mut store,
+        |mut c: Caller<Host>, addr: i64, size: i32, value: i64| {
+            super::store(&mut c.data_mut().mem, addr, size, value)
+        },
+    );
+    let float = Func::wrap(
+        &mut store,
+        |mut c: Caller<Host>, op: i32, fmt: i32, a: i64, b: i64, cc: i64, rm: i32| {
+            let (v, flags) = super::float(op, fmt, a, b, cc, rm);
+            c.data_mut().flags = flags;
+            v
+        },
+    );
+    let flags = Func::wrap(&mut store, |c: Caller<Host>| c.data().flags);
+    for (h, f) in backend::Helper::ALL
+        .iter()
+        .zip([load, faulted, store_fn, float, flags])
+    {
+        linker.define(&store, "env", h.name(), f).map_err(err)?;
+    }
+    Ok((store, linker, state, table))
 }
 
 impl JitEngine for WasmtimeJit {
@@ -136,6 +142,19 @@ impl JitEngine for WasmtimeJit {
 
     fn free_context(&mut self, ctx: u32) {
         self.free_contexts.push(ctx);
+    }
+
+    fn reset(&mut self) {
+        // Dropping the store frees every instance and its code.
+        let (store, linker, state, table) =
+            instance_parts(&self.engine).expect("a store like the first one");
+        self.store = store;
+        self.linker = linker;
+        self.state = state;
+        self.table = table;
+        self.funcs.clear();
+        self.next_context = backend::STATE_SIZE;
+        self.free_contexts.clear();
     }
 
     fn write_state(&mut self, offset: u32, data: &[u8]) {

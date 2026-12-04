@@ -82,6 +82,7 @@ pub fn ocpu_jit_float_flags() -> i32 {
 /// The browser engine.
 pub(crate) struct BrowserJit {
     jit: Jit,
+    exports: JsValue,
     next_context: u32,
     free_contexts: Vec<u32>,
 }
@@ -93,8 +94,10 @@ impl BrowserJit {
         if !Jit::supported() {
             return None;
         }
+        let exports = wasm_bindgen::exports();
         Some(BrowserJit {
-            jit: Jit::new(wasm_bindgen::exports(), backend::STATE_SIZE),
+            jit: Jit::new(exports.clone(), backend::STATE_SIZE),
+            exports,
             next_context: backend::STATE_SIZE,
             free_contexts: Vec::new(),
         })
@@ -121,6 +124,13 @@ impl JitEngine for BrowserJit {
 
     fn free_context(&mut self, ctx: u32) {
         self.free_contexts.push(ctx);
+    }
+
+    fn reset(&mut self) {
+        // The old memory, table and instances become garbage.
+        self.jit = Jit::new(self.exports.clone(), backend::STATE_SIZE);
+        self.next_context = backend::STATE_SIZE;
+        self.free_contexts.clear();
     }
 
     fn write_state(&mut self, offset: u32, data: &[u8]) {

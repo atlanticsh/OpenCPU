@@ -8,6 +8,10 @@ qemu-riscv64. `build.sh` rebuilds them.
 - `illegal.s`: an unsupported instruction, which must end in `SIGILL`.
 - `hello.c`: C with musl's stdio, `malloc`, string functions and 64-bit
   arithmetic.
+- `fstest.c`: the file system, in an empty directory: create, append,
+  seek, `pread`, `dup`, links, rename, unlink of an open file,
+  directories, `/dev` files, `fallocate`, and `flock` between descriptors
+  and processes.
 - `proctest.c`: processes, pipes and signals: `fork`, `vfork` + `execve`
   (of itself), `wait`, `dup2`, `SIGPIPE`, handlers, masks, `sigsuspend`,
   `EINTR`, `SIGCHLD`, process groups.

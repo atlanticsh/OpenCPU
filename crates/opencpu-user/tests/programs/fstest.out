@@ -89,3 +89,9 @@ unlink("d/notes") = 0
 rmdir("d/sub") = 0
 rmdir("d") = 0
 stat d: errno 2
+fallocate: 0 size 10000, keep size 0 size 10000, bad length -1 Invalid argument
+flock ex: 0, other ex nb: -1 Resource temporarily unavailable, other sh nb: -1, dup ex: 0
+after closing one of two: other nb -1, after the last: 0
+two shared: 0 0
+child: nb -1, then waited and got it: 0
+unlink("big") = 0

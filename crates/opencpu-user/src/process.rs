@@ -57,6 +57,16 @@ const SLICE: u64 = 2000;
 /// A process id.
 pub type Pid = u32;
 
+/// `flock` locks by file: the open file descriptions holding one, and
+/// whether exclusively.
+pub(crate) type Flocks = std::collections::HashMap<
+    Ino,
+    Vec<(
+        std::rc::Weak<std::cell::RefCell<crate::fd::Description>>,
+        bool,
+    )>,
+>;
+
 /// A Linux signal that ended a process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signal {
@@ -274,6 +284,9 @@ pub struct Process {
     /// The terminal's foreground process group: it gets Ctrl-C.
     pub(crate) tty_pgrp: Pid,
     pub(crate) fs: Fs,
+    /// `flock` locks, by file: the open file descriptions holding them and
+    /// whether exclusively.
+    pub(crate) flocks: Flocks,
     /// The other threads, by thread id.
     threads: BTreeMap<Pid, Thread>,
     /// The other processes (zombies included), by process id.
@@ -351,6 +364,7 @@ impl Process {
             tty: Tty::default(),
             tty_pgrp: pid,
             fs,
+            flocks: Default::default(),
             threads: BTreeMap::new(),
             procs: BTreeMap::new(),
             next_pid: pid + 1,
@@ -546,11 +560,7 @@ impl Process {
     /// [`JitEngine`]): blocks are compiled once they have run a few
     /// times, in every process.
     pub fn set_jit(&mut self, engine: Box<dyn JitEngine>) {
-        self.jit = Some(Jit {
-            engine,
-            next_slot: 0,
-            hot: jit::HOT,
-        });
+        self.jit = Some(Jit::new(engine));
     }
 
     /// Compiles blocks after `runs` runs instead of the default (1 compiles
@@ -561,9 +571,19 @@ impl Process {
         }
     }
 
-    /// Blocks compiled to WebAssembly so far, in every process.
+    /// Starts the JIT over (freeing all compiled code) once `blocks` blocks
+    /// are compiled, instead of the default 100,000. Tests use small limits
+    /// to exercise it.
+    pub fn set_jit_limit(&mut self, blocks: u32) {
+        if let Some(jit) = &mut self.jit {
+            jit.max_slots = blocks.max(1);
+        }
+    }
+
+    /// Blocks compiled to WebAssembly so far, for every process (a block
+    /// shared by several processes counts once).
     pub fn blocks_compiled(&self) -> u64 {
-        self.jit.as_ref().map_or(0, |j| u64::from(j.next_slot))
+        self.jit.as_ref().map_or(0, |j| j.compiled)
     }
 
     /// Blocks the running process has translated so far, including those
@@ -785,35 +805,54 @@ impl Process {
         Ok(1)
     }
 
-    /// Counts a run of an interpreted block, queueing it for compilation
-    /// when it gets hot.
+    /// Counts a run of an interpreted block, in every process running the
+    /// same code: a block already compiled for another process is adopted,
+    /// and one that got hot is queued for compilation.
     fn count_hit(&mut self, link: Link) {
+        let Some(jit) = self.jit.as_mut() else {
+            return;
+        };
         let Some(e) = self.cache.follow_mut(link) else {
             return;
         };
-        e.hits = e.hits.saturating_add(1);
-        let hot = self.jit.as_ref().map_or(jit::HOT, |j| j.hot);
-        if e.hits < hot || e.queued {
+        let id = *e
+            .shared
+            .get_or_insert_with(|| jit.intern(e.block.start, jit::code_bytes(&self.mem, &e.block)));
+        let s = &mut jit.shared[id as usize];
+        if let Some(slot) = s.slot {
+            e.slot = Some(slot);
+            let pc = e.block.start;
+            if let Some(ctx) = self.jit_context() {
+                let engine = self.jit.as_mut().expect("checked above").engine.as_mut();
+                jit::set_entry(engine, ctx, pc, slot);
+            }
             return;
         }
-        e.queued = true;
+        s.hits = s.hits.saturating_add(1);
+        if s.hits < jit.hot || s.queued {
+            return;
+        }
+        s.queued = true;
         if opencpu_backend_wasm::supported(&e.block) {
-            if self.cache.hot.is_empty() {
-                self.cache.hot_since = self.blocks_executed;
+            s.block = Some(e.block.clone());
+            if jit.queue.is_empty() {
+                jit.queue_since = self.blocks_executed;
             }
-            self.cache.hot.push(link);
+            jit.queue.push(id);
             self.compile_if_due();
         }
     }
 
-    /// Compiles the queued hot blocks if the batch is full or the oldest
-    /// has waited long enough.
+    /// Compiles the queued blocks if the batch is full or the oldest has
+    /// waited long enough.
     fn compile_if_due(&mut self) {
-        let hot = &self.cache.hot;
-        if hot.len() >= jit::BATCH
-            || (!hot.is_empty() && self.blocks_executed - self.cache.hot_since >= jit::BATCH_WAIT)
-        {
-            self.compile_hot();
+        let Some(jit) = &self.jit else {
+            return;
+        };
+        let due = jit.queue.len() >= jit::BATCH
+            || (!jit.queue.is_empty() && self.blocks_executed - jit.queue_since >= jit::BATCH_WAIT);
+        if due {
+            self.compile_queue();
         }
     }
 
@@ -831,41 +870,50 @@ impl Process {
         Some(ctx)
     }
 
-    /// Compiles the hot blocks of the running process into one module.
-    fn compile_hot(&mut self) {
-        if self.cache.hot.is_empty() {
-            return;
-        }
-        let Some(ctx) = self.jit_context() else {
+    /// Compiles the queued blocks into one module. Processes adopt them as
+    /// they run them. Past the limit of compiled code, starts the JIT over
+    /// instead.
+    fn compile_queue(&mut self) {
+        let Some(jit) = self.jit.as_mut() else {
             return;
         };
-        let hot = std::mem::take(&mut self.cache.hot);
-        let links: Vec<Link> = hot
-            .into_iter()
-            .filter(|&l| self.cache.follow(l).is_some_and(|e| e.slot.is_none()))
-            .collect();
-        if links.is_empty() {
+        if jit.next_slot as usize + jit.queue.len() > jit.max_slots as usize {
+            self.reset_jit();
             return;
         }
-        let jit = self.jit.as_mut().expect("checked by jit_context");
-        let blocks: Vec<&opencpu_ir::Block> = links
-            .iter()
-            .map(|&l| &self.cache.follow(l).expect("filtered above").block)
+        let ids = std::mem::take(&mut jit.queue);
+        let blocks: Vec<(u32, opencpu_ir::Block)> = ids
+            .into_iter()
+            .filter_map(|id| Some((id, jit.shared[id as usize].block.take()?)))
             .collect();
+        if blocks.is_empty() {
+            return;
+        }
+        let refs: Vec<&opencpu_ir::Block> = blocks.iter().map(|(_, b)| b).collect();
         let first = jit.next_slot;
-        let count = blocks.len() as u32;
-        let wasm = opencpu_backend_wasm::compile(&blocks, first);
+        let count = refs.len() as u32;
+        let wasm = opencpu_backend_wasm::compile(&refs, first);
         // A module the engine rejects leaves its blocks interpreted.
         if jit.engine.load(&wasm, first, count).is_err() {
             return;
         }
         jit.next_slot += count;
-        for (i, &l) in links.iter().enumerate() {
-            let slot = first + i as u32;
-            let e = self.cache.follow_mut(l).expect("filtered above");
-            e.slot = Some(slot);
-            let pc = e.block.start;
-            jit::set_entry(jit.engine.as_mut(), ctx, pc, slot);
+        jit.compiled += u64::from(count);
+        for (i, (id, _)) in blocks.iter().enumerate() {
+            jit.shared[*id as usize].slot = Some(first + i as u32);
+        }
+    }
+
+    /// Starts the JIT over, freeing all compiled code: every process
+    /// forgets its compiled blocks, and hot code is compiled again.
+    fn reset_jit(&mut self) {
+        let Some(jit) = self.jit.as_mut() else {
+            return;
+        };
+        jit.reset();
+        self.cache.forget_jit();
+        for s in self.procs.values_mut() {
+            s.cache.forget_jit();
         }
     }
 
