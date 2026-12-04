@@ -46,7 +46,7 @@ fn flags(status: Status) -> u8 {
 }
 
 /// Evaluates `op` and returns `value | flags << 64`.
-pub(crate) fn eval(op: FloatOp, fmt: FloatFormat, args: [u128; 3], rm: u8) -> u128 {
+pub fn eval(op: FloatOp, fmt: FloatFormat, args: [u128; 3], rm: u8) -> u128 {
     let (value, flags) = match fmt {
         FloatFormat::F32 => eval_in::<Single>(op, args, rm),
         FloatFormat::F64 => eval_in::<Double>(op, args, rm),

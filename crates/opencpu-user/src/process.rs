@@ -22,15 +22,16 @@ use std::rc::Rc;
 
 use opencpu_decode_riscv::Reg;
 use opencpu_interp::{BlockExit, InterpError, Interpreter, Memory, RegFile};
-use opencpu_ir::{Block, ExitReason, TrapKind};
+use opencpu_ir::{ExitReason, TrapKind};
 use opencpu_lift_riscv::{CYCLE, DEFAULT_MAX_INSTS, REGS, TIME, lift_block, reg_id};
 
+use crate::cache::{self, Link, Translations};
 use crate::elf::{self, LoadError, LoadedElf};
 use crate::errno::*;
 use crate::fd::FdTable;
 use crate::fs::{Fs, Ino, NodeKind, ROOT};
-use crate::hash::U64Map;
 use crate::host::Host;
+use crate::jit::{self, Jit, JitEngine};
 use crate::memory::{Backing, GuestMemory, PAGE_SIZE, Prot};
 use crate::signal::{self, Delivery, SigInfo, Sigaction, Signals, UNBLOCKABLE};
 use crate::syscall::{self, BlockReason, SyscallResult};
@@ -214,7 +215,7 @@ struct Shared {
     fds: FdTable,
     cwd: Ino,
     umask: u32,
-    cache: U64Map<Block>,
+    cache: Translations,
     pid: Pid,
     exe: Vec<u8>,
     ppid: Pid,
@@ -258,7 +259,7 @@ pub struct Process {
     pub(crate) fds: FdTable,
     pub(crate) cwd: Ino,
     pub(crate) umask: u32,
-    cache: U64Map<Block>,
+    cache: Translations,
     pub(crate) pid: Pid,
     /// The running program's path (`/proc/self/exe`).
     pub(crate) exe: Vec<u8>,
@@ -286,6 +287,10 @@ pub struct Process {
     syscalls_executed: u64,
     /// Next [`FutexWait::seq`].
     pub(crate) futex_seq: u64,
+    /// The block the running thread ran last, to chain the next one to.
+    last_block: Link,
+    /// The JIT, if the host gave the process an engine.
+    jit: Option<Jit>,
     /// `sched_yield`: end the running thread's slice.
     pub(crate) yield_now: bool,
 }
@@ -335,7 +340,7 @@ impl Process {
             fds: FdTable::standard(),
             cwd,
             umask: 0o022,
-            cache: U64Map::default(),
+            cache: Translations::default(),
             pid,
             exe,
             ppid: 1,
@@ -356,6 +361,8 @@ impl Process {
             instructions_executed: 0,
             syscalls_executed: 0,
             futex_seq: 0,
+            last_block: Link::NONE,
+            jit: None,
             yield_now: false,
         })
     }
@@ -535,15 +542,59 @@ impl Process {
             })
     }
 
-    /// Distinct blocks the running process has translated (since its last
-    /// flush).
-    pub fn blocks_translated(&self) -> usize {
-        self.cache.len()
+    /// Runs hot code as WebAssembly with `engine` from now on (see
+    /// [`JitEngine`]): blocks are compiled once they have run a few
+    /// times, in every process.
+    pub fn set_jit(&mut self, engine: Box<dyn JitEngine>) {
+        self.jit = Some(Jit {
+            engine,
+            next_slot: 0,
+            hot: jit::HOT,
+        });
     }
 
-    /// Drops every translated block, after code may have changed.
-    pub(crate) fn flush_translations(&mut self) {
-        self.cache.clear();
+    /// Compiles blocks after `runs` runs instead of the default (1 compiles
+    /// nearly everything, which tests use to exercise the JIT).
+    pub fn set_jit_threshold(&mut self, runs: u32) {
+        if let Some(jit) = &mut self.jit {
+            jit.hot = runs.max(1);
+        }
+    }
+
+    /// Blocks compiled to WebAssembly so far, in every process.
+    pub fn blocks_compiled(&self) -> u64 {
+        self.jit.as_ref().map_or(0, |j| u64::from(j.next_slot))
+    }
+
+    /// Blocks the running process has translated so far, including those
+    /// dropped since because their code changed.
+    pub fn blocks_translated(&self) -> usize {
+        self.cache.translated() as usize
+    }
+
+    /// Drops every translated block of the running process (it exited or
+    /// called `execve`), and its JIT context.
+    fn drop_translations(&mut self) {
+        if let Some(ctx) = self.cache.clear()
+            && let Some(jit) = &mut self.jit
+        {
+            jit.engine.free_context(ctx);
+        }
+        self.last_block = Link::NONE;
+    }
+
+    /// Drops the translated blocks of the code in `[start, end)`, which was
+    /// unmapped or changed permissions.
+    pub(crate) fn invalidate_code(&mut self, start: u64, end: u64) {
+        self.cache.invalidate_range(start, end);
+    }
+
+    /// `fence.i`: drops the blocks of the code pages written since they
+    /// were translated, so that the new code runs.
+    pub(crate) fn sync_instruction_cache(&mut self) {
+        for page in self.mem.take_dirty_code() {
+            self.cache.invalidate_page(page);
+        }
     }
 
     // ---- Scheduling ---------------------------------------------------
@@ -588,7 +639,8 @@ impl Process {
         self.update_counters(host);
         let mut progressed = false;
         self.yield_now = false;
-        for _ in 0..SLICE.min(*budget) {
+        let mut left = SLICE.min(*budget);
+        while left > 0 {
             if self.sig.next_deliverable().is_some() {
                 self.deliver_signals();
                 progressed = true;
@@ -600,8 +652,9 @@ impl Process {
                     break;
                 }
             }
-            self.run_block(host)?;
-            *budget -= 1;
+            let ran = self.run_block(host, left)?.max(1);
+            left = left.saturating_sub(ran);
+            *budget = budget.saturating_sub(ran);
             match self.state {
                 State::Running => progressed = true,
                 State::Blocked(_) => break,
@@ -614,6 +667,7 @@ impl Process {
                 break;
             }
         }
+        self.compile_if_due();
         Ok(progressed)
     }
 
@@ -636,6 +690,7 @@ impl Process {
         let Some(mut t) = self.threads.remove(&tid) else {
             return;
         };
+        self.last_block = Link::NONE;
         let old_pid = self.pid;
         if t.pid != self.pid {
             let mut s = self
@@ -684,17 +739,186 @@ impl Process {
         self.regs.set(CYCLE, u128::from(self.blocks_executed));
     }
 
-    fn run_block(&mut self, host: &mut dyn Host) -> Result<(), InterpError> {
-        let pc = self.pc;
-        let mem = &self.mem;
-        let block = self
-            .cache
-            .entry(pc)
-            .or_insert_with(|| lift_block(pc, DEFAULT_MAX_INSTS, |a| mem.fetch_u16(a)));
+    /// The cached block at `pc`, translating it if needed: through the
+    /// link from the last block when it has one, else by address.
+    fn block_at(&mut self, pc: u64) -> Link {
+        if let Some(link) = self.cache.successor(self.last_block, pc) {
+            return link;
+        }
+        let link = match self.cache.find(pc) {
+            Some(link) => link,
+            None => {
+                let mem = &self.mem;
+                let mut block = lift_block(pc, DEFAULT_MAX_INSTS, |a| mem.fetch_u16(a));
+                opencpu_opt::optimize(&mut block);
+                let [first, last] = cache::block_pages(&block);
+                self.mem.mark_code(first, last);
+                self.cache.insert(block)
+            }
+        };
+        self.cache.chain(self.last_block, pc, link);
+        link
+    }
+
+    /// Runs the block at `pc`, or compiled code from there for up to `left`
+    /// blocks. Returns how many blocks ran.
+    fn run_block(&mut self, host: &mut dyn Host, left: u64) -> Result<u64, InterpError> {
+        let link = self.block_at(self.pc);
+        let entry = self.cache.follow(link).expect("a block just found");
+        if let Some(slot) = entry.slot
+            && self.jit.is_some()
+        {
+            let (outcome, ran) = self.run_compiled(slot, left);
+            self.last_block = Link::NONE;
+            self.finish_block(host, outcome);
+            return Ok(ran);
+        }
+        self.last_block = link;
+        let block = &entry.block;
         let outcome = self.interp.run(block, &mut self.regs, &mut self.mem)?;
         self.blocks_executed += 1;
         self.instructions_executed += block.insts.len() as u64;
+        if self.jit.is_some() {
+            self.count_hit(link);
+        }
+        self.finish_block(host, outcome);
+        Ok(1)
+    }
 
+    /// Counts a run of an interpreted block, queueing it for compilation
+    /// when it gets hot.
+    fn count_hit(&mut self, link: Link) {
+        let Some(e) = self.cache.follow_mut(link) else {
+            return;
+        };
+        e.hits = e.hits.saturating_add(1);
+        let hot = self.jit.as_ref().map_or(jit::HOT, |j| j.hot);
+        if e.hits < hot || e.queued {
+            return;
+        }
+        e.queued = true;
+        if opencpu_backend_wasm::supported(&e.block) {
+            if self.cache.hot.is_empty() {
+                self.cache.hot_since = self.blocks_executed;
+            }
+            self.cache.hot.push(link);
+            self.compile_if_due();
+        }
+    }
+
+    /// Compiles the queued hot blocks if the batch is full or the oldest
+    /// has waited long enough.
+    fn compile_if_due(&mut self) {
+        let hot = &self.cache.hot;
+        if hot.len() >= jit::BATCH
+            || (!hot.is_empty() && self.blocks_executed - self.cache.hot_since >= jit::BATCH_WAIT)
+        {
+            self.compile_hot();
+        }
+    }
+
+    /// The running process's JIT context, created on first use, with the
+    /// lookup entries of dropped blocks cleared.
+    fn jit_context(&mut self) -> Option<u32> {
+        let jit = self.jit.as_mut()?;
+        let ctx = *self
+            .cache
+            .ctx
+            .get_or_insert_with(|| jit.engine.new_context());
+        for pc in self.cache.dead.drain(..) {
+            jit::clear_entry(jit.engine.as_mut(), ctx, pc);
+        }
+        Some(ctx)
+    }
+
+    /// Compiles the hot blocks of the running process into one module.
+    fn compile_hot(&mut self) {
+        if self.cache.hot.is_empty() {
+            return;
+        }
+        let Some(ctx) = self.jit_context() else {
+            return;
+        };
+        let hot = std::mem::take(&mut self.cache.hot);
+        let links: Vec<Link> = hot
+            .into_iter()
+            .filter(|&l| self.cache.follow(l).is_some_and(|e| e.slot.is_none()))
+            .collect();
+        if links.is_empty() {
+            return;
+        }
+        let jit = self.jit.as_mut().expect("checked by jit_context");
+        let blocks: Vec<&opencpu_ir::Block> = links
+            .iter()
+            .map(|&l| &self.cache.follow(l).expect("filtered above").block)
+            .collect();
+        let first = jit.next_slot;
+        let count = blocks.len() as u32;
+        let wasm = opencpu_backend_wasm::compile(&blocks, first);
+        // A module the engine rejects leaves its blocks interpreted.
+        if jit.engine.load(&wasm, first, count).is_err() {
+            return;
+        }
+        jit.next_slot += count;
+        for (i, &l) in links.iter().enumerate() {
+            let slot = first + i as u32;
+            let e = self.cache.follow_mut(l).expect("filtered above");
+            e.slot = Some(slot);
+            let pc = e.block.start;
+            jit::set_entry(jit.engine.as_mut(), ctx, pc, slot);
+        }
+    }
+
+    /// Runs compiled code from the block in `slot` (at `self.pc`) for up to
+    /// `left` blocks. Returns how it stopped and how many blocks ran.
+    fn run_compiled(&mut self, slot: u32, left: u64) -> (BlockExit, u64) {
+        use opencpu_backend_wasm::{self as backend, ExitCode};
+        let ctx = self.jit_context().expect("a JIT");
+        let engine = self.jit.as_mut().expect("a JIT").engine.as_mut();
+        jit::set_entry(engine, ctx, self.pc, slot);
+        engine.write_state(backend::REGS, self.regs.bytes());
+        let mut counters = [0u8; 16];
+        counters[..8].copy_from_slice(&(left as i64).to_le_bytes());
+        engine.write_state(backend::BUDGET, &counters);
+
+        let code = engine.call(slot, ctx, &mut self.mem);
+
+        let mut state = [0u8; backend::INSTS as usize + 8];
+        engine.read_state(0, &mut state);
+        let regs = self.regs.bytes().len();
+        self.regs.set_bytes(&state[..regs]);
+        let word =
+            |at: u32| u64::from_le_bytes(state[at as usize..at as usize + 8].try_into().unwrap());
+        let info = u32::from_le_bytes(
+            state[backend::EXIT_INFO as usize..backend::EXIT_INFO as usize + 4]
+                .try_into()
+                .unwrap(),
+        );
+        let ran = left - word(backend::BUDGET) as i64 as u64;
+        self.blocks_executed += ran;
+        self.instructions_executed += word(backend::INSTS);
+        let outcome = match ExitCode::from_u32(code).expect("an exit code") {
+            ExitCode::Lookup => BlockExit::Jump(word(backend::EXIT_PC)),
+            ExitCode::Exit => BlockExit::Exit {
+                reason: backend::exit_reason(info).expect("an exit reason"),
+                pc: word(backend::EXIT_PC),
+                next_pc: word(backend::EXIT_NEXT),
+            },
+            ExitCode::Trap => BlockExit::Trap {
+                kind: backend::trap_kind(info).expect("a trap kind"),
+                pc: word(backend::EXIT_PC),
+            },
+            ExitCode::Fault => BlockExit::MemoryFault {
+                pc: word(backend::EXIT_PC),
+                addr: word(backend::EXIT_ADDR),
+                write: info != 0,
+            },
+        };
+        (outcome, ran)
+    }
+
+    /// Acts on how a block (interpreted or compiled) ended.
+    fn finish_block(&mut self, host: &mut dyn Host, outcome: BlockExit) {
         match outcome {
             BlockExit::Jump(target) => self.pc = target,
             BlockExit::Exit {
@@ -708,7 +932,7 @@ impl Process {
                     self.syscall(host, pc);
                 }
                 ExitReason::SyncInstructionCache => {
-                    self.flush_translations();
+                    self.sync_instruction_cache();
                     self.pc = next_pc;
                 }
                 ExitReason::Breakpoint => {
@@ -732,7 +956,6 @@ impl Process {
                 self.fault(info, pc);
             }
         }
-        Ok(())
     }
 
     /// The `SIGSEGV` for an access to `addr`: `SEGV_MAPERR` where nothing
@@ -989,7 +1212,7 @@ impl Process {
         self.fds = FdTable::default();
         self.sync_shared_mappings();
         self.mem = GuestMemory::new();
-        self.cache.clear();
+        self.drop_translations();
         let init = self.init;
         for s in self.procs.values_mut() {
             if s.ppid == pid {
@@ -1175,7 +1398,7 @@ impl Process {
                     fds: self.fds.clone(),
                     cwd: self.cwd,
                     umask: self.umask,
-                    cache: self.cache.clone(),
+                    cache: self.cache.for_child(),
                     pid: tid,
                     exe: self.exe.clone(),
                     ppid: self.pid,
@@ -1321,7 +1544,7 @@ impl Process {
         self.pc = image.entry;
         self.brk_start = image.end;
         self.brk = image.end;
-        self.cache.clear();
+        self.drop_translations();
         for fd in self.fds.open_fds() {
             if self.fds.cloexec(fd) == Some(true) {
                 self.fds.close(fd);

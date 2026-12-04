@@ -16,3 +16,4 @@ opencpu-ir.workspace = true
 
 [dev-dependencies]
 opencpu-interp.workspace = true
+opencpu-opt.workspace = true

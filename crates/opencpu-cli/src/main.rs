@@ -17,7 +17,8 @@ const USAGE: &str = "\
 Usage: opencpu run [OPTIONS] PROGRAM [ARGS...]
 
 Runs a RISC-V 64-bit Linux executable (RV64GC) through the OpenCPU
-translator and interpreter. The program sees an in-memory file system with
+translator: blocks are interpreted, and hot ones compiled to WebAssembly
+and run by wasmtime. The program sees an in-memory file system with
 /dev, /tmp, /home and /proc, plus the contents of --image if given. A
 dynamically linked program needs its loader and libraries in the image.
 
@@ -27,6 +28,8 @@ Options:
   --cwd DIR         start in DIR of the guest file system (default /)
   --strace          print every system call the program makes to stderr
   --stats           print instructions run, blocks and speed at exit
+  --no-jit          interpret every block (no compilation)
+  --jit-threshold N compile a block after it ran N times
   -h, --help        print this help
   -V, --version";
 
@@ -340,10 +343,25 @@ fn arg_count(nr: u64) -> usize {
     }
 }
 
+/// Gives the process a JIT on wasmtime, or leaves it interpreting if the
+/// engine cannot start.
+#[cfg(feature = "jit")]
+fn enable_jit(process: &mut Process) {
+    match opencpu_user::WasmtimeJit::new() {
+        Ok(jit) => process.set_jit(Box::new(jit)),
+        Err(e) => eprintln!("opencpu: JIT unavailable ({e}); interpreting"),
+    }
+}
+
+#[cfg(not(feature = "jit"))]
+fn enable_jit(_: &mut Process) {}
+
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let mut strace = false;
     let mut stats = false;
+    let mut use_jit = cfg!(feature = "jit");
+    let mut jit_threshold = None;
     match args.next().as_deref().and_then(|a| a.to_str()) {
         Some("run") => {}
         Some("-h" | "--help") => {
@@ -372,6 +390,16 @@ fn main() -> ExitCode {
         match arg.to_str() {
             Some("--strace") => strace = true,
             Some("--stats") => stats = true,
+            Some("--no-jit") => use_jit = false,
+            Some("--jit-threshold") => {
+                match args.next().and_then(|v| v.to_str()?.parse::<u32>().ok()) {
+                    Some(n) => jit_threshold = Some(n),
+                    None => {
+                        eprintln!("opencpu: --jit-threshold needs a number");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             Some("--image") | Some("--cwd") => {
                 let Some(value) = args.next() else {
                     eprintln!("opencpu: {} needs a value", arg.to_string_lossy());
@@ -464,6 +492,12 @@ fn main() -> ExitCode {
             return ExitCode::from(126);
         }
     };
+    if use_jit {
+        enable_jit(&mut process);
+        if let Some(n) = jit_threshold {
+            process.set_jit_threshold(n);
+        }
+    }
     #[cfg(unix)]
     let raw_terminal = RawTerminal::enable();
     #[cfg(unix)]
@@ -479,10 +513,11 @@ fn main() -> ExitCode {
         let insts = process.instructions_executed();
         let secs = elapsed.as_secs_f64();
         eprintln!(
-            "opencpu: {insts} guest instructions in {} blocks ({} translated), \
-             {secs:.3} s, {:.1} M instructions/s",
+            "opencpu: {insts} guest instructions in {} blocks ({} translated, \
+             {} compiled), {secs:.3} s, {:.1} M instructions/s",
             process.blocks_executed(),
             process.blocks_translated(),
+            process.blocks_compiled(),
             insts as f64 / secs / 1e6
         );
     }

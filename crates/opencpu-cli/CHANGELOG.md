@@ -11,6 +11,10 @@ crates.io yet (`publish = false`).
 
 ### Added
 
+- The JIT, on by default (feature `jit`): hot code is compiled to
+  WebAssembly and run by wasmtime. `--no-jit` interprets everything,
+  `--jit-threshold N` sets how many runs make a block hot, and `--stats`
+  reports compiled blocks.
 - `--strace` names `sigaltstack`, `rt_sigpending`, `rt_sigqueueinfo` and
   `rt_tgsigqueueinfo`.
 

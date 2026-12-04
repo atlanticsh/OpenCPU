@@ -183,6 +183,12 @@ pub struct GuestMemory {
     frames: Vec<Option<Frame>>,
     free: Vec<u32>,
     tlb: Box<[TlbEntry; TLB_SIZE]>,
+    /// Pages that translated blocks were read from. Writes to them take the
+    /// slow path, which moves the page to `dirty_code`.
+    code: U64Map<()>,
+    /// Code pages written since they were translated: their blocks are
+    /// stale once the guest synchronizes its instruction cache.
+    dirty_code: Vec<u64>,
 }
 
 impl Default for GuestMemory {
@@ -193,6 +199,8 @@ impl Default for GuestMemory {
             frames: Vec::new(),
             free: Vec::new(),
             tlb: Box::new([EMPTY; TLB_SIZE]),
+            code: U64Map::default(),
+            dirty_code: Vec::new(),
         }
     }
 }
@@ -615,6 +623,35 @@ impl GuestMemory {
         self.tlb.fill(EMPTY);
     }
 
+    // ---- Code pages -----------------------------------------------------
+
+    /// Records that blocks were translated from pages `first..=last` (page
+    /// numbers), so that writing to them is noticed.
+    pub(crate) fn mark_code(&mut self, first: u64, last: u64) {
+        for vpn in first..=last {
+            if self.code.insert(vpn, ()).is_none() {
+                let e = &mut self.tlb[vpn as usize & (TLB_SIZE - 1)];
+                if e.vpn == vpn {
+                    e.prot &= !WRITE;
+                }
+            }
+        }
+    }
+
+    /// The code pages written since they were translated (page numbers),
+    /// for `fence.i`, which must drop their blocks.
+    pub(crate) fn take_dirty_code(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.dirty_code)
+    }
+
+    /// A write to page `vpn`: if blocks were translated from it, it is now
+    /// dirty.
+    fn written(&mut self, vpn: u64) {
+        if self.code.remove(&vpn).is_some() {
+            self.dirty_code.push(vpn);
+        }
+    }
+
     // ---- Pages ----------------------------------------------------------
 
     /// The frame slot of page `vpn` for an access of kind `access`.
@@ -636,9 +673,18 @@ impl GuestMemory {
             .next_back()
             .filter(|(_, a)| addr < a.end)
             .ok_or(MemoryFault)?;
-        let prot = area.prot.effective();
+        let mut prot = area.prot.effective();
         if prot & access != access {
             return Err(MemoryFault);
+        }
+        if access & WRITE != 0 {
+            // `written`, on fields `area` does not borrow.
+            if self.code.remove(&vpn).is_some() {
+                self.dirty_code.push(vpn);
+            }
+        } else if self.code.contains_key(&vpn) {
+            // Keep writes to translated code off the fast path.
+            prot &= !WRITE;
         }
         let slot = match self.table.get(&vpn) {
             Some(&slot) => slot,
@@ -706,6 +752,11 @@ impl GuestMemory {
         let last = addr.checked_add(data.len() as u64 - 1).ok_or(MemoryFault)?;
         for vpn in addr >> PAGE_SHIFT..=last >> PAGE_SHIFT {
             self.slot(vpn, access)?;
+            if access == ANY {
+                // The loader's writes skip the permission checks, and with
+                // them the slow path that notices writes to code.
+                self.written(vpn);
+            }
         }
         let mut done = 0;
         while done < data.len() {

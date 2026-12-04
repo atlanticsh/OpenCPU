@@ -9,6 +9,13 @@ yet.
 
 ## [Unreleased]
 
+### Added
+
+- `optimize`: register forwarding, constant folding and simplification
+  (with the interpreter's own evaluation), dead register writes that keep
+  faults precise, and dead code elimination. The interpreter runs the
+  `cpu` and `fp` benchmarks 1.3× faster.
+
 ### Changed
 
 - License: Apache-2.0 (was MIT).

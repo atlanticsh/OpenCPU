@@ -10,6 +10,8 @@ import init, { GuestProcess, StepResult } from '../../opencpu/opencpu_wasm.js'
 import type { FromWorker, ToWorker } from './protocol'
 
 const BLOCKS_PER_SLICE = 20_000
+/** How long the worker runs the guest before handling messages again. */
+const SLICE_MS = 8
 const STATS_INTERVAL_MS = 500
 
 const post = (message: FromWorker, transfer: Array<Transferable> = []) =>
@@ -20,6 +22,15 @@ const encoder = new TextEncoder()
 
 let process: GuestProcess | null = null
 let wakeUp: (() => void) | null = null
+
+/** Lets queued messages (keystrokes) run, without `setTimeout`'s clamp of
+ * 4 ms, which would cost more than a slice of compiled guest code. */
+const yieldToMessages = () =>
+  new Promise<void>((resolve) => {
+    const channel = new MessageChannel()
+    channel.port1.onmessage = () => resolve()
+    channel.port2.postMessage(null)
+  })
 
 function waitForInput(timeoutMs?: number): Promise<void> {
   return new Promise((resolve) => {
@@ -50,6 +61,7 @@ async function run(message: Extract<ToWorker, { type: 'run' }>) {
           onOutput,
         )
   guest.set_window_size(message.rows, message.cols)
+  if (message.jit) guest.enable_jit()
   process = guest
 
   // Counters for the page's metrics panel, sampled between slices and
@@ -63,6 +75,7 @@ async function run(message: Extract<ToWorker, { type: 'run' }>) {
         blocks: guest.blocks_executed,
         syscalls: guest.syscalls_executed,
         translated: guest.blocks_translated,
+        compiled: guest.blocks_compiled,
         processes: guest.process_count,
         threads: guest.thread_count,
         memoryUsed: guest.memory_used,
@@ -75,14 +88,18 @@ async function run(message: Extract<ToWorker, { type: 'run' }>) {
   const start = performance.now()
   let waited = 0
   for (;;) {
-    const status = guest.step(BLOCKS_PER_SLICE)
+    const until = performance.now() + SLICE_MS
+    let status = guest.step(BLOCKS_PER_SLICE)
+    while (status === StepResult.Running && performance.now() < until) {
+      status = guest.step(BLOCKS_PER_SLICE)
+    }
     if (status === StepResult.Exited) break
     if (status === StepResult.Blocked) {
       const since = performance.now()
       await waitForInput(guest.wait_ms)
       waited += performance.now() - since
     } else {
-      await new Promise((resolve) => setTimeout(resolve, 0))
+      await yieldToMessages()
     }
   }
   clearInterval(sampler)

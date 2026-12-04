@@ -137,6 +137,7 @@ pub(crate) mod nr {
     pub const RT_SIGQUEUEINFO: u64 = 138;
     pub const RT_SIGRETURN: u64 = 139;
     pub const RT_TGSIGQUEUEINFO: u64 = 240;
+    pub const RISCV_FLUSH_ICACHE: u64 = 259;
     pub const TIMES: u64 = 153;
     pub const SETPGID: u64 = 154;
     pub const GETPGID: u64 = 155;
@@ -247,6 +248,16 @@ pub(crate) fn dispatch(
             Err(e) => e,
         },
         nr::SIGALTSTACK => p.sys_sigaltstack(a[0], a[1]),
+        // `__riscv_flush_icache(start, end, flags)`: what `fence.i` does on
+        // the calling thread, for every thread (there is one cache here).
+        nr::RISCV_FLUSH_ICACHE => {
+            if a[2] & !1 != 0 {
+                EINVAL
+            } else {
+                p.sync_instruction_cache();
+                0
+            }
+        }
         nr::RT_SIGPENDING => {
             // The pending signals that are blocked (the others would have
             // been delivered).

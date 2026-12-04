@@ -9,6 +9,15 @@ yet.
 
 ## [Unreleased]
 
+### Added
+
+- `compile`: IR blocks to one WebAssembly module, a function per block,
+  with registers in locals, tail calls between blocks through a
+  per-process lookup table, helper imports for memory and floating point,
+  and precise faults. `supported` tells which blocks it can compile. A
+  differential test runs random blocks under wasmtime against the
+  interpreter.
+
 ### Changed
 
 - License: Apache-2.0 (was MIT).

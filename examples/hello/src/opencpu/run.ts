@@ -62,7 +62,9 @@ export function runProgram(
     }
   })
 
-  send({ type: 'run', source, argv, envp, ...size }, [
+  // `?jit=0` in the page's address interprets everything, to compare.
+  const jit = new URLSearchParams(location.search).get('jit') !== '0'
+  send({ type: 'run', source, argv, envp, ...size, jit }, [
     source.kind === 'elf' ? source.elf : source.image,
   ])
   return {

@@ -26,6 +26,8 @@
 //! callback; keyboard input goes in with `push_input`, and the guest's
 //! terminal line discipline handles echo, line editing and Ctrl-C.
 
+mod jit;
+
 use std::collections::VecDeque;
 
 use js_sys::{Function, Reflect, Uint8Array};
@@ -203,6 +205,19 @@ impl GuestProcess {
         })
     }
 
+    /// Compiles hot guest code to WebAssembly from now on, run by the
+    /// browser's own engine. Returns false (and keeps interpreting) if the
+    /// browser lacks WebAssembly tail calls.
+    pub fn enable_jit(&mut self) -> bool {
+        match jit::BrowserJit::new() {
+            Some(engine) => {
+                self.process.set_jit(Box::new(engine));
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Runs at most `max_blocks` translated blocks, stopping early if the
     /// program exits or waits for keyboard input.
     pub fn step(&mut self, max_blocks: u32) -> Result<StepResult, JsError> {
@@ -284,6 +299,12 @@ impl GuestProcess {
     #[wasm_bindgen(getter)]
     pub fn blocks_translated(&self) -> f64 {
         self.process.blocks_translated() as f64
+    }
+
+    /// Blocks compiled to WebAssembly so far.
+    #[wasm_bindgen(getter)]
+    pub fn blocks_compiled(&self) -> f64 {
+        self.process.blocks_compiled() as f64
     }
 
     /// Processes alive or not yet collected.

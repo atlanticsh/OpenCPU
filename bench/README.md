@@ -29,37 +29,33 @@ instructions, blocks and instructions per second.
 
 ## Results
 
-Measured on 2026-12-03, AMD Ryzen 5 1600 (6 cores, 3.7 GHz), qemu 11.1.2,
-OpenCPU interpreter (no JIT yet). Median of 3 runs. Outputs were identical.
+Measured on 2026-12-04, AMD Ryzen 5 1600 (6 cores, 12 threads), qemu
+11.1.2, OpenCPU with the JIT (hot blocks compiled to WebAssembly and run by
+wasmtime, which compiles modules in parallel). Median of 3 runs. Outputs
+were identical, except `syscall`'s, which adds up `getppid()` (the host's
+parent under qemu).
 
 | Case | Native | qemu-riscv64 | OpenCPU | OpenCPU / qemu |
 |---|---|---|---|---|
-| cpu | 0.088 s | 1.748 s | 71.116 s | 40.7× |
-| fp | 0.037 s | 0.383 s | 16.034 s | 41.9× |
-| syscall | 0.273 s | 0.400 s | 1.196 s | 3.0× |
-| busybox true | — | 0.007 s | 0.028 s | 4.2× |
-| sha256sum 4 MB | — | 0.157 s | 23.764 s | 151.7× |
-| sort 50k lines | — | 0.888 s | 47.575 s | 53.6× |
-| awk float loop | — | 1.535 s | 106.515 s | 69.4× |
+| cpu | 0.086 s | 1.539 s | 4.373 s | 2.8× |
+| fp | 0.030 s | 0.598 s | 5.530 s | 9.2× |
+| syscall | 0.162 s | 0.259 s | 0.428 s | 1.7× |
+| busybox true | — | 0.015 s | 0.018 s | 1.1× |
+| sha256sum 4 MB | — | 0.137 s | 0.963 s | 7.0× |
+| sort 50k lines | — | 0.828 s | 5.010 s | 6.1× |
+| awk float loop | — | 1.571 s | 11.267 s | 7.2× |
+
+Before the JIT (2026-12-03, interpreter only) the same cases took 71 s,
+16 s, 1.2 s, 0.028 s, 23.8 s, 47.6 s and 107 s: 40-150× slower than qemu.
 
 ### Reading the numbers
 
-- **Instruction-heavy code is about 40× slower than qemu**, which compiles
-  guest code to native code (TCG). OpenCPU interprets every IR operation:
-  `opencpu run --stats` reports about 15 M guest instructions per second on
-  `cpu` (963 M instructions in 209 M blocks of 4.6 instructions, ~300 ns per
-  block).
-- **Software floating point costs no more than integer code** relative to
-  qemu (42× vs 41×).
-- **System calls are close to qemu (3×)**: answering them in memory is
-  cheap; the cost is in executing instructions.
-- **`sha256sum` is the worst case (152×)**: its loop is mostly 32-bit
-  operations, each lifted to several IR operations (truncate, operate,
-  sign-extend), and every load and store looks its page up in a `BTreeMap`.
-
-### Where to gain
-
-1. Interpreter: a last-page cache for guest memory, a faster hash for the
-   block cache, fewer IR operations for `*w` instructions (estimated 2-4×).
-2. A JIT (Wasm in the browser, Cranelift natively) for hot blocks: the
-   remaining gap to qemu.
+- **Integer code runs within 3× of qemu** (`cpu`: 963 M instructions at
+  about 220 M per second, against 17.7 M interpreted).
+- **Floating point is the slowest**: every floating-point operation is a
+  call to the software implementation (exact IEEE flags and rounding modes
+  for every guest), not a host instruction.
+- **Memory accesses are helper calls** too; inlining the TLB lookup in the
+  generated code is the next step.
+- In the browser, V8 runs the same modules: `cpu` took 6.4 s in the
+  playground (`time cpu`).

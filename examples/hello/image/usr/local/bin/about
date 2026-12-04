@@ -10,7 +10,7 @@ cols=$(stty size 2>/dev/null | awk '{ print $2 }')
 fold -s -w "$cols" <<TEXT
 ${b}RISC-V Linux programs, running in your browser${r}
 
-Real Linux binaries for RISC-V, unmodified: BusyBox from Alpine, and C programs linked against musl. OpenCPU, compiled to WebAssembly, decodes their machine code, lifts it to its IR and interprets it in a Web Worker, answering their Linux system calls itself: processes, pipes, signals, files, the terminal. No server involved.
+Real Linux binaries for RISC-V, unmodified: BusyBox from Alpine, and C programs linked against musl. OpenCPU, compiled to WebAssembly, decodes their machine code, lifts it to its IR, interprets it and compiles the hot parts back to WebAssembly in a Web Worker, answering their Linux system calls itself: processes, pipes, signals, files, the terminal. No server involved.
 
 ${d}Try:${r} ${c}help${r}  ${c}ls /bin${r}  ${c}cat /proc/cpuinfo${r}  ${c}vi notes.txt${r}  ${c}neofetch${r}
 TEXT

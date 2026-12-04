@@ -25,7 +25,8 @@ function rate(a: Stats, b: Stats, key: 'instructions' | 'syscalls'): number {
 
 /**
  * Live counters of the guest, from the worker that runs it: speed, its
- * processes and threads, system calls, translated blocks and memory.
+ * processes and threads, system calls, translated and compiled blocks and
+ * memory.
  */
 export function MetricsPanel({
   samples,
@@ -95,15 +96,19 @@ export function MetricsPanel({
             value={last ? bytes(last.memoryReserved) : '–'}
           />
           <Tile
+            label="Compiled to Wasm"
+            value={last ? compact.format(last.compiled) : '–'}
+          />
+          <Tile
             label="Instructions run"
             value={last ? compact.format(last.instructions) : '–'}
-            wide
           />
         </dl>
 
         <p className="mt-auto text-xs leading-relaxed text-muted">
-          Counted inside the WebAssembly worker that runs the guest. Every
-          instruction is interpreted for now; a JIT comes next.
+          Counted inside the WebAssembly worker that runs the guest. Blocks
+          are interpreted at first; hot ones are compiled to WebAssembly and
+          run by the browser's own engine.
         </p>
       </div>
     </aside>

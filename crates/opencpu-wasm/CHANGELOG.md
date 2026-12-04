@@ -8,6 +8,13 @@ published to crates.io or npm yet (`publish = false`).
 
 ## [Unreleased]
 
+### Added
+
+- `enable_jit`: compiles hot guest code to WebAssembly, run by the
+  browser's own engine (needs tail calls: Chrome 112, Firefox 121, Safari
+  18.2). Compiled modules call this module's exported helpers
+  (`ocpu_jit_*`) directly. `blocks_compiled` getter.
+
 ## [0.4.1] - 2026-12-04
 
 ### Added

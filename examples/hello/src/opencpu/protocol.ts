@@ -14,6 +14,8 @@ export type ToWorker =
       envp: Array<string>
       rows: number
       cols: number
+      /** Compile hot code to WebAssembly (false to interpret everything). */
+      jit: boolean
     }
   /** Keystrokes, as xterm.js `onData` produces them. */
   | { type: 'input'; data: string }
@@ -27,6 +29,7 @@ export type Stats = {
   blocks: number
   syscalls: number
   translated: number
+  compiled: number
   processes: number
   threads: number
   memoryUsed: number

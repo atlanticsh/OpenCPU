@@ -5,12 +5,25 @@ RISC-V program as a guest process.
 
 `Process` loads an RV64 ELF executable (static, or dynamically linked with its loader), builds the initial stack
 (`argv`, `envp`, auxiliary vector) the way Linux does, and runs it block by
-block through the lifter and the IR interpreter. System calls are answered
+block through the lifter, the optimizer and the IR interpreter; with a
+`JitEngine` (`Process::set_jit`), hot blocks are compiled to WebAssembly.
+System calls are answered
 here instead of by a Linux kernel; the outside world (terminal, clock,
 randomness) is reached only through the `Host` trait, which the CLI
 implements with the real terminal and a browser can implement with a
 terminal widget.
 
+- Execution: blocks are lifted, optimized (`opencpu-opt`) and cached per
+  process, indexed by page and linked to the blocks they jump to.
+  `munmap`, `mprotect` and `mremap` drop only the blocks of the pages they
+  change, and `fence.i` (or `riscv_flush_icache`) only those of code pages
+  written since they were translated.
+- A JIT: a block that runs 50 times is queued, and queued blocks are
+  compiled together to one WebAssembly module (`opencpu-backend-wasm`).
+  Compiled blocks jump to each other inside Wasm and return to the runtime
+  only for system calls, faults, uncompiled code or the end of a slice.
+  The `JitEngine` trait runs them: `WasmtimeJit` (feature `wasmtime`) on
+  native hosts, the browser's own engine in `opencpu-wasm`.
 - Guest memory: areas (VMAs) with permissions, where each 4 KiB page gets
   memory on first touch (zeroed or from the mapped file), so reserving
   gigabytes costs nothing. `brk`, `mmap` (anonymous and file, private and
@@ -117,7 +130,9 @@ file system (create, append, seek, `pread`, `dup`, links, rename, unlink of
 an open file, directories, errors, `/dev` files…); its output must match a
 real Linux kernel's, recorded under qemu-riscv64 in an empty directory.
 `proctest.c` does the same for processes, pipes and signals, and
-`sigtest.c` for fault handlers, `sigaltstack` and `siginfo`.
+`sigtest.c` for fault handlers, `sigaltstack` and `siginfo`. With the
+`wasmtime` feature (on in a workspace build, through the CLI) each test
+also runs as `*_jit`, compiling every block from its first run.
 
 `tests/busybox.rs` runs BusyBox applets (`cat`, `wc`, `grep`, `sed`, `ls
 -R`, `stat`, `md5sum`, `sha256sum`…) and `busybox sh` scripts (pipelines,

@@ -8,6 +8,31 @@
 
 use opencpu_user::{Exit, Fs, Host, NodeKind, Process, ROOT};
 
+thread_local! {
+    /// Whether processes made by this test thread run hot code compiled.
+    static JIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `Process::load_with_fs`, with the JIT if the test asked for it
+/// (compiling blocks after 2 runs).
+fn load_with_fs(
+    fs: Fs,
+    cwd: opencpu_user::Ino,
+    elf: &[u8],
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    random: [u8; 16],
+) -> Result<Process, opencpu_user::LoadError> {
+    #[allow(unused_mut)]
+    let mut process = Process::load_with_fs(fs, cwd, elf, argv, envp, random)?;
+    #[cfg(feature = "wasmtime")]
+    if JIT.get() {
+        process.set_jit(Box::new(opencpu_user::WasmtimeJit::new().unwrap()));
+        process.set_jit_threshold(2);
+    }
+    Ok(process)
+}
+
 #[derive(Default)]
 struct Output {
     stdout: Vec<u8>,
@@ -79,8 +104,7 @@ fn run(busybox: &[u8], args: &[&str]) -> (Exit, String) {
     let argv: Vec<&[u8]> = std::iter::once(&b"busybox"[..])
         .chain(args.iter().map(|a| a.as_bytes()))
         .collect();
-    let mut process =
-        Process::load_with_fs(fs, work, busybox, &argv, &[b"PATH=/bin"], [3; 16]).unwrap();
+    let mut process = load_with_fs(fs, work, busybox, &argv, &[b"PATH=/bin"], [3; 16]).unwrap();
     let mut out = Output::default();
     let exit = process.run(&mut out).unwrap();
     (exit, String::from_utf8_lossy(&out.stdout).into_owned())
@@ -100,6 +124,17 @@ fn busybox() -> Option<Vec<u8>> {
 
 #[test]
 fn busybox_shell_matches_linux() {
+    busybox_shell_matches_linux_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn busybox_shell_matches_linux_jit() {
+    JIT.set(true);
+    busybox_shell_matches_linux_body();
+}
+
+fn busybox_shell_matches_linux_body() {
     let Some(busybox) = busybox() else { return };
     // Pipelines, a #! script, command substitution, signals and traps:
     // fork, execve, pipes, wait4, kill and handlers.
@@ -120,6 +155,17 @@ fn busybox_shell_matches_linux() {
 
 #[test]
 fn busybox_applets_match_linux() {
+    busybox_applets_match_linux_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn busybox_applets_match_linux_jit() {
+    JIT.set(true);
+    busybox_applets_match_linux_body();
+}
+
+fn busybox_applets_match_linux_body() {
     let Some(path) = std::env::var_os("OPENCPU_BUSYBOX") else {
         assert!(
             std::env::var_os("OPENCPU_REQUIRE_BUSYBOX").is_none(),
@@ -228,11 +274,22 @@ impl Host for Terminal {
 
 #[test]
 fn interactive_shell_survives_ctrl_c() {
+    interactive_shell_survives_ctrl_c_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn interactive_shell_survives_ctrl_c_jit() {
+    JIT.set(true);
+    interactive_shell_survives_ctrl_c_body();
+}
+
+fn interactive_shell_survives_ctrl_c_body() {
     use opencpu_user::StepStatus;
     let Some(busybox) = busybox() else { return };
     let fs = image(&busybox);
     let work = fs.lookup(ROOT, b"/work", true).unwrap();
-    let mut process = Process::load_with_fs(
+    let mut process = load_with_fs(
         fs,
         work,
         &busybox,

@@ -21,6 +21,13 @@ and from 0.7.0 on each one is tagged `vX.Y.Z` in git.
   `si_addr`, `sigaltstack`, full `siginfo_t`, queued real-time signals
   and `sigqueue`, checked by a new test program (`sigtest.c`) against
   qemu-riscv64. This closes the user-mode work of milestone 2.
+- Speed (roadmap P2-P4): a translation cache invalidated by page, an IR
+  optimizer, and a JIT that compiles hot blocks to WebAssembly, run by
+  wasmtime in the CLI and by the browser in the playground. The `cpu`
+  benchmark: 53 s interpreted, 4.1 s with the JIT; 6.4 s in the browser.
+- The playground compiles hot code (`?jit=0` interprets everything), its
+  metrics panel shows compiled blocks, and its worker runs slices of up to
+  8 ms without `setTimeout`'s 4 ms clamp between them.
 
 ## [0.7.0] - 2026-12-04
 
