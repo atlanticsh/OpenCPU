@@ -41,6 +41,7 @@
 
 #![forbid(unsafe_code)]
 
+mod cache;
 mod elf;
 mod errno;
 mod events;
@@ -50,6 +51,7 @@ mod fs;
 mod futex;
 mod hash;
 mod host;
+pub mod jit;
 mod memory;
 mod mm;
 mod pipe;
@@ -64,6 +66,9 @@ mod tty;
 pub use elf::{LoadError, LoadedElf};
 pub use fs::{Device, Fs, Ino, Node, NodeKind, ROOT, Timespec};
 pub use host::{Host, WOULD_BLOCK};
+pub use jit::JitEngine;
+#[cfg(feature = "wasmtime")]
+pub use jit::WasmtimeJit;
 pub use memory::{GuestMemory, PAGE_SIZE};
 pub use process::{Exit, Pid, Process, Signal, StepStatus};
 pub use tar::TarError;

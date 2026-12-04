@@ -298,7 +298,23 @@ fn lifted(word: u32, len: u64, pc: u64, regs: &mut RegFile, mem: &mut FlatMemory
         _ => None,
     });
     block.validate().expect("lifter produced an invalid block");
-    match Interpreter::new().run(&block, regs, mem).unwrap() {
+    // The optimized block must do exactly the same.
+    let mut optimized = block.clone();
+    opencpu_opt::optimize(&mut optimized);
+    optimized
+        .validate()
+        .expect("optimizer produced an invalid block");
+    let (mut r2, mut m2) = (regs.clone(), mem.clone());
+    let exit = Interpreter::new().run(&block, regs, mem).unwrap();
+    let exit2 = Interpreter::new()
+        .run(&optimized, &mut r2, &mut m2)
+        .unwrap();
+    assert_eq!(
+        (exit, &*regs, &*mem),
+        (exit2, &r2, &m2),
+        "optimized block differs"
+    );
+    match exit {
         BlockExit::Jump(target) => Outcome::Next(target),
         BlockExit::Exit {
             reason,

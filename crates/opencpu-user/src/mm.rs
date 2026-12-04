@@ -150,7 +150,7 @@ pub(crate) fn mmap(
         .map_area(start, start + map_len, prot, shared, backing, name);
     write_back(p, wb);
     if exec_replaced {
-        p.flush_translations();
+        p.invalidate_code(start, start + map_len);
     }
     start as i64
 }
@@ -164,7 +164,7 @@ pub(crate) fn munmap(p: &mut Process, addr: u64, len: u64) -> i64 {
     let wb = p.mem.unmap(addr, len);
     write_back(p, wb);
     if exec {
-        p.flush_translations();
+        p.invalidate_code(addr, addr.saturating_add(len));
     }
     0
 }
@@ -181,7 +181,7 @@ pub(crate) fn mprotect(p: &mut Process, addr: u64, len: u64, prot: u64) -> i64 {
     match p.mem.protect(addr, len, Prot(prot as u8 & 7)) {
         Ok(()) => {
             if exec {
-                p.flush_translations();
+                p.invalidate_code(addr, addr.saturating_add(len));
             }
             0
         }
@@ -220,11 +220,18 @@ pub(crate) fn mremap(
         Remap::InPlace
     };
     let exec = p.mem.has_exec(old, old_len);
+    let replaced = match mode {
+        Remap::Fixed(at) => p.mem.has_exec(at, new_len),
+        _ => false,
+    };
     match p.mem.remap(old, old_len, new_len, mode) {
         Ok((at, wb)) => {
             write_back(p, wb);
             if exec {
-                p.flush_translations();
+                p.invalidate_code(old, old + old_len);
+            }
+            if exec || replaced {
+                p.invalidate_code(at, at + new_len);
             }
             at as i64
         }

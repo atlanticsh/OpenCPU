@@ -3,7 +3,9 @@
 
 use std::collections::VecDeque;
 
-use opencpu_user::{Exit, Fs, Host, Process, ROOT, Signal, StepStatus, WOULD_BLOCK};
+use opencpu_user::{
+    Exit, Fs, Host, Ino, LoadError, Process, ROOT, Signal, StepStatus, WOULD_BLOCK,
+};
 
 /// Collects stdout and stderr, with a fixed clock and fixed randomness.
 /// As a terminal (`tty`), it hands out queued keystrokes and reports
@@ -64,6 +66,50 @@ impl Host for TestHost {
     }
 }
 
+thread_local! {
+    /// Whether processes made by this test thread compile every block.
+    static JIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs a test with the JIT compiling every block from its first run.
+#[cfg(feature = "wasmtime")]
+fn with_jit(test: fn()) {
+    JIT.set(true);
+    test();
+}
+
+/// Gives a new process the JIT if the test asked for it.
+fn prepare(process: Result<Process, LoadError>) -> Result<Process, LoadError> {
+    #[allow(unused_mut)]
+    let mut process = process?;
+    #[cfg(feature = "wasmtime")]
+    if JIT.get() {
+        process.set_jit(Box::new(opencpu_user::WasmtimeJit::new().unwrap()));
+        process.set_jit_threshold(1);
+    }
+    Ok(process)
+}
+
+fn load(
+    elf: &[u8],
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    random: [u8; 16],
+) -> Result<Process, LoadError> {
+    prepare(Process::load(elf, argv, envp, random))
+}
+
+fn load_with_fs(
+    fs: Fs,
+    cwd: Ino,
+    elf: &[u8],
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    random: [u8; 16],
+) -> Result<Process, LoadError> {
+    prepare(Process::load_with_fs(fs, cwd, elf, argv, envp, random))
+}
+
 fn read(path: &str) -> Vec<u8> {
     let full = format!("{}/{path}", env!("CARGO_MANIFEST_DIR"));
     std::fs::read(&full).unwrap_or_else(|e| panic!("{full}: {e}"))
@@ -71,13 +117,23 @@ fn read(path: &str) -> Vec<u8> {
 
 fn run(elf: &[u8], argv: &[&[u8]]) -> (Exit, TestHost) {
     let mut host = TestHost::default();
-    let mut process = Process::load(elf, argv, &[b"HOME=/"], [7; 16]).expect("load");
+    let mut process = load(elf, argv, &[b"HOME=/"], [7; 16]).expect("load");
     let exit = process.run(&mut host).expect("interpreter error");
     (exit, host)
 }
 
 #[test]
 fn argv_and_auxv() {
+    argv_and_auxv_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn argv_and_auxv_jit() {
+    with_jit(argv_and_auxv_body);
+}
+
+fn argv_and_auxv_body() {
     let (exit, host) = run(
         &read("tests/programs/args.elf"),
         &[b"args", b"one", b"two words", b"three"],
@@ -89,6 +145,16 @@ fn argv_and_auxv() {
 
 #[test]
 fn hello_world_in_c_with_musl() {
+    hello_world_in_c_with_musl_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn hello_world_in_c_with_musl_jit() {
+    with_jit(hello_world_in_c_with_musl_body);
+}
+
+fn hello_world_in_c_with_musl_body() {
     let (exit, host) = run(&read("tests/programs/hello.elf"), &[b"hello", b"a", b"b"]);
     assert_eq!(
         String::from_utf8_lossy(&host.stdout),
@@ -101,6 +167,16 @@ fn hello_world_in_c_with_musl() {
 
 #[test]
 fn illegal_instruction_kills_with_sigill() {
+    illegal_instruction_kills_with_sigill_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn illegal_instruction_kills_with_sigill_jit() {
+    with_jit(illegal_instruction_kills_with_sigill_body);
+}
+
+fn illegal_instruction_kills_with_sigill_body() {
     let (exit, _) = run(&read("tests/programs/illegal.elf"), &[b"illegal"]);
     assert!(matches!(
         exit,
@@ -115,6 +191,16 @@ fn illegal_instruction_kills_with_sigill() {
 /// The lifter's end-to-end programs, now through the full user-mode runtime.
 #[test]
 fn lifter_programs() {
+    lifter_programs_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn lifter_programs_jit() {
+    with_jit(lifter_programs_body);
+}
+
+fn lifter_programs_body() {
     for name in ["fib", "factorial", "sort", "bits"] {
         let dir = "../opencpu-lift-riscv/tests/programs";
         let (exit, host) = run(&read(&format!("{dir}/{name}.elf")), &[name.as_bytes()]);
@@ -126,8 +212,18 @@ fn lifter_programs() {
 
 #[test]
 fn rejects_non_executables() {
+    rejects_non_executables_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn rejects_non_executables_jit() {
+    with_jit(rejects_non_executables_body);
+}
+
+fn rejects_non_executables_body() {
     use opencpu_user::LoadError;
-    let err = |bytes: &[u8]| Process::load(bytes, &[], &[], [0; 16]).err();
+    let err = |bytes: &[u8]| load(bytes, &[], &[], [0; 16]).err();
     assert_eq!(err(b"hello"), Some(LoadError::NotElf));
     let mut x86 = read("tests/programs/args.elf");
     x86[18] = 62; // EM_X86_64
@@ -146,12 +242,22 @@ fn step_until_blocked(process: &mut Process, host: &mut TestHost) -> StepStatus 
 
 #[test]
 fn interactive_terminal_program() {
+    interactive_terminal_program_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn interactive_terminal_program_jit() {
+    with_jit(interactive_terminal_program_body);
+}
+
+fn interactive_terminal_program_body() {
     let mut host = TestHost {
         tty: true,
         ..TestHost::default()
     };
     let elf = read("tests/programs/interact.elf");
-    let mut process = Process::load(&elf, &[b"interact"], &[], [7; 16]).unwrap();
+    let mut process = load(&elf, &[b"interact"], &[], [7; 16]).unwrap();
 
     // Waits at the prompt until there is input.
     assert_eq!(
@@ -185,12 +291,22 @@ fn interactive_terminal_program() {
 
 #[test]
 fn ctrl_c_interrupts_a_read() {
+    ctrl_c_interrupts_a_read_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn ctrl_c_interrupts_a_read_jit() {
+    with_jit(ctrl_c_interrupts_a_read_body);
+}
+
+fn ctrl_c_interrupts_a_read_body() {
     let mut host = TestHost {
         tty: true,
         ..TestHost::default()
     };
     let elf = read("tests/programs/interact.elf");
-    let mut process = Process::load(&elf, &[b"interact"], &[], [7; 16]).unwrap();
+    let mut process = load(&elf, &[b"interact"], &[], [7; 16]).unwrap();
     step_until_blocked(&mut process, &mut host);
     host.input.extend(b"An\x03");
     let status = step_until_blocked(&mut process, &mut host);
@@ -210,6 +326,16 @@ fn ctrl_c_interrupts_a_read() {
 
 #[test]
 fn piped_stdin_is_not_a_terminal() {
+    piped_stdin_is_not_a_terminal_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn piped_stdin_is_not_a_terminal_jit() {
+    with_jit(piped_stdin_is_not_a_terminal_body);
+}
+
+fn piped_stdin_is_not_a_terminal_body() {
     // No terminal: no echo, no line discipline, and stdin is empty.
     let (exit, host) = run(&read("tests/programs/interact.elf"), &[b"interact"]);
     assert_eq!(exit, Exit::Code(1));
@@ -218,12 +344,22 @@ fn piped_stdin_is_not_a_terminal() {
 
 #[test]
 fn file_system_matches_linux() {
+    file_system_matches_linux_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn file_system_matches_linux_jit() {
+    with_jit(file_system_matches_linux_body);
+}
+
+fn file_system_matches_linux_body() {
     // fstest works in its current directory; under qemu it ran in an empty
     // temporary directory, here it runs in /tmp.
     let fs = Fs::new();
     let tmp = fs.lookup(ROOT, b"/tmp", true).unwrap();
     let elf = read("tests/programs/fstest.elf");
-    let mut process = Process::load_with_fs(fs, tmp, &elf, &[b"fstest"], &[], [7; 16]).unwrap();
+    let mut process = load_with_fs(fs, tmp, &elf, &[b"fstest"], &[], [7; 16]).unwrap();
     let mut host = TestHost::default();
     let exit = process.run(&mut host).unwrap();
     assert_eq!(
@@ -238,8 +374,18 @@ fn file_system_matches_linux() {
 
 #[test]
 fn memory_matches_linux() {
+    memory_matches_linux_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn memory_matches_linux_jit() {
+    with_jit(memory_matches_linux_body);
+}
+
+fn memory_matches_linux_body() {
     let elf = read("tests/programs/memtest.elf");
-    let mut process = Process::load(&elf, &[b"memtest"], &[], [7; 16]).unwrap();
+    let mut process = load(&elf, &[b"memtest"], &[], [7; 16]).unwrap();
     let mut host = TestHost::default();
     let exit = process.run(&mut host).unwrap();
     assert_eq!(
@@ -252,8 +398,18 @@ fn memory_matches_linux() {
 
 #[test]
 fn threads_match_linux() {
+    threads_match_linux_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn threads_match_linux_jit() {
+    with_jit(threads_match_linux_body);
+}
+
+fn threads_match_linux_body() {
     let elf = read("tests/programs/threadtest.elf");
-    let mut process = Process::load(&elf, &[b"threadtest"], &[], [7; 16]).unwrap();
+    let mut process = load(&elf, &[b"threadtest"], &[], [7; 16]).unwrap();
     let mut host = TestHost::default();
     let exit = process.run(&mut host).unwrap();
     assert_eq!(
@@ -266,8 +422,18 @@ fn threads_match_linux() {
 
 #[test]
 fn events_and_timers_match_linux() {
+    events_and_timers_match_linux_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn events_and_timers_match_linux_jit() {
+    with_jit(events_and_timers_match_linux_body);
+}
+
+fn events_and_timers_match_linux_body() {
     let elf = read("tests/programs/evtest.elf");
-    let mut process = Process::load(&elf, &[b"evtest"], &[], [7; 16]).unwrap();
+    let mut process = load(&elf, &[b"evtest"], &[], [7; 16]).unwrap();
     let mut host = TestHost::default();
     let exit = process.run(&mut host).unwrap();
     assert_eq!(
@@ -280,8 +446,18 @@ fn events_and_timers_match_linux() {
 
 #[test]
 fn signals_match_linux() {
+    signals_match_linux_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn signals_match_linux_jit() {
+    with_jit(signals_match_linux_body);
+}
+
+fn signals_match_linux_body() {
     let elf = read("tests/programs/sigtest.elf");
-    let mut process = Process::load(&elf, &[b"sigtest"], &[], [7; 16]).unwrap();
+    let mut process = load(&elf, &[b"sigtest"], &[], [7; 16]).unwrap();
     let mut host = TestHost::default();
     let exit = process.run(&mut host).unwrap();
     assert_eq!(
@@ -294,12 +470,21 @@ fn signals_match_linux() {
 
 #[test]
 fn processes_pipes_and_signals_match_linux() {
+    processes_pipes_and_signals_match_linux_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn processes_pipes_and_signals_match_linux_jit() {
+    with_jit(processes_pipes_and_signals_match_linux_body);
+}
+
+fn processes_pipes_and_signals_match_linux_body() {
     // proctest runs itself with execve, by the path in argv[0].
     let elf = read("tests/programs/proctest.elf");
     let mut fs = Fs::new();
     fs.write_file(b"/bin/proctest", &elf, 0o755).unwrap();
-    let mut process =
-        Process::load_with_fs(fs, ROOT, &elf, &[b"/bin/proctest"], &[], [7; 16]).unwrap();
+    let mut process = load_with_fs(fs, ROOT, &elf, &[b"/bin/proctest"], &[], [7; 16]).unwrap();
     let mut host = TestHost::default();
     let exit = process.run(&mut host).unwrap();
     assert_eq!(

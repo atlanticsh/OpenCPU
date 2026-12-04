@@ -12,6 +12,9 @@ cd "$(dirname "$0")"
 QEMU=${QEMU:-qemu-riscv64-static}
 # memtest crashes children on purpose: no core files.
 ulimit -c 0
+# proctest expects SIGPIPE's default action, which some shells and tools
+# leave ignored for their children.
+trap - PIPE
 
 for src in args illegal; do
     clang --target=riscv64-linux-gnu -march=rv64ic -mabi=lp64 -c "$src.s" -o "$src.o"

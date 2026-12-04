@@ -10,6 +10,31 @@
 
 use opencpu_user::{Exit, Fs, Host, Process, ROOT};
 
+thread_local! {
+    /// Whether processes made by this test thread run hot code compiled.
+    static JIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `Process::load_with_fs`, with the JIT if the test asked for it
+/// (compiling blocks after 50 runs).
+fn load_with_fs(
+    fs: Fs,
+    cwd: opencpu_user::Ino,
+    elf: &[u8],
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    random: [u8; 16],
+) -> Result<Process, opencpu_user::LoadError> {
+    #[allow(unused_mut)]
+    let mut process = Process::load_with_fs(fs, cwd, elf, argv, envp, random)?;
+    #[cfg(feature = "wasmtime")]
+    if JIT.get() {
+        process.set_jit(Box::new(opencpu_user::WasmtimeJit::new().unwrap()));
+        process.set_jit_threshold(50);
+    }
+    Ok(process)
+}
+
 #[derive(Default)]
 struct Output {
     stdout: Vec<u8>,
@@ -73,6 +98,17 @@ print(sum(got), len(got), threading.active_count())
 
 #[test]
 fn python_matches_linux() {
+    python_matches_linux_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn python_matches_linux_jit() {
+    JIT.set(true);
+    python_matches_linux_body();
+}
+
+fn python_matches_linux_body() {
     let Some(path) = std::env::var_os("OPENCPU_PYTHON") else {
         assert!(
             std::env::var_os("OPENCPU_REQUIRE_PYTHON").is_none(),
@@ -88,7 +124,7 @@ fn python_matches_linux() {
         .unwrap();
     let tmp = fs.lookup(ROOT, b"/tmp", true).unwrap();
     let python = fs.read_file(b"/usr/bin/python3.14").unwrap().to_vec();
-    let mut process = Process::load_with_fs(
+    let mut process = load_with_fs(
         fs,
         tmp,
         &python,

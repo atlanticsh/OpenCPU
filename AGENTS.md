@@ -35,7 +35,9 @@ vision. Both are in Portuguese.
 | `crates/opencpu-user` | User mode: ELF loader, syscalls, memory, fs, processes, signals, tty |
 | `crates/opencpu-cli` | `opencpu` binary (`opencpu run [--image TAR] [--cwd DIR] [--stats] [--strace] PROGRAM`) |
 | `crates/opencpu-wasm` | `wasm-bindgen` bindings (`GuestProcess`) for the browser |
-| `crates/opencpu-runtime`, `-system`, `-opt`, `-backend-*`, `-*-aarch64`, `-*-x86`, `opencpu` | Placeholders that reserve the crate names |
+| `crates/opencpu-opt` | IR optimizer (forwarding, folding, dead writes and code) |
+| `crates/opencpu-backend-wasm` | IR → WebAssembly modules (the JIT's code generator); differential test under wasmtime |
+| `crates/opencpu-runtime`, `-system`, `-backend-cranelift`, `-*-aarch64`, `-*-x86`, `opencpu` | Placeholders that reserve the crate names |
 | `examples/hello` | Browser demo: Vite + React + xterm.js, guest in a Web Worker (Bun) |
 | `bench/` | Benchmarks against native and `qemu-riscv64` |
 | `docs/` | Vision, CPU requirements of the IR, roadmap (Portuguese) |
@@ -61,6 +63,7 @@ variable is set, and fail if the `REQUIRE` variant is set:
 | Python 3 (Alpine) | `crates/opencpu-user/tests/python/fetch.sh DIR` | `OPENCPU_PYTHON=DIR/python.tar`, `OPENCPU_REQUIRE_PYTHON=1` (about 60 s in release) |
 | Encodings vs. LLVM | needs `llvm-mc` | `LLVM_MC`, `OPENCPU_REQUIRE_LLVM_MC=1` |
 | Differential fuzzing | — | `OPENCPU_DIFF_CASES`, `OPENCPU_DIFF_WORDS` (more cases) |
+| Optimizer / JIT vs. interpreter | — | `OPENCPU_OPT_CASES`, `OPENCPU_JIT_CASES` (more cases) |
 
 Ask before downloading anything new, and say what, from where and how big.
 
@@ -80,6 +83,11 @@ Ask before downloading anything new, and say what, from where and how big.
   (`crates/opencpu-lift-riscv/tests/riscv-tests/build.sh`), the differential
   test against an independent reference model, and `llvm-mc` encodings.
 - `TestHost` in `tests/run.rs` has a deterministic clock and randomness.
+- The JIT is tested three ways: `opencpu-backend-wasm`'s differential test
+  (random blocks compiled and run under wasmtime against the interpreter),
+  the `*_jit` variants of the user-mode tests (every block compiled from
+  its first run; they need the `wasmtime` feature, which a workspace build
+  turns on through the CLI), and the playground in a browser.
 
 ## Code conventions
 

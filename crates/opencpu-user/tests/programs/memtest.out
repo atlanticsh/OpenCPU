@@ -24,4 +24,5 @@ shared write reaches the file: aSHARED, child's: #, size 4196
 maps: file mapping 1, stack 1
 shared writable map of read-only fd: Permission denied
 generated code: 42 43
+code rewritten in place: 50 51 52
 brk: grew 12288, last byte 5, beyond: signal 11

@@ -1,0 +1,123 @@
+//! Running hot blocks as WebAssembly.
+//!
+//! The interpreter counts how often each block runs. A block that runs
+//! [`HOT`] times is queued, and queued blocks are compiled together by
+//! [`opencpu_backend_wasm`] into one module, which a [`JitEngine`] (wasmtime
+//! natively, the browser's own engine on the web) instantiates. From then
+//! on the block runs as Wasm, and compiled blocks jump to each other
+//! without coming back to the runtime until something needs it: a system
+//! call, a fault, a block that is not compiled, or the end of the slice.
+//!
+//! The backend documents the ABI. Here: per process, a context (the lookup
+//! table from guest addresses to compiled blocks) in the engine's state
+//! memory; table slots handed out in order and never reused; and the
+//! helpers' meaning, shared by every engine ([`load`], [`store`],
+//! [`float`]).
+
+use opencpu_backend_wasm as backend;
+use opencpu_interp::Memory;
+
+use crate::memory::GuestMemory;
+
+/// Runs after which a block is compiled.
+pub(crate) const HOT: u32 = 50;
+/// Hot blocks compiled together: compiling has a cost per module, and
+/// wasmtime compiles a module's functions in parallel.
+pub(crate) const BATCH: usize = 64;
+/// Interpreted blocks after which queued blocks are compiled even if the
+/// batch is not full, so that a small program's few hot loops do not wait.
+pub(crate) const BATCH_WAIT: u64 = 100_000;
+
+/// What runs compiled blocks: instantiates modules and calls their
+/// functions, with the backend's imports (see [`opencpu_backend_wasm`]).
+pub trait JitEngine {
+    /// Instantiates a module compiled for table slots `first_slot` to
+    /// `first_slot + count - 1`, growing the table if needed.
+    fn load(&mut self, wasm: &[u8], first_slot: u32, count: u32) -> Result<(), String>;
+
+    /// Allocates a context of
+    /// [`CTX_SIZE`](opencpu_backend_wasm::CTX_SIZE) bytes in the state
+    /// memory, at or after [`STATE_SIZE`](opencpu_backend_wasm::STATE_SIZE),
+    /// every byte 0xff (an empty lookup table). Returns its offset.
+    fn new_context(&mut self) -> u32;
+
+    /// Frees a context from [`JitEngine::new_context`].
+    fn free_context(&mut self, ctx: u32);
+
+    /// Writes `data` to the state memory at `offset`.
+    fn write_state(&mut self, offset: u32, data: &[u8]);
+
+    /// Reads the state memory at `offset` into `buf`.
+    fn read_state(&mut self, offset: u32, buf: &mut [u8]);
+
+    /// Calls the block in `slot` with context `ctx` and returns the
+    /// [`ExitCode`](opencpu_backend_wasm::ExitCode) number. The helpers
+    /// work on `mem` while it runs (see [`load`], [`store`], [`float`]).
+    ///
+    /// # Panics
+    ///
+    /// If the Wasm code traps, which is a bug in the backend.
+    fn call(&mut self, slot: u32, ctx: u32, mem: &mut GuestMemory) -> u32;
+}
+
+/// The `load` helper: the `size` bytes at `addr`, zero-extended, and
+/// whether the access faulted (then the value is
+/// [`LOAD_FAULT`](opencpu_backend_wasm::LOAD_FAULT)).
+pub fn load(mem: &mut GuestMemory, addr: i64, size: i32) -> (i64, bool) {
+    match mem.load(addr as u64, size as usize) {
+        Ok(v) => (v as i64, false),
+        Err(_) => (backend::LOAD_FAULT, true),
+    }
+}
+
+/// The `store` helper: 1 if the access faulted.
+pub fn store(mem: &mut GuestMemory, addr: i64, size: i32, value: i64) -> i32 {
+    i32::from(mem.store(addr as u64, size as usize, value as u64).is_err())
+}
+
+/// The `float` helper: the value and the exception flags.
+///
+/// # Panics
+///
+/// If `op` or `fmt` is not a number the backend uses.
+pub fn float(op: i32, fmt: i32, a: i64, b: i64, c: i64, rm: i32) -> (i64, i32) {
+    let r = opencpu_interp::float::eval(
+        backend::float_op(op as u32).expect("a float operation the backend knows"),
+        backend::float_format(fmt as u32).expect("a float format the backend knows"),
+        [a as u64 as u128, b as u64 as u128, c as u64 as u128],
+        rm as u8,
+    );
+    (r as u64 as i64, (r >> 64) as i32)
+}
+
+/// The JIT of a [`Process`](crate::Process): the engine and the table
+/// slots handed out so far.
+pub(crate) struct Jit {
+    pub engine: Box<dyn JitEngine>,
+    pub next_slot: u32,
+    /// Runs after which a block is compiled ([`HOT`] by default).
+    pub hot: u32,
+}
+
+/// Writes the lookup entry for the block at `pc` in `slot`.
+pub(crate) fn set_entry(engine: &mut dyn JitEngine, ctx: u32, pc: u64, slot: u32) {
+    let mut e = [0u8; 16];
+    e[..8].copy_from_slice(&pc.to_le_bytes());
+    e[8..12].copy_from_slice(&slot.to_le_bytes());
+    engine.write_state(ctx + backend::lookup_index(pc) * 16, &e);
+}
+
+/// Clears the lookup entry of `pc`, if it still holds `pc`.
+pub(crate) fn clear_entry(engine: &mut dyn JitEngine, ctx: u32, pc: u64) {
+    let at = ctx + backend::lookup_index(pc) * 16;
+    let mut old = [0u8; 8];
+    engine.read_state(at, &mut old);
+    if u64::from_le_bytes(old) == pc {
+        engine.write_state(at, &[0xff; 8]);
+    }
+}
+
+#[cfg(feature = "wasmtime")]
+mod wasmtime_engine;
+#[cfg(feature = "wasmtime")]
+pub use wasmtime_engine::WasmtimeJit;

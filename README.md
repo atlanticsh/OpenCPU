@@ -41,7 +41,10 @@ programs run through the decoder, lifter, IR and interpreter: static musl C
 programs, BusyBox's shell with pipes, processes and signals, and Alpine's
 dynamically linked `python3`. The official riscv-tests suites `rv64ui`, `rv64um`,
 `rv64ua`, `rv64uf`, `rv64ud` and `rv64uc` pass.
-The Wasm and Cranelift backends are not written yet.
+Hot code is compiled to WebAssembly (`opencpu-backend-wasm`) and run by
+wasmtime in the CLI or by the browser's engine: integer code runs within 3×
+of qemu-riscv64 (see [bench](bench/README.md)). The Cranelift backend is not
+written yet.
 
 Run a RISC-V Linux executable:
 

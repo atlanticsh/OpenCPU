@@ -10,8 +10,15 @@ keywords.workspace = true
 categories.workspace = true
 readme = "README.md"
 
+[features]
+# The JIT outside the browser: compiled blocks run on wasmtime.
+wasmtime = ["dep:wasmtime"]
+
 [dependencies]
 opencpu-decode-riscv.workspace = true
 opencpu-interp.workspace = true
 opencpu-ir.workspace = true
 opencpu-lift-riscv.workspace = true
+opencpu-opt.workspace = true
+opencpu-backend-wasm.workspace = true
+wasmtime = { workspace = true, optional = true }

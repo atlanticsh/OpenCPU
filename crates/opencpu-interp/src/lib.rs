@@ -21,8 +21,8 @@
 
 extern crate alloc;
 
-mod eval;
-mod float;
+pub mod eval;
+pub mod float;
 mod memory;
 mod regs;
 

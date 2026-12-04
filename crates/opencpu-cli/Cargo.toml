@@ -15,6 +15,11 @@ publish = false
 name = "opencpu"
 path = "src/main.rs"
 
+[features]
+default = ["jit"]
+# Compile hot guest code to WebAssembly and run it on wasmtime.
+jit = ["opencpu-user/wasmtime"]
+
 [dependencies]
 opencpu-interp.workspace = true
 opencpu-user.workspace = true

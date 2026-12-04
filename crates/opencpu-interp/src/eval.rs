@@ -1,5 +1,8 @@
 //! Integer semantics. Every value is a `u128` holding its type's width in the
 //! low bits, with the bits above zero.
+//!
+//! Public so that other tools give operations exactly the interpreter's
+//! meaning: the optimizer folds constants with these functions.
 
 use opencpu_ir::{AtomicRmwOp, BinaryOp, ConvertOp, IntCC, Type, UnaryOp};
 
@@ -21,7 +24,8 @@ fn umulhi128(a: u128, b: u128) -> u128 {
     hi_hi + (lo_hi >> 64) + (hi_lo >> 64) + (mid >> 64)
 }
 
-pub(crate) fn unary(op: UnaryOp, ty: Type, x: u128) -> u128 {
+/// The result of [`Op::Unary`](opencpu_ir::Op::Unary) on `x` of type `ty`.
+pub fn unary(op: UnaryOp, ty: Type, x: u128) -> u128 {
     let bits = ty.bits();
     let r = match op {
         UnaryOp::Not => !x,
@@ -34,8 +38,10 @@ pub(crate) fn unary(op: UnaryOp, ty: Type, x: u128) -> u128 {
     r & ty.mask()
 }
 
-/// `None` when a division precondition is violated.
-pub(crate) fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
+/// The result of [`Op::Binary`](opencpu_ir::Op::Binary) on `a` and `b` of
+/// type `ty` (the type of `a`). `None` when a division precondition is
+/// violated.
+pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
     let bits = ty.bits();
     let wide = bits == 128;
     let amount = || b % u128::from(bits);
@@ -104,7 +110,7 @@ pub(crate) fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
 }
 
 /// The value an atomic read-modify-write stores, given the old one.
-pub(crate) fn atomic_rmw(op: AtomicRmwOp, ty: Type, old: u128, value: u128) -> u128 {
+pub fn atomic_rmw(op: AtomicRmwOp, ty: Type, old: u128, value: u128) -> u128 {
     let r = match op {
         AtomicRmwOp::Xchg => value,
         AtomicRmwOp::Add => old.wrapping_add(value),
@@ -132,7 +138,9 @@ pub(crate) fn atomic_rmw(op: AtomicRmwOp, ty: Type, old: u128, value: u128) -> u
     r & ty.mask()
 }
 
-pub(crate) fn cmp(cond: IntCC, ty: Type, a: u128, b: u128) -> bool {
+/// The result of [`Op::Cmp`](opencpu_ir::Op::Cmp) on `a` and `b` of type
+/// `ty`.
+pub fn cmp(cond: IntCC, ty: Type, a: u128, b: u128) -> bool {
     let (sa, sb) = (sext(ty, a), sext(ty, b));
     match cond {
         IntCC::Eq => a == b,
@@ -148,7 +156,9 @@ pub(crate) fn cmp(cond: IntCC, ty: Type, a: u128, b: u128) -> bool {
     }
 }
 
-pub(crate) fn convert(op: ConvertOp, from: Type, to: Type, x: u128) -> u128 {
+/// The result of [`Op::Convert`](opencpu_ir::Op::Convert) of `x` from type
+/// `from` to type `to`.
+pub fn convert(op: ConvertOp, from: Type, to: Type, x: u128) -> u128 {
     match op {
         ConvertOp::Zext => x,
         ConvertOp::Sext => sext(from, x) as u128 & to.mask(),

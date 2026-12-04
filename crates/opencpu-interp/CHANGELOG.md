@@ -8,6 +8,13 @@ is the first of them published to crates.io.
 
 ## [Unreleased]
 
+### Added
+
+- `eval` and `float` are public, so that other tools (the optimizer's
+  constant folding, the JIT's helpers) give operations exactly the
+  interpreter's meaning.
+- `RegFile::set_bytes`, to load every register from raw bytes.
+
 ## [0.4.0] - 2026-12-03
 
 ### Added

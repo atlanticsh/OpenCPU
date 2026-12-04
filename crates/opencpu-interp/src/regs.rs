@@ -71,6 +71,16 @@ impl RegFile {
         &self.bytes
     }
 
+    /// Sets every register from raw bytes laid out as [`RegFile::bytes`]
+    /// (a snapshot, or registers a compiled block left in memory).
+    ///
+    /// # Panics
+    ///
+    /// If `bytes` is not exactly as long as the register file.
+    pub fn set_bytes(&mut self, bytes: &[u8]) {
+        self.bytes.copy_from_slice(bytes);
+    }
+
     pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
         &mut self.bytes
     }

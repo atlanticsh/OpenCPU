@@ -183,6 +183,22 @@ int main(void) {
     }
     printf("generated code: %d %d\n", results[0], results[1]);
 
+    // Rewritten in place on a writable and executable page, made visible by
+    // __riscv_flush_icache (through __builtin___clear_cache) or fence.i.
+    uint32_t *rwx = mmap(NULL, PAGE, PROT_READ | PROT_WRITE | PROT_EXEC,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int rewritten[3];
+    for (int n = 0; n < 3; n++) {
+        rwx[0] = 0x00000513 | (uint32_t)(50 + n) << 20;
+        rwx[1] = 0x00008067;
+        if (n == 2)
+            __asm__ volatile("fence.i" ::: "memory");
+        else
+            __builtin___clear_cache((char *)rwx, (char *)(rwx + 2));
+        rewritten[n] = ((int (*)(void))rwx)();
+    }
+    printf("code rewritten in place: %d %d %d\n", rewritten[0], rewritten[1], rewritten[2]);
+
     // The heap (musl's sbrk only reports the break: call brk directly).
     char *heap = (char *)syscall(SYS_brk, 0);
     char *end = (char *)syscall(SYS_brk, heap + 3 * PAGE);

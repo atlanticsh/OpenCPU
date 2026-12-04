@@ -11,6 +11,15 @@ against the same program's output under qemu-riscv64.
 
 ### Added
 
+- A JIT: blocks that run 50 times are compiled in batches to WebAssembly
+  (`opencpu-backend-wasm`) and run by a `JitEngine` (`Process::set_jit`,
+  `set_jit_threshold`, `blocks_compiled`); `WasmtimeJit` with the
+  `wasmtime` feature. The `cpu` benchmark runs 13× faster (53 s to 4.1 s).
+- Blocks are optimized (`opencpu-opt`) before they run.
+- The translation cache is indexed by page and links blocks to their
+  successors: `munmap`, `mprotect` and `mremap` drop only the blocks of the
+  pages they change, and `fence.i` only those of code pages written since.
+- `riscv_flush_icache` (what `__builtin___clear_cache` calls).
 - Handlers for faults: `SIGSEGV` with the faulting address and
   `SEGV_MAPERR`/`SEGV_ACCERR` (loads, stores, instruction fetches),
   `SIGILL` and `SIGTRAP` at the instruction. Returning from the handler
@@ -26,6 +35,11 @@ against the same program's output under qemu-riscv64.
 - Queued real-time signals, each with its own `siginfo`;
   `rt_sigqueueinfo`, `rt_tgsigqueueinfo` (`sigqueue`) and
   `rt_sigpending`.
+
+### Changed
+
+- `Process::blocks_translated` counts every block translated so far,
+  including those dropped since (it was the cache's size, 0 at exit).
 
 ### Fixed
 

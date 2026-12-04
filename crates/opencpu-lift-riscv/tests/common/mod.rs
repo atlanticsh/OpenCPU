@@ -55,8 +55,24 @@ pub struct Run {
 }
 
 /// Runs a static Linux RV64 executable block by block through the lifter and
-/// the IR interpreter until it exits.
+/// the IR interpreter until it exits, once with the blocks as lifted and once
+/// optimized, which must not change anything.
 pub fn run_program(elf: &[u8]) -> Run {
+    let raw = run_program_with(elf, false);
+    let optimized = run_program_with(elf, true);
+    assert_eq!(
+        raw.stdout, optimized.stdout,
+        "optimized blocks changed stdout"
+    );
+    assert_eq!(
+        raw.status, optimized.status,
+        "optimized blocks changed the status"
+    );
+    assert_eq!(raw.blocks_executed, optimized.blocks_executed);
+    raw
+}
+
+fn run_program_with(elf: &[u8], optimize: bool) -> Run {
     let mut mem = FlatMemory::new(MEM_BASE, MEM_SIZE);
     let mut pc = load_elf(elf, &mut mem);
     let mut regs = RegFile::new(&REGS);
@@ -68,9 +84,16 @@ pub fn run_program(elf: &[u8]) -> Run {
     let x = |regs: &RegFile, r: Reg| regs.get(reg_id(r)) as u64;
 
     for blocks_executed in 0..10_000_000 {
-        let block = cache
-            .entry(pc)
-            .or_insert_with(|| lift_block(pc, DEFAULT_MAX_INSTS, |a| mem.fetch_u16(a)));
+        let block = cache.entry(pc).or_insert_with(|| {
+            let mut block = lift_block(pc, DEFAULT_MAX_INSTS, |a| mem.fetch_u16(a));
+            if optimize {
+                opencpu_opt::optimize(&mut block);
+                block
+                    .validate()
+                    .expect("optimizer produced an invalid block");
+            }
+            block
+        });
         match interp.run(block, &mut regs, &mut mem).unwrap() {
             BlockExit::Jump(target) => pc = target,
             BlockExit::Exit {

@@ -15,7 +15,7 @@ com a de um Linux de verdade (qemu-riscv64), como já fazemos.
 | Área | Estado |
 |---|---|
 | CPU | RV64GC completo (I, M, A, F, D, C, Zicsr, Zifencei). Decoder validado contra o `llvm-mc`; riscv-tests oficiais passando |
-| Execução | Interpretador da IR: ~13-16 M instruções/s, **dezenas de vezes mais lento que o qemu** (que tem JIT): 40-90× antes do P1, cerca de 20% menos depois |
+| Execução | Interpretador da IR com otimizador, e **JIT para Wasm**: blocos quentes viram módulos WebAssembly (wasmtime no CLI, o motor do navegador na web). Código inteiro a 2,8× do qemu (`cpu`: 220 M instruções/s), ponto flutuante e memória a 6-9× (helpers) |
 | Binários | ELF estático, static-pie e **dinâmico** (`ld-musl` + `.so`) |
 | Processos | `fork`/`vfork`, `execve` (ELF e `#!`), `wait4`, grupos e sessões, escalonador round-robin |
 | Threads | `clone` com `CLONE_THREAD`, `futex` completo (wait/wake/requeue/wake-op, bitset, timeout), TLS, `pthread_join`, sinais por thread, `exit_group`; uma thread por vez, sem paralelismo |
@@ -79,9 +79,9 @@ Sem isso o produto não é viável: Python leva ~8 s só para abrir.
 | # | Entrega | Ganho esperado | Tam. |
 |---|---|---|---|
 | P1 | ✅ Memória rápida: TLB de software na frente de uma tabela de páginas com hash rápido, loads e stores sem passar pelo caminho genérico; hash rápido no cache de blocos. **Medido:** 6-21% nos programas que só calculam (o custo agora está no interpretador, não na memória) e 2,4× no teste do Python (de 142 s para 60 s, por não copiar arquivos inteiros a cada `mmap`) | 1,5-2× no interpretador | P |
-| P2 | Encadeamento de blocos e cache de tradução por página, invalidação fina (SMC, `munmap`, `mprotect`) | Menos despachos; base para o JIT | M |
-| P3 | Otimizações da IR (`opencpu-opt`): propagação de constantes, eliminação de código morto, flags de FP só quando lidas, fusão de extensões 32 bits | 1,5-3× | M |
-| P4 | **JIT para Wasm** (`opencpu-backend-wasm`, fase C): blocos quentes viram módulos Wasm instanciados em tempo de execução, regiões maiores (traces) depois | 10-30×: meta de ficar a 2-5× do qemu | G |
+| P2 | ✅ Encadeamento de blocos e cache de tradução por página, invalidação fina (`munmap`, `mprotect`, `mremap` por página; `fence.i` só nas páginas de código escritas). **Medido:** sem ganho no interpretador (o custo está nas operações), é a base do JIT | Menos despachos; base para o JIT | M |
+| P3 | ✅ Otimizações da IR (`opencpu-opt`): encaminhamento de registradores, propagação de constantes, escritas de registrador mortas (mantendo falhas precisas), código morto. **Medido:** 1,3× no interpretador (`cpu` 53→40 s, `fp` 14,3→11,2 s); o laço de hash passa de 39 para 26 operações | 1,5-3× | M |
+| P4 | ✅ **JIT para Wasm** (`opencpu-backend-wasm`): blocos executados 50 vezes são compilados em lotes, um módulo por lote, com registradores em locais e tail calls entre blocos. **Medido:** `cpu` 53→4,4 s (2,8× do qemu), `sha256sum` 152×→7× do qemu, `fp` 9× do qemu; no navegador `cpu` roda em 6,4 s. Próximos: TLB inline no código gerado, regiões maiores (traces) | 10-30×: meta de ficar a 2-5× do qemu | G |
 | P5 | Cranelift para o CLI nativo | Paridade com qemu fora do navegador | M |
 | P6 | Snapshot e restauração (fase 3): `Process` serializável, memória copy-on-write a partir da imagem | Python pronto em milissegundos, sem pagar os 100 M instruções de inicialização | M |
 
