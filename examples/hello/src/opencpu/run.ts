@@ -1,6 +1,6 @@
-import type { FromWorker, Source, ToWorker } from './protocol'
+import type { FromWorker, Source, Stats, ToWorker } from './protocol'
 
-export type { Source }
+export type { Source, Stats }
 
 /** How a program ended: it exited, or `stop` ended it (`stopped`). */
 export type RunResult =
@@ -28,6 +28,7 @@ export function runProgram(
   envp: Array<string>,
   size: { rows: number; cols: number },
   onOutput: (fd: number, bytes: Uint8Array) => void,
+  onStats?: (stats: Stats) => void,
 ): RunningProgram {
   const worker = new Worker(new URL('./worker.ts', import.meta.url), {
     type: 'module',
@@ -45,6 +46,10 @@ export function runProgram(
       const message = event.data
       if (message.type === 'output') {
         onOutput(message.fd, message.bytes)
+        return
+      }
+      if (message.type === 'stats') {
+        onStats?.(message.stats)
         return
       }
       worker.terminate()

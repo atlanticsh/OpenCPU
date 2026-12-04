@@ -1,7 +1,7 @@
 [package]
 name = "opencpu-lift-riscv"
 description = "OpenCPU lifter from RISC-V instructions to the OpenCPU IR."
-version.workspace = true
+version = "0.5.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

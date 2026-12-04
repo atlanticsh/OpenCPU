@@ -19,8 +19,23 @@ export type ToWorker =
   | { type: 'input'; data: string }
   | { type: 'resize'; rows: number; cols: number }
 
+/** A sample of the guest's counters (totals since it started). */
+export type Stats = {
+  /** `performance.now()` in the worker when sampled. */
+  time: number
+  instructions: number
+  blocks: number
+  syscalls: number
+  translated: number
+  processes: number
+  threads: number
+  memoryUsed: number
+  memoryReserved: number
+}
+
 export type FromWorker =
   | { type: 'output'; fd: number; bytes: Uint8Array }
+  | { type: 'stats'; stats: Stats }
   | {
       type: 'exit'
       status: number

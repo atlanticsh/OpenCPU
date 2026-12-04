@@ -10,6 +10,7 @@ import init, { GuestProcess, StepResult } from '../../opencpu/opencpu_wasm.js'
 import type { FromWorker, ToWorker } from './protocol'
 
 const BLOCKS_PER_SLICE = 20_000
+const STATS_INTERVAL_MS = 500
 
 const post = (message: FromWorker, transfer: Array<Transferable> = []) =>
   self.postMessage(message, { transfer })
@@ -51,6 +52,26 @@ async function run(message: Extract<ToWorker, { type: 'run' }>) {
   guest.set_window_size(message.rows, message.cols)
   process = guest
 
+  // Counters for the page's metrics panel, sampled between slices and
+  // while the guest waits.
+  const sample = () =>
+    post({
+      type: 'stats',
+      stats: {
+        time: performance.now(),
+        instructions: guest.instructions_executed,
+        blocks: guest.blocks_executed,
+        syscalls: guest.syscalls_executed,
+        translated: guest.blocks_translated,
+        processes: guest.process_count,
+        threads: guest.thread_count,
+        memoryUsed: guest.memory_used,
+        memoryReserved: guest.memory_reserved,
+      },
+    })
+  sample()
+  const sampler = setInterval(sample, STATS_INTERVAL_MS)
+
   const start = performance.now()
   let waited = 0
   for (;;) {
@@ -64,6 +85,8 @@ async function run(message: Extract<ToWorker, { type: 'run' }>) {
       await new Promise((resolve) => setTimeout(resolve, 0))
     }
   }
+  clearInterval(sampler)
+  sample()
   post({
     type: 'exit',
     status: guest.exit_status ?? -1,

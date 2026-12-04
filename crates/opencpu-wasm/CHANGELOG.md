@@ -1,0 +1,65 @@
+# Changelog
+
+All notable changes to `opencpu-wasm` are documented here. The format
+follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
+crate uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+Versions mark the commits where each stage was complete; the crate is not
+published to crates.io or npm yet (`publish = false`).
+
+## [Unreleased]
+
+### Added
+
+- Getters for metrics: `instructions_executed`, `syscalls_executed`,
+  `blocks_translated`, `process_count`, `thread_count`, `memory_used` and
+  `memory_reserved`.
+
+## [0.4.0] - 2026-12-04
+
+### Added
+
+- `GuestProcess.fromImage`: unpacks a tar archive as the guest's file
+  system and starts a program from it (a shell that starts the others).
+
+### Changed
+
+- `set_window_size` sends `SIGWINCH` to the foreground programs when the
+  size changes, so full-screen programs such as `vi` redraw.
+- License: AGPL-3.0-only, also offered under a commercial license (was
+  MIT).
+
+## [0.3.0] - 2026-12-03
+
+### Added
+
+- `wait_ms`: after `StepResult.Blocked`, the time until a guest timer is
+  due, so a worker sleeps until input arrives or the timer expires.
+
+## [0.2.0] - 2026-12-03
+
+### Added
+
+- `push_input` for keystrokes (the guest's line discipline handles echo,
+  editing and Ctrl-C) and `set_window_size`.
+
+### Changed
+
+- `step` returns `StepResult.Running`, `Blocked` (waiting for input) or
+  `Exited`, instead of a boolean.
+
+## [0.1.0] - 2026-12-02
+
+The first version: JavaScript bindings (`wasm-bindgen`) for user mode.
+
+### Added
+
+- `GuestProcess`: loads a static RV64 Linux executable, with an output
+  callback for stdout and stderr.
+- `step(maxBlocks)`, so a Web Worker can run the guest in slices.
+- `exit_status`, `exit_description` and `blocks_executed`.
+
+[Unreleased]: https://github.com/atlanticsh/OpenCPU/commits/main/crates/opencpu-wasm
+[0.4.0]: https://github.com/atlanticsh/OpenCPU/tree/06795b2/crates/opencpu-wasm
+[0.3.0]: https://github.com/atlanticsh/OpenCPU/tree/f2b5b80/crates/opencpu-wasm
+[0.2.0]: https://github.com/atlanticsh/OpenCPU/tree/3053101/crates/opencpu-wasm
+[0.1.0]: https://github.com/atlanticsh/OpenCPU/tree/477cd89/crates/opencpu-wasm

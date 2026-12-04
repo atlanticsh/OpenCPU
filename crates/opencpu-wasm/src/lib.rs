@@ -267,4 +267,47 @@ impl GuestProcess {
     pub fn blocks_executed(&self) -> f64 {
         self.process.blocks_executed() as f64
     }
+
+    /// Guest instructions run so far, by every process.
+    #[wasm_bindgen(getter)]
+    pub fn instructions_executed(&self) -> f64 {
+        self.process.instructions_executed() as f64
+    }
+
+    /// System calls made so far.
+    #[wasm_bindgen(getter)]
+    pub fn syscalls_executed(&self) -> f64 {
+        self.process.syscalls_executed() as f64
+    }
+
+    /// Distinct blocks the running process has translated.
+    #[wasm_bindgen(getter)]
+    pub fn blocks_translated(&self) -> f64 {
+        self.process.blocks_translated() as f64
+    }
+
+    /// Processes alive or not yet collected.
+    #[wasm_bindgen(getter)]
+    pub fn process_count(&self) -> u32 {
+        self.process.process_count() as u32
+    }
+
+    /// Threads alive, in every process.
+    #[wasm_bindgen(getter)]
+    pub fn thread_count(&self) -> u32 {
+        self.process.thread_count() as u32
+    }
+
+    /// Bytes of guest memory in use (pages touched at least once), in every
+    /// process.
+    #[wasm_bindgen(getter)]
+    pub fn memory_used(&self) -> f64 {
+        self.process.memory_usage().0 as f64
+    }
+
+    /// Bytes of guest address space reserved, in every process.
+    #[wasm_bindgen(getter)]
+    pub fn memory_reserved(&self) -> f64 {
+        self.process.memory_usage().1 as f64
+    }
 }

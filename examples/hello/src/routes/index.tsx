@@ -1,5 +1,6 @@
 import { createFileRoute } from '@tanstack/react-router'
 import {
+  Activity,
   ArrowUpRight,
   Keyboard,
   Maximize2,
@@ -12,10 +13,11 @@ import {
 } from 'lucide-react'
 import { useRef, useState } from 'react'
 import type { LucideIcon } from 'lucide-react'
+import { HISTORY, MetricsPanel } from '../components/MetricsPanel'
 import { Terminal } from '../components/Terminal'
 import type { TerminalHandle } from '../components/Terminal'
 import { runProgram } from '../opencpu/run'
-import type { RunResult, RunningProgram, Source } from '../opencpu/run'
+import type { RunResult, RunningProgram, Source, Stats } from '../opencpu/run'
 
 export const Route = createFileRoute('/')({ component: Playground })
 
@@ -84,6 +86,9 @@ function Playground() {
   const [state, setState] = useState<'idle' | 'running' | 'exited'>('idle')
   const [result, setResult] = useState<RunResult | null>(null)
   const [expanded, setExpanded] = useState(false)
+  const [showMetrics, setShowMetrics] = useState(true)
+  const [samples, setSamples] = useState<Array<Stats>>([])
+  const runId = useRef(0)
 
   const title =
     selection.kind === 'upload'
@@ -98,6 +103,8 @@ function Playground() {
     lastRun.current = next
     setSelection(next)
     setResult(null)
+    setSamples([])
+    const id = ++runId.current
     setState('running')
     term.clear()
     term.focus()
@@ -132,10 +139,21 @@ function Playground() {
       // A single program's stderr shows in red. A shell writes its prompt
       // and line editing to stderr, so there it stays as is.
       const red = (fd: number) => fd === 2 && source.kind === 'elf'
-      const started = runProgram(source, argv, envp, term.size(), (fd, out) =>
-        term.write(
-          red(fd) ? `${RED}${new TextDecoder().decode(out)}${RESET}` : out,
-        ),
+      const started = runProgram(
+        source,
+        argv,
+        envp,
+        term.size(),
+        (fd, out) =>
+          term.write(
+            red(fd) ? `${RED}${new TextDecoder().decode(out)}${RESET}` : out,
+          ),
+        (stats) => {
+          // Only the run on screen: a stopped one may still send a last
+          // sample.
+          if (runId.current !== id) return
+          setSamples((all) => [...all, stats].slice(-(HISTORY + 1)))
+        },
       )
       running.current = started
       const exit = await started.done
@@ -206,50 +224,68 @@ function Playground() {
 
       <section className="relative z-10 flex min-h-0 flex-1 flex-col items-center justify-center px-3 pt-2 pb-28 sm:px-6 sm:pt-4">
         <div
-          className={
-            expanded
-              ? 'fixed inset-x-2 top-2 bottom-24 z-40 flex flex-col sm:inset-x-4 sm:top-4'
-              : 'flex max-h-[46rem] min-h-[20rem] w-full max-w-5xl flex-1 flex-col'
-          }
+          className={`flex max-h-[46rem] min-h-[20rem] w-full flex-1 gap-4 ${
+            showMetrics ? 'max-w-5xl lg:max-w-7xl' : 'max-w-5xl'
+          }`}
         >
-          <div className="flex h-full flex-col overflow-hidden rounded-2xl border border-line bg-surface/85 shadow-[0_40px_120px_-30px_rgba(0,0,0,0.9)] ring-1 ring-white/[0.03] backdrop-blur-xl">
-            <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3.5">
-              <SquareTerminal className="size-4 text-muted" aria-hidden />
-              <span className="truncate font-mono text-[13px] text-[#c6c6c6]">
-                {title}
-              </span>
-              <StatusPill state={state} result={result} />
-              <div className="ml-auto flex items-center gap-0.5">
-                <WindowButton
-                  label="Restart"
-                  icon={RotateCcw}
-                  onClick={() => void start(lastRun.current)}
-                />
-                <WindowButton
-                  label={expanded ? 'Exit full screen' : 'Full screen'}
-                  icon={expanded ? Minimize2 : Maximize2}
-                  onClick={() => {
-                    setExpanded(!expanded)
-                    terminal.current?.focus()
-                  }}
-                />
-                <WindowButton
-                  label="Stop"
-                  icon={Square}
-                  disabled={state !== 'running'}
-                  onClick={() => running.current?.stop()}
+          <div
+            className={
+              expanded
+                ? 'fixed inset-x-2 top-2 bottom-24 z-40 flex flex-col sm:inset-x-4 sm:top-4'
+                : 'flex min-w-0 flex-1 flex-col'
+            }
+          >
+            <div className="flex h-full flex-col overflow-hidden rounded-2xl border border-line bg-surface/85 shadow-[0_40px_120px_-30px_rgba(0,0,0,0.9)] ring-1 ring-white/[0.03] backdrop-blur-xl">
+              <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3.5">
+                <SquareTerminal className="size-4 text-muted" aria-hidden />
+                <span className="truncate font-mono text-[13px] text-[#c6c6c6]">
+                  {title}
+                </span>
+                <StatusPill state={state} result={result} />
+                <div className="ml-auto flex items-center gap-0.5">
+                  <WindowButton
+                    label={showMetrics ? 'Hide metrics' : 'Show metrics'}
+                    icon={Activity}
+                    className="hidden lg:grid"
+                    pressed={showMetrics}
+                    onClick={() => setShowMetrics(!showMetrics)}
+                  />
+                  <WindowButton
+                    label="Restart"
+                    icon={RotateCcw}
+                    onClick={() => void start(lastRun.current)}
+                  />
+                  <WindowButton
+                    label={expanded ? 'Exit full screen' : 'Full screen'}
+                    icon={expanded ? Minimize2 : Maximize2}
+                    onClick={() => {
+                      setExpanded(!expanded)
+                      terminal.current?.focus()
+                    }}
+                  />
+                  <WindowButton
+                    label="Stop"
+                    icon={Square}
+                    disabled={state !== 'running'}
+                    onClick={() => running.current?.stop()}
+                  />
+                </div>
+              </div>
+              <div className="min-h-0 flex-1 px-3.5 pt-3 pb-1">
+                <Terminal
+                  ref={terminal}
+                  onData={onData}
+                  onResize={(rows, cols) => running.current?.resize(rows, cols)}
+                  onReady={() => void start(lastRun.current)}
                 />
               </div>
             </div>
-            <div className="min-h-0 flex-1 px-3.5 pt-3 pb-1">
-              <Terminal
-                ref={terminal}
-                onData={onData}
-                onResize={(rows, cols) => running.current?.resize(rows, cols)}
-                onReady={() => void start(lastRun.current)}
-              />
-            </div>
           </div>
+          {showMetrics && !expanded && (
+            <div className="hidden w-72 shrink-0 lg:flex">
+              <MetricsPanel samples={samples} running={state === 'running'} />
+            </div>
+          )}
         </div>
 
         <footer className="mt-4 max-w-3xl shrink-0 text-center text-xs leading-relaxed text-muted">
@@ -352,11 +388,15 @@ function WindowButton({
   icon: Icon,
   onClick,
   disabled,
+  pressed,
+  className = 'grid',
 }: {
   label: string
   icon: LucideIcon
   onClick: () => void
   disabled?: boolean
+  pressed?: boolean
+  className?: string
 }) {
   return (
     <button
@@ -364,8 +404,11 @@ function WindowButton({
       title={label}
       aria-label={label}
       disabled={disabled}
+      aria-pressed={pressed}
       onClick={onClick}
-      className="grid size-7 place-items-center rounded-md text-muted transition-colors hover:bg-white/[0.06] hover:text-[#f7f6f7] disabled:pointer-events-none disabled:opacity-30"
+      className={`${className} size-7 place-items-center rounded-md transition-colors hover:bg-white/[0.06] hover:text-[#f7f6f7] disabled:pointer-events-none disabled:opacity-30 ${
+        pressed ? 'text-[#f7f6f7]' : 'text-muted'
+      }`}
     >
       <Icon className="size-3.5" aria-hidden />
     </button>
