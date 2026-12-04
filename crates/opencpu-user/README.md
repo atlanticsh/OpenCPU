@@ -143,6 +143,13 @@ BusyBox is GPL-licensed and not committed: `tests/busybox/fetch.sh DIR`
 downloads Alpine's static build, and `OPENCPU_BUSYBOX=DIR/busybox` enables
 the test.
 
+`tests/ruby.rs` runs Alpine's `ruby` (threads, fibers through
+`libucontext`, JSON, YAML, OpenSSL digests) and `tests/go.rs` Alpine's Go
+toolchain (`go version`, `go env`, `go doc`, `gofmt`: the Go runtime's
+threads, signals and preemption) against qemu's output, fetched the same
+way (`tests/ruby/fetch.sh`, `tests/go/fetch.sh`; `OPENCPU_RUBY`,
+`OPENCPU_GO`).
+
 `tests/python.rs` runs Alpine's dynamically linked `python3` (musl's
 dynamic loader, libpython, sqlite, zlib, libffi through `ctypes`) against
 qemu's output. `tests/python/fetch.sh DIR` downloads it into

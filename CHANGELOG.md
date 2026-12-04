@@ -21,6 +21,12 @@ and from 0.7.0 on each one is tagged `vX.Y.Z` in git.
   `si_addr`, `sigaltstack`, full `siginfo_t`, queued real-time signals
   and `sigqueue`, checked by a new test program (`sigtest.c`) against
   qemu-riscv64. This closes the user-mode work of milestone 2.
+- Ruby 4.0 and Go 1.27 from Alpine run with the same output as under
+  qemu-riscv64 (milestone 2): optional tests `tests/ruby.rs` and
+  `tests/go.rs` with fetch scripts. A Go program with goroutines, timers,
+  a recovered nil-pointer panic and preemption takes 11 s with the JIT
+  and 164 s interpreted. `go build` inside the guest does not finish in an
+  hour yet (roadmap P7).
 - Speed (roadmap P2-P4): a translation cache invalidated by page, an IR
   optimizer, and a JIT that compiles hot blocks to WebAssembly, run by
   wasmtime in the CLI and by the browser in the playground. The `cpu`
