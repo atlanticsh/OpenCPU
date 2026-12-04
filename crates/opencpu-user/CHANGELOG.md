@@ -3,11 +3,13 @@
 All notable changes to `opencpu-user` are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 crate uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
-Versions after 0.0.0 mark the commits where each stage was complete; they
-are not published to crates.io yet. Every feature is checked against the
-same program's output under qemu-riscv64.
+Versions after 0.0.0 mark the commits where each stage was complete; 0.7.1
+is the first of them published to crates.io. Every feature is checked
+against the same program's output under qemu-riscv64.
 
 ## [Unreleased]
+
+## [0.7.1] - 2026-12-04
 
 ### Added
 
@@ -151,7 +153,8 @@ guest process.
 
 - The crate name, reserved on crates.io (no functionality).
 
-[Unreleased]: https://github.com/atlanticsh/OpenCPU/commits/main/crates/opencpu-user
+[Unreleased]: https://github.com/atlanticsh/OpenCPU/compare/v0.7.0...HEAD
+[0.7.1]: https://github.com/atlanticsh/OpenCPU/tree/v0.7.0/crates/opencpu-user
 [0.7.0]: https://github.com/atlanticsh/OpenCPU/tree/06795b2/crates/opencpu-user
 [0.6.0]: https://github.com/atlanticsh/OpenCPU/tree/528b2a6/crates/opencpu-user
 [0.5.0]: https://github.com/atlanticsh/OpenCPU/tree/7d02ef4/crates/opencpu-user
