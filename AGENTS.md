@@ -61,6 +61,8 @@ variable is set, and fail if the `REQUIRE` variant is set:
 |---|---|---|
 | BusyBox | `crates/opencpu-user/tests/busybox/fetch.sh DIR` | `OPENCPU_BUSYBOX=DIR/busybox`, `OPENCPU_REQUIRE_BUSYBOX=1` |
 | Python 3 (Alpine) | `crates/opencpu-user/tests/python/fetch.sh DIR` | `OPENCPU_PYTHON=DIR/python.tar`, `OPENCPU_REQUIRE_PYTHON=1` (about 60 s in release) |
+| Ruby (Alpine, ~9 MB) | `crates/opencpu-user/tests/ruby/fetch.sh DIR` | `OPENCPU_RUBY=DIR/ruby.tar`, `OPENCPU_REQUIRE_RUBY=1` |
+| Go (Alpine, ~54 MB) | `crates/opencpu-user/tests/go/fetch.sh DIR` | `OPENCPU_GO=DIR/go.tar`, `OPENCPU_REQUIRE_GO=1` |
 | Encodings vs. LLVM | needs `llvm-mc` | `LLVM_MC`, `OPENCPU_REQUIRE_LLVM_MC=1` |
 | Differential fuzzing | — | `OPENCPU_DIFF_CASES`, `OPENCPU_DIFF_WORDS` (more cases) |
 | Optimizer / JIT vs. interpreter | — | `OPENCPU_OPT_CASES`, `OPENCPU_JIT_CASES` (more cases) |
