@@ -1,0 +1,41 @@
+#!/bin/sh
+# A small neofetch for the OpenCPU playground: the system, as the guest sees it.
+b=$(printf '\033[1;34m')   # logo
+k=$(printf '\033[1;37m')   # keys
+r=$(printf '\033[0m')
+
+kernel=$(uname -r)
+arch=$(uname -m)
+isa=$(awk -F': ' '/^isa/ { print $2 }' /proc/cpuinfo)
+isa=${isa%%_*}
+mem=$(awk '/^MemTotal/ { printf "%d MiB", $2 / 1024 }' /proc/meminfo)
+up=$(uptime | sed 's/.*up *\([^,]*\),.*/\1/')
+cmds=$(ls /bin | wc -l)
+size=$(stty size 2>/dev/null | awk '{ print $2 "x" $1 }')
+cols=$(stty size 2>/dev/null | awk '{ print $2 }')
+user=$(id -un)
+host=$(uname -n)
+line=$(printf '%s@%s' "$user" "$host" | sed 's/./-/g')
+colors="$(printf '\033[4%dm  ' 0 1 2 3 4 5 6 7)$(printf '\033[10%dm  ' 0 1 2 3 4 5 6 7)${r}"
+
+# One line: the logo part (left out on a narrow terminal), then the info.
+row() {
+    if [ "${cols:-80}" -ge 66 ]; then
+        printf '%s%s%s%s\n' "$b" "$1" "$r" "$2"
+    elif [ -n "$2" ]; then
+        printf '%s\n' "$2"
+    fi
+}
+
+row '      ┌──┴──┴──┴──┐     ' "${k}${user}${r}@${k}${host}${r}"
+row '    ──┤           ├──   ' "$line"
+row '    ──┤  RISC-V   ├──   ' "${k}OS${r}: Alpine Linux userland (BusyBox 1.37)"
+row '    ──┤     ↓     ├──   ' "${k}Kernel${r}: OpenCPU user mode, as Linux ${kernel}"
+row '    ──┤    IR     ├──   ' "${k}Host${r}: your browser (WebAssembly)"
+row '    ──┤     ↓     ├──   ' "${k}CPU${r}: ${arch} ${isa}, interpreted"
+row '    ──┤   Wasm    ├──   ' "${k}Memory${r}: ${mem}"
+row '      └──┬──┬──┬──┘     ' "${k}Uptime${r}: ${up}"
+row '                        ' "${k}Shell${r}: ash, ${cmds} commands"
+row '                        ' "${k}Terminal${r}: xterm.js ${size}"
+row '                        ' "$colors"
+echo

@@ -1,0 +1,16 @@
+#!/bin/sh
+# What this page is, wrapped to the terminal's width.
+b=$(printf '\033[1m')
+d=$(printf '\033[2m')
+c=$(printf '\033[36m')
+r=$(printf '\033[0m')
+cols=$(stty size 2>/dev/null | awk '{ print $2 }')
+[ -n "$cols" ] && [ "$cols" -gt 0 ] || cols=80
+[ "$cols" -gt 78 ] && cols=78
+fold -s -w "$cols" <<TEXT
+${b}RISC-V Linux programs, running in your browser${r}
+
+Real Linux binaries for RISC-V, unmodified: BusyBox from Alpine, and C programs linked against musl. OpenCPU, compiled to WebAssembly, decodes their machine code, lifts it to its IR and interprets it in a Web Worker, answering their Linux system calls itself: processes, pipes, signals, files, the terminal. No server involved.
+
+${d}Try:${r} ${c}help${r}  ${c}ls /bin${r}  ${c}cat /proc/cpuinfo${r}  ${c}vi notes.txt${r}  ${c}neofetch${r}
+TEXT

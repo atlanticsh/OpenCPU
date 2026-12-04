@@ -1,0 +1,43 @@
+#!/bin/sh
+# Lists every command of this system; `help NAME` shows one command's help.
+b=$(printf '\033[1m')
+d=$(printf '\033[2m')
+c=$(printf '\033[36m')
+r=$(printf '\033[0m')
+
+if [ $# -gt 0 ]; then
+    case "$1" in
+        about|neofetch|help) echo "$1: a command of the OpenCPU playground (see /usr/local/bin/$1)" ;;
+        *) busybox "$1" --help ;;
+    esac
+    exit
+fi
+
+cols=$(stty size 2>/dev/null | awk '{ print $2 }')
+section() { printf '\n%s%s%s %s(%s)%s\n' "$b" "$1" "$r" "$d" "$2" "$r"; }
+
+printf '%sCommands of this system%s\n' "$b" "$r"
+printf '%sAll real Linux programs for RISC-V, running in your browser.%s\n' "$d" "$r"
+
+section "Playground" "/usr/local/bin"
+printf '  %sabout%s     what this page is\n' "$c" "$r"
+printf '  %sneofetch%s  the system at a glance\n' "$c" "$r"
+printf '  %shelp%s      this list; help NAME for one command\n' "$c" "$r"
+
+# The shell's own commands, from its built-in help.
+builtins=$(help 2>/dev/null | sed '1,/^---/d' | tr -s ' \t' '\n' | grep . | sort)
+section "Shell built-ins" "$(echo "$builtins" | wc -l) in ash"
+echo "$builtins" | awk -v w="${cols:-80}" '
+    { names[NR] = $0 }
+    END {
+        per = int(w / 12); if (per < 1) per = 1
+        for (i = 1; i <= NR; i++) {
+            printf "%-12s", names[i]
+            if (i % per == 0 || i == NR) printf "\n"
+        }
+    }'
+
+section "BusyBox" "$(ls /bin | wc -l) in /bin"
+ls -C /bin
+
+printf '\n%sRun %shelp NAME%s%s or %sNAME --help%s%s for a command'"'"'s options.%s\n' "$d" "$c" "$r" "$d" "$c" "$r" "$d" "$r"

@@ -1,0 +1,15 @@
+# Read by the login shell the page starts (BusyBox ash, as `-sh`).
+export PATH=/usr/local/bin:/bin
+export PS1='\[\e[32m\]\u@\h\[\e[0m\]:\[\e[34m\]\w\[\e[0m\]\$ '
+
+# ash has a built-in `help`; this function, which wins over it, lists every
+# command of the system instead (/usr/local/bin/help).
+help() { /usr/local/bin/help "$@"; }
+
+# Show the first commands as if typed at the prompt.
+typed() {
+    printf '\033[32m%s@%s\033[0m:\033[34m~\033[0m$ %s\n' "$(id -un)" "$(uname -n)" "$*"
+    "$@"
+}
+typed neofetch
+typed about
