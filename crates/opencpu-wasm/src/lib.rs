@@ -25,13 +25,21 @@
 //! with messages from the page. Output reaches JavaScript through the
 //! callback; keyboard input goes in with `push_input`, and the guest's
 //! terminal line discipline handles echo, line editing and Ctrl-C.
+//!
+//! The network goes through a Wisp proxy over a WebSocket that JavaScript
+//! owns (`enable_network`): the guest asks for it (`net_wants_link`),
+//! frames go out (`net_take_frames`) and come in (`net_receive`). Servers
+//! in the guest are reached from outside with `inbound_connect` on one of
+//! its `listening_ports`.
 
 mod jit;
 
 use std::collections::VecDeque;
 
-use js_sys::{Function, Reflect, Uint8Array};
-use opencpu_user::{Exit, Fs, Host, Process, ROOT, StepStatus, WOULD_BLOCK};
+use std::net::SocketAddr;
+
+use js_sys::{Array, Function, Reflect, Uint8Array};
+use opencpu_user::{Exit, Fs, Host, NetStatus, Process, ROOT, StepStatus, WOULD_BLOCK, WispNet};
 use wasm_bindgen::prelude::*;
 
 /// The browser side of the guest: output callback, keyboard input, terminal
@@ -40,7 +48,13 @@ struct JsHost {
     on_output: Function,
     input: VecDeque<u8>,
     size: (u16, u16),
+    /// The network, once enabled.
+    net: Option<WispNet>,
 }
+
+/// `-ENETUNREACH`: no network.
+const ENETUNREACH: i64 = -101;
+const EBADF: i64 = -9;
 
 impl JsHost {
     /// `globalThis.performance.now()`, in milliseconds.
@@ -118,6 +132,44 @@ impl Host for JsHost {
             }
         }
     }
+
+    fn tcp_connect(&mut self, addr: SocketAddr) -> Result<u64, i64> {
+        self.net.as_mut().ok_or(ENETUNREACH)?.tcp_connect(addr)
+    }
+
+    fn udp_open(&mut self) -> Result<u64, i64> {
+        self.net.as_mut().ok_or(ENETUNREACH)?.udp_open()
+    }
+
+    fn net_send(&mut self, handle: u64, data: &[u8], to: Option<SocketAddr>) -> i64 {
+        self.net
+            .as_mut()
+            .map_or(EBADF, |n| n.net_send(handle, data, to))
+    }
+
+    fn net_recv(&mut self, handle: u64, buf: &mut [u8], peek: bool) -> (i64, Option<SocketAddr>) {
+        self.net
+            .as_mut()
+            .map_or((EBADF, None), |n| n.net_recv(handle, buf, peek))
+    }
+
+    fn net_poll(&mut self, handle: u64) -> NetStatus {
+        self.net
+            .as_mut()
+            .map_or(NetStatus::default(), |n| n.net_poll(handle))
+    }
+
+    fn net_shutdown(&mut self, handle: u64, how: i32) {
+        if let Some(n) = &mut self.net {
+            n.net_shutdown(handle, how);
+        }
+    }
+
+    fn net_close(&mut self, handle: u64) {
+        if let Some(n) = &mut self.net {
+            n.net_close(handle);
+        }
+    }
 }
 
 /// What [`GuestProcess::step`] stopped on.
@@ -189,6 +241,7 @@ impl GuestProcess {
             on_output,
             input: VecDeque::new(),
             size: (24, 80),
+            net: None,
         };
         let mut seed = [0u8; 16];
         host.random(&mut seed);
@@ -262,6 +315,94 @@ impl GuestProcess {
             self.host.size = (rows, cols);
             self.process.window_resized();
         }
+    }
+
+    // ---- The network -------------------------------------------------
+
+    /// Gives the guest a network through a Wisp proxy, whose WebSocket the
+    /// caller opens when `net_wants_link` says so. Without it, the guest
+    /// has only its own loopback.
+    pub fn enable_network(&mut self) {
+        self.host.net.get_or_insert_with(WispNet::new);
+    }
+
+    /// Whether the caller should open the WebSocket to the proxy now
+    /// (`new WebSocket(url, ['wisp-v2'])`, binary type `arraybuffer`).
+    pub fn net_wants_link(&self) -> bool {
+        self.host.net.as_ref().is_some_and(WispNet::wants_link)
+    }
+
+    /// The WebSocket is open.
+    pub fn net_link_opened(&mut self) {
+        if let Some(n) = &mut self.host.net {
+            n.link_opened();
+        }
+    }
+
+    /// The WebSocket closed or failed: the guest's connections fail, and
+    /// the next one asks for a new WebSocket.
+    pub fn net_link_closed(&mut self) {
+        if let Some(n) = &mut self.host.net {
+            n.link_closed();
+        }
+    }
+
+    /// A message from the proxy.
+    pub fn net_receive(&mut self, frame: &[u8]) {
+        if let Some(n) = &mut self.host.net {
+            n.receive(frame);
+        }
+    }
+
+    /// Messages to send to the proxy, in order (an array of
+    /// `Uint8Array`).
+    pub fn net_take_frames(&mut self) -> Array {
+        let frames = Array::new();
+        if let Some(n) = &mut self.host.net {
+            for f in n.take_frames() {
+                frames.push(&Uint8Array::from(&f[..]));
+            }
+        }
+        frames
+    }
+
+    /// The TCP ports where a guest server accepts connections to
+    /// 127.0.0.1, in order.
+    pub fn listening_ports(&mut self) -> Vec<u16> {
+        self.process.listening_ports()
+    }
+
+    /// Opens a connection from outside to the guest server on `port`: its
+    /// id, or a negated `errno` (-111 if nothing listens there).
+    pub fn inbound_connect(&mut self, port: u16) -> f64 {
+        match self.process.inbound_connect(port) {
+            Ok(id) => id as f64,
+            Err(e) => e as f64,
+        }
+    }
+
+    /// Sends bytes to the guest on an inbound connection: how many it took
+    /// (fewer when its buffer fills), -11 (`EAGAIN`) while full, -32
+    /// (`EPIPE`) once the guest closed it.
+    pub fn inbound_write(&mut self, id: f64, data: &[u8]) -> f64 {
+        self.process.inbound_write(id as u64, data) as f64
+    }
+
+    /// Reads what the guest sent on an inbound connection into `buf`: the
+    /// bytes read, 0 once it closed its end, -11 (`EAGAIN`) if nothing is
+    /// waiting.
+    pub fn inbound_read(&mut self, id: f64, buf: &mut [u8]) -> f64 {
+        self.process.inbound_read(id as u64, buf) as f64
+    }
+
+    /// Ends what the outside sends on an inbound connection.
+    pub fn inbound_shutdown(&mut self, id: f64) {
+        self.process.inbound_shutdown(id as u64);
+    }
+
+    /// Closes an inbound connection.
+    pub fn inbound_close(&mut self, id: f64) {
+        self.process.inbound_close(id as u64);
     }
 
     /// The exit status a shell would show (128 + signal when killed), once

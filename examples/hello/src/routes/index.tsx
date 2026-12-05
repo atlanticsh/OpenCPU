@@ -11,11 +11,17 @@ import {
   SquareTerminal,
   Upload,
 } from 'lucide-react'
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { LucideIcon } from 'lucide-react'
 import { HISTORY, MetricsPanel } from '../components/MetricsPanel'
 import { Terminal } from '../components/Terminal'
 import type { TerminalHandle } from '../components/Terminal'
+import {
+  announce,
+  portUrl,
+  registerServiceWorker,
+  servePorts,
+} from '../opencpu/ports'
 import { runProgram } from '../opencpu/run'
 import type { RunResult, RunningProgram, Source, Stats } from '../opencpu/run'
 
@@ -27,6 +33,20 @@ const RED = '\x1b[31m'
 const RESET = '\x1b[0m'
 
 const REPOSITORY = 'https://github.com/atlanticsh/OpenCPU'
+
+/**
+ * The Wisp proxy the guest's network goes through: `bun run proxy` on this
+ * machine in development, the one beside the deployed page otherwise.
+ * `?wisp=URL` picks another, `?wisp=off` leaves the guest offline.
+ */
+function networkUrl(): string | undefined {
+  const asked = new URLSearchParams(location.search).get('wisp')
+  if (asked === 'off') return undefined
+  if (asked) return asked
+  if (import.meta.env.DEV) return 'ws://localhost:8790/'
+  const scheme = location.protocol === 'https:' ? 'wss' : 'ws'
+  return `${scheme}://${location.host}/opencpu/wisp`
+}
 
 type Program = {
   label: string
@@ -88,7 +108,10 @@ function Playground() {
   const [expanded, setExpanded] = useState(false)
   const [showMetrics, setShowMetrics] = useState(true)
   const [samples, setSamples] = useState<Array<Stats>>([])
+  const [ports, setPorts] = useState<Array<number>>([])
   const runId = useRef(0)
+
+  useEffect(() => registerServiceWorker(), [])
 
   const title =
     selection.kind === 'upload'
@@ -104,6 +127,8 @@ function Playground() {
     setSelection(next)
     setResult(null)
     setSamples([])
+    setPorts([])
+    servePorts(null)
     const id = ++runId.current
     setState('running')
     term.clear()
@@ -154,11 +179,22 @@ function Playground() {
           if (runId.current !== id) return
           setSamples((all) => [...all, stats].slice(-(HISTORY + 1)))
         },
+        {
+          network: networkUrl(),
+          onPorts: (open) => {
+            if (runId.current !== id) return
+            setPorts(open)
+            announce(open)
+          },
+        },
       )
       running.current = started
+      servePorts(started)
       const exit = await started.done
       if (running.current !== started) return // replaced by another run
       running.current = null
+      servePorts(null)
+      setPorts([])
       setResult(exit)
       setState('exited')
       const what = exit.type === 'exit' ? exit.description : 'stopped'
@@ -242,6 +278,19 @@ function Playground() {
                   {title}
                 </span>
                 <StatusPill state={state} result={result} />
+                {ports.map((port) => (
+                  <a
+                    key={port}
+                    href={portUrl(port)}
+                    target="_blank"
+                    rel="noreferrer"
+                    title={`Open the guest server on port ${port} in a new tab`}
+                    className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-line px-1.5 font-mono text-[11px] text-[#c6c6c6] transition-colors hover:border-line-strong hover:text-[#f7f6f7]"
+                  >
+                    :{port}
+                    <ArrowUpRight className="size-3" aria-hidden />
+                  </a>
+                ))}
                 <div className="ml-auto flex items-center gap-0.5">
                   <WindowButton
                     label={showMetrics ? 'Hide metrics' : 'Show metrics'}

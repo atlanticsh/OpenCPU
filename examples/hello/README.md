@@ -35,6 +35,23 @@ build (about 1 MB), or takes a path to one (`sh scripts/image.sh
 /path/to/busybox`). `bun run dev` and `bun run build` build the image when
 it is missing.
 
+## Network
+
+Guests reach the internet through a Wisp proxy (`../../proxy`). In
+development, run it beside Vite:
+
+```sh
+bun run proxy      # ws://localhost:8790/, for pages on localhost:3000
+```
+
+The page asks for it at `ws://localhost:8790/` in development and at
+`/opencpu/wisp` on its own host once deployed; `?wisp=URL` picks another
+and `?wisp=off` leaves the guest offline. A server the guest starts (on
+127.0.0.1 or every address) shows as a `:PORT` link in the terminal's
+title bar: it opens `port/PORT/` in a new tab, where a Service Worker
+(`public/opencpu-sw.js`) passes each request to the guest. Requests from
+that tab for absolute paths (`/style.css`) go to the same port.
+
 ## Deploy
 
 The demo is live at <https://atlantic.sh/opencpu/playground>. `bun run
@@ -53,5 +70,8 @@ requires.
 - `src/opencpu/worker.ts`: runs a program in a Web Worker, yielding between
   slices and sleeping while the program waits for the keyboard.
 - `src/opencpu/run.ts`: starts a worker per run and streams its output.
+- `src/opencpu/http.ts`, `src/opencpu/ports.ts`, `public/opencpu-sw.js`:
+  browser requests for guest servers, as HTTP over connections into the
+  guest.
 - `src/components/Terminal.tsx`: the xterm.js terminal.
 - `src/routes/index.tsx`: the page.

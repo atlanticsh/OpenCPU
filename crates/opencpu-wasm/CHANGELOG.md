@@ -10,6 +10,13 @@ published to crates.io or npm yet (`publish = false`).
 
 ### Added
 
+- The network through a Wisp proxy whose WebSocket JavaScript owns:
+  `enable_network`, `net_wants_link`, `net_link_opened`,
+  `net_link_closed`, `net_receive` and `net_take_frames`.
+- Guest servers reached from the page: `listening_ports`,
+  `inbound_connect`, `inbound_write`, `inbound_read`, `inbound_shutdown`
+  and `inbound_close`.
+
 - `enable_jit`: compiles hot guest code to WebAssembly, run by the
   browser's own engine (needs tail calls: Chrome 112, Firefox 121, Safari
   18.2). Compiled modules call this module's exported helpers

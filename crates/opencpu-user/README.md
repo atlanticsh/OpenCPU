@@ -89,7 +89,13 @@ terminal widget.
   `net_shutdown`, `net_close`), which never block; a host without a
   network answers `ENETUNREACH`. With the `host-net` feature, `HostNet`
   implements them on this machine's sockets (`std::net`), sending DNS
-  queries to its resolver. Not yet: listening on the host's network.
+  queries to its resolver. `WispNet` implements them over a Wisp proxy
+  (one WebSocket that the host opens, carrying many TCP and UDP
+  streams), which is how the browser reaches the network.
+- Connections into the guest: the host opens a TCP connection to a guest
+  server (`Process::inbound_connect` on one of its `listening_ports`)
+  and moves bytes with `inbound_write` and `inbound_read`. This publishes
+  a port on the machine (`opencpu run -p`) or to a browser tab.
 - Signals: `rt_sigaction`, masks (`rt_sigprocmask`, `rt_sigsuspend`,
   `rt_sigpending`), handlers on a Linux-layout frame (`siginfo_t`,
   `ucontext_t`) returning through `rt_sigreturn`, so a handler can change
@@ -152,7 +158,8 @@ real Linux kernel's, recorded under qemu-riscv64 in an empty directory.
 `proctest.c` does the same for processes, pipes and signals,
 `sigtest.c` for fault handlers, `sigaltstack` and `siginfo`,
 `socktest.c` for Unix, TCP and UDP sockets, and `nettest.c` for TCP and
-UDP to an echo server on the host (with the `host-net` feature). With the
+UDP to an echo server on the host (with the `host-net` feature), once
+directly and once through a Wisp proxy in the test (`WispNet`). With the
 `wasmtime` feature (on in a workspace build, through the CLI) each test
 also runs as `*_jit`, compiling every block from its first run.
 

@@ -15,6 +15,9 @@ crates.io yet (`publish = false`).
   and UDP, DNS through the machine's resolver at 10.0.2.3, and the
   machine itself at 10.0.2.2. While the guest waits, the CLI sleeps on
   its sockets as well as on stdin.
+- `-p`/`--publish [ADDR:]PORT:GUEST_PORT`: this machine listens on PORT
+  (on 127.0.0.1 unless ADDR says otherwise) and passes each connection
+  to the guest server on GUEST_PORT, like `docker run -p`.
 
 - The JIT, on by default (feature `jit`): hot code is compiled to
   WebAssembly and run by wasmtime. `--no-jit` interprets everything,

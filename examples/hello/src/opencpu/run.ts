@@ -1,6 +1,20 @@
-import type { FromWorker, Source, Stats, ToWorker } from './protocol'
+import type {
+  FromWorker,
+  HttpRequest,
+  Source,
+  Stats,
+  ToWorker,
+} from './protocol'
 
 export type { Source, Stats }
+
+/** The guest's network and servers. */
+export type NetworkOptions = {
+  /** The Wisp proxy's WebSocket URL; without it, only loopback. */
+  network?: string
+  /** The TCP ports guest servers listen on, whenever they change. */
+  onPorts?: (ports: Array<number>) => void
+}
 
 /** How a program ended: it exited, or `stop` ended it (`stopped`). */
 export type RunResult =
@@ -16,6 +30,11 @@ export type RunningProgram = {
   resize: (rows: number, cols: number) => void
   /** Ends the program at once (its worker is terminated). */
   stop: () => void
+  /** The TCP ports guest servers listen on. */
+  ports: () => Array<number>
+  /** Sends a browser request to the guest server on `port`; the
+   * `HttpReply` comes back on `reply`. */
+  http: (port: number, request: HttpRequest, reply: MessagePort) => void
 }
 
 /**
@@ -29,6 +48,7 @@ export function runProgram(
   size: { rows: number; cols: number },
   onOutput: (fd: number, bytes: Uint8Array) => void,
   onStats?: (stats: Stats) => void,
+  options: NetworkOptions = {},
 ): RunningProgram {
   const worker = new Worker(new URL('./worker.ts', import.meta.url), {
     type: 'module',
@@ -36,6 +56,7 @@ export function runProgram(
   const send = (message: ToWorker, transfer: Array<Transferable> = []) =>
     worker.postMessage(message, transfer)
 
+  let ports: Array<number> = []
   let stop = () => worker.terminate()
   const done = new Promise<RunResult>((resolve, reject) => {
     stop = () => {
@@ -52,6 +73,11 @@ export function runProgram(
         onStats?.(message.stats)
         return
       }
+      if (message.type === 'ports') {
+        ports = message.ports
+        options.onPorts?.(ports)
+        return
+      }
       worker.terminate()
       if (message.type === 'exit') resolve(message)
       else reject(new Error(message.message))
@@ -64,7 +90,8 @@ export function runProgram(
 
   // `?jit=0` in the page's address interprets everything, to compare.
   const jit = new URLSearchParams(location.search).get('jit') !== '0'
-  send({ type: 'run', source, argv, envp, ...size, jit }, [
+  const { network } = options
+  send({ type: 'run', source, argv, envp, ...size, jit, network }, [
     source.kind === 'elf' ? source.elf : source.image,
   ])
   return {
@@ -72,5 +99,11 @@ export function runProgram(
     input: (data) => send({ type: 'input', data }),
     resize: (rows, cols) => send({ type: 'resize', rows, cols }),
     stop: () => stop(),
+    ports: () => ports,
+    http: (port, request, reply) =>
+      send({ type: 'http', port, request, reply }, [
+        reply,
+        ...(request.body ? [request.body] : []),
+      ]),
   }
 }

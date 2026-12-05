@@ -10,6 +10,7 @@
     "generate-routes": "tsr generate",
     "build": "bun run wasm && bun run image:missing && vite build",
     "preview": "vite preview",
+    "proxy": "bun ../../proxy/src/dev.ts",
     "lint": "eslint",
     "format": "prettier --write . && eslint --fix",
     "check": "prettier --check .",

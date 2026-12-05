@@ -11,8 +11,11 @@ use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod publish;
+
 use opencpu_interp::InterpError;
 use opencpu_user::{Exit, Fs, Host, HostNet, NetStatus, Process, ROOT, StepStatus, WOULD_BLOCK};
+use publish::{Publisher, Spec};
 
 const USAGE: &str = "\
 Usage: opencpu run [OPTIONS] PROGRAM [ARGS...]
@@ -25,12 +28,18 @@ A dynamically linked program needs its loader and libraries in the image.
 
 The program reaches the network through this machine's: 10.0.2.2 is this
 machine (its loopback), and DNS queries to 10.0.2.3 go to the resolver in
-/etc/resolv.conf, as in qemu's user-mode network.
+/etc/resolv.conf, as in qemu's user-mode network. --publish lets this
+machine reach the program's servers.
 
 Options:
   --image FILE.tar  fill the file system from a tar archive; PROGRAM may then
                     be a path inside it (/bin/busybox)
   --cwd DIR         start in DIR of the guest file system (default /)
+  -p, --publish [ADDR:]PORT:GUEST_PORT
+                    listen on PORT of this machine (127.0.0.1 unless ADDR
+                    says otherwise) and pass each connection to the guest
+                    server on GUEST_PORT (listening on 127.0.0.1 or on every
+                    address); PORT alone uses the same port in the guest
   --strace          print every system call the program makes to stderr
   --stats           print instructions run, blocks and speed at exit
   --no-jit          interpret every block (no compilation)
@@ -160,14 +169,21 @@ fn wait_input(_stdin: bool, _net: &[(i32, bool)], timeout_ms: i32) {
 
 /// Runs the guest; while every process waits, sleeps until there is input,
 /// network traffic or a guest timer expires.
-fn run(process: &mut Process, host: &mut LocalHost) -> Result<Exit, InterpError> {
+fn run(
+    process: &mut Process,
+    host: &mut LocalHost,
+    published: &mut Publisher,
+) -> Result<Exit, InterpError> {
     loop {
-        match process.step(host, 100_000)? {
+        let status = process.step(host, 100_000)?;
+        let moved = published.pump(process);
+        match status {
             StepStatus::Exited(exit) => return Ok(exit),
             StepStatus::Running => {}
+            StepStatus::Blocked if moved => {}
             StepStatus::Blocked => {
                 #[cfg(unix)]
-                let net = host.net.fds();
+                let net = [host.net.fds(), published.fds()].concat();
                 #[cfg(not(unix))]
                 let net: Vec<(i32, bool)> = Vec::new();
                 let mut timeout = match process.timer_deadline() {
@@ -477,6 +493,7 @@ fn main() -> ExitCode {
     let mut image = None;
     let mut cwd = b"/".to_vec();
     let mut guest_args = Vec::new();
+    let mut publish = Vec::new();
     while let Some(arg) = args.next() {
         if program.is_some() {
             guest_args.push(arg);
@@ -495,6 +512,16 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            Some("-p" | "--publish") => match args.next().and_then(|v| Spec::parse(v.to_str()?)) {
+                Some(spec) => publish.push(spec),
+                None => {
+                    eprintln!(
+                        "opencpu: {} needs [ADDR:]PORT:GUEST_PORT",
+                        arg.to_string_lossy()
+                    );
+                    return ExitCode::from(2);
+                }
+            },
             Some("--image") | Some("--cwd") => {
                 let Some(value) = args.next() else {
                     eprintln!("opencpu: {} needs a value", arg.to_string_lossy());
@@ -588,6 +615,13 @@ fn main() -> ExitCode {
             return ExitCode::from(126);
         }
     };
+    let mut published = match Publisher::bind(&publish) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("opencpu: --publish: {e}");
+            return ExitCode::from(2);
+        }
+    };
     if use_jit {
         enable_jit(&mut process);
         if let Some(n) = jit_threshold {
@@ -601,7 +635,7 @@ fn main() -> ExitCode {
         host.raw = raw_terminal.is_some();
     }
     let started = Instant::now();
-    let result = run(&mut process, &mut host);
+    let result = run(&mut process, &mut host, &mut published);
     let elapsed = started.elapsed();
     #[cfg(unix)]
     drop(raw_terminal);

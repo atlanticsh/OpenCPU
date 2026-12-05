@@ -22,6 +22,9 @@ struct TestHost {
     /// This machine's network, for the tests that reach outside.
     #[cfg(feature = "host-net")]
     net: Option<opencpu_user::HostNet>,
+    /// The network through a Wisp proxy instead (`WispServer`).
+    #[cfg(feature = "host-net")]
+    wisp: Option<opencpu_user::WispNet>,
 }
 
 impl Host for TestHost {
@@ -70,23 +73,28 @@ impl Host for TestHost {
 
     #[cfg(feature = "host-net")]
     fn tcp_connect(&mut self, addr: std::net::SocketAddr) -> Result<u64, i64> {
-        match &mut self.net {
-            Some(n) => n.tcp_connect(addr),
-            None => Err(-101),
+        match (&mut self.wisp, &mut self.net) {
+            (Some(w), _) => w.tcp_connect(addr),
+            (_, Some(n)) => n.tcp_connect(addr),
+            _ => Err(-101),
         }
     }
 
     #[cfg(feature = "host-net")]
     fn udp_open(&mut self) -> Result<u64, i64> {
-        match &mut self.net {
-            Some(n) => n.udp_open(),
-            None => Err(-101),
+        match (&mut self.wisp, &mut self.net) {
+            (Some(w), _) => w.udp_open(),
+            (_, Some(n)) => n.udp_open(),
+            _ => Err(-101),
         }
     }
 
     #[cfg(feature = "host-net")]
     fn net_send(&mut self, handle: u64, data: &[u8], to: Option<std::net::SocketAddr>) -> i64 {
-        self.net.as_mut().unwrap().net_send(handle, data, to)
+        match &mut self.wisp {
+            Some(w) => w.net_send(handle, data, to),
+            None => self.net.as_mut().unwrap().net_send(handle, data, to),
+        }
     }
 
     #[cfg(feature = "host-net")]
@@ -96,22 +104,34 @@ impl Host for TestHost {
         buf: &mut [u8],
         peek: bool,
     ) -> (i64, Option<std::net::SocketAddr>) {
-        self.net.as_mut().unwrap().net_recv(handle, buf, peek)
+        match &mut self.wisp {
+            Some(w) => w.net_recv(handle, buf, peek),
+            None => self.net.as_mut().unwrap().net_recv(handle, buf, peek),
+        }
     }
 
     #[cfg(feature = "host-net")]
     fn net_poll(&mut self, handle: u64) -> opencpu_user::NetStatus {
-        self.net.as_mut().unwrap().net_poll(handle)
+        match &mut self.wisp {
+            Some(w) => w.net_poll(handle),
+            None => self.net.as_mut().unwrap().net_poll(handle),
+        }
     }
 
     #[cfg(feature = "host-net")]
     fn net_shutdown(&mut self, handle: u64, how: i32) {
-        self.net.as_mut().unwrap().net_shutdown(handle, how);
+        match &mut self.wisp {
+            Some(w) => w.net_shutdown(handle, how),
+            None => self.net.as_mut().unwrap().net_shutdown(handle, how),
+        }
     }
 
     #[cfg(feature = "host-net")]
     fn net_close(&mut self, handle: u64) {
-        self.net.as_mut().unwrap().net_close(handle);
+        match &mut self.wisp {
+            Some(w) => w.net_close(handle),
+            None => self.net.as_mut().unwrap().net_close(handle),
+        }
     }
 }
 
@@ -488,6 +508,236 @@ fn network_matches_linux_body() {
         ..TestHost::default()
     };
     let exit = process.run(&mut host).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&host.stdout),
+        String::from_utf8_lossy(&read("tests/programs/nettest.out"))
+    );
+    let status = String::from_utf8(read("tests/programs/nettest.status")).unwrap();
+    assert_eq!(exit.status().to_string(), status.trim());
+}
+
+/// A Wisp proxy for the tests, without the WebSocket: frames pass
+/// directly, and its connections are this machine's (`HostNet`). It speaks
+/// version 2 with stream open confirmation, UDP and OpenCPU's half-close.
+#[cfg(feature = "host-net")]
+#[derive(Default)]
+struct WispServer {
+    net: opencpu_user::HostNet,
+    streams: std::collections::HashMap<u32, Served>,
+    out: Vec<Vec<u8>>,
+}
+
+#[cfg(feature = "host-net")]
+struct Served {
+    handle: u64,
+    udp: Option<std::net::SocketAddr>,
+    open: bool,
+    /// Data from the client not yet written, and whether it ended.
+    pending: VecDeque<u8>,
+    fin: bool,
+    shut: bool,
+    received: u32,
+    eof_sent: bool,
+}
+
+#[cfg(feature = "host-net")]
+const WISP_BUFFER: u32 = 16;
+
+#[cfg(feature = "host-net")]
+fn wisp_frame(kind: u8, id: u32, payload: &[u8]) -> Vec<u8> {
+    let mut f = vec![kind];
+    f.extend(id.to_le_bytes());
+    f.extend(payload);
+    f
+}
+
+#[cfg(feature = "host-net")]
+impl WispServer {
+    /// The WebSocket opened: the server speaks first.
+    fn greet(&mut self) {
+        let mut info = vec![2, 0];
+        for ext in [0x01, 0x05, 0xf0] {
+            info.push(ext);
+            info.extend(0u32.to_le_bytes());
+        }
+        self.out.push(wisp_frame(0x05, 0, &info));
+    }
+
+    fn receive(&mut self, frame: &[u8]) {
+        let (kind, id, payload) = (
+            frame[0],
+            u32::from_le_bytes(frame[1..5].try_into().unwrap()),
+            &frame[5..],
+        );
+        match kind {
+            0x05 => {
+                self.out
+                    .push(wisp_frame(0x03, 0, &WISP_BUFFER.to_le_bytes()));
+            }
+            0x01 => {
+                let port = u16::from_le_bytes([payload[1], payload[2]]);
+                let ip: std::net::IpAddr =
+                    std::str::from_utf8(&payload[3..]).unwrap().parse().unwrap();
+                let addr = std::net::SocketAddr::new(ip, port);
+                let (handle, udp) = if payload[0] == 0x02 {
+                    (self.net.udp_open().unwrap(), Some(addr))
+                } else {
+                    (self.net.tcp_connect(addr).unwrap(), None)
+                };
+                self.streams.insert(
+                    id,
+                    Served {
+                        handle,
+                        udp,
+                        open: udp.is_some(),
+                        pending: VecDeque::new(),
+                        fin: false,
+                        shut: false,
+                        received: 0,
+                        eof_sent: false,
+                    },
+                );
+            }
+            0x02 => {
+                let Some(s) = self.streams.get_mut(&id) else {
+                    return;
+                };
+                if let Some(to) = s.udp {
+                    self.net.net_send(s.handle, payload, Some(to));
+                } else if payload.is_empty() {
+                    s.fin = true;
+                } else {
+                    s.pending.extend(payload);
+                    s.received += 1;
+                }
+            }
+            0x04 => {
+                if let Some(s) = self.streams.remove(&id) {
+                    self.net.net_close(s.handle);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Moves data between the streams and their connections.
+    fn pump(&mut self) {
+        let mut buf = vec![0u8; 65536];
+        let mut gone = Vec::new();
+        for (&id, s) in self.streams.iter_mut() {
+            if let Some(from) = s.udp {
+                while let (n, Some(_)) = self.net.net_recv(s.handle, &mut buf, false)
+                    && n >= 0
+                {
+                    let _ = from;
+                    self.out.push(wisp_frame(0x02, id, &buf[..n as usize]));
+                }
+                continue;
+            }
+            let status = self.net.net_poll(s.handle);
+            if !s.open {
+                if status.error != 0 {
+                    let reason = if status.error == -111 { 0x44 } else { 0x03 };
+                    self.out.push(wisp_frame(0x04, id, &[reason]));
+                    gone.push(id);
+                } else if status.connected {
+                    s.open = true;
+                    self.out
+                        .push(wisp_frame(0x03, id, &WISP_BUFFER.to_le_bytes()));
+                }
+                continue;
+            }
+            while !s.pending.is_empty() {
+                let chunk: Vec<u8> = s.pending.iter().copied().collect();
+                let n = self.net.net_send(s.handle, &chunk, None);
+                if n <= 0 {
+                    break;
+                }
+                s.pending.drain(..n as usize);
+            }
+            if s.pending.is_empty() {
+                if s.received > 0 {
+                    s.received = 0;
+                    self.out
+                        .push(wisp_frame(0x03, id, &WISP_BUFFER.to_le_bytes()));
+                }
+                if s.fin && !s.shut {
+                    s.shut = true;
+                    self.net.net_shutdown(s.handle, 1);
+                }
+            }
+            while !s.eof_sent {
+                let (n, _) = self.net.net_recv(s.handle, &mut buf, false);
+                if n > 0 {
+                    self.out.push(wisp_frame(0x02, id, &buf[..n as usize]));
+                } else if n == 0 {
+                    s.eof_sent = true;
+                    self.out.push(wisp_frame(0x02, id, &[]));
+                } else {
+                    if n != -11 {
+                        self.out.push(wisp_frame(0x04, id, &[0x03]));
+                        gone.push(id);
+                    }
+                    break;
+                }
+            }
+        }
+        for id in gone {
+            if let Some(s) = self.streams.remove(&id) {
+                self.net.net_close(s.handle);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "host-net")]
+#[test]
+fn network_through_wisp_matches_linux() {
+    network_through_wisp_matches_linux_body();
+}
+
+#[cfg(all(feature = "host-net", feature = "wasmtime"))]
+#[test]
+fn network_through_wisp_matches_linux_jit() {
+    with_jit(network_through_wisp_matches_linux_body);
+}
+
+/// nettest again, through a Wisp proxy as in the browser: the same output.
+#[cfg(feature = "host-net")]
+fn network_through_wisp_matches_linux_body() {
+    let (port, closed) = echo_server();
+    let (port, closed) = (port.to_string(), closed.to_string());
+    let elf = read("tests/programs/nettest.elf");
+    let argv: [&[u8]; 4] = [b"nettest", b"10.0.2.2", port.as_bytes(), closed.as_bytes()];
+    let mut process = load(&elf, &argv, &[], [7; 16]).unwrap();
+    let mut host = TestHost {
+        wisp: Some(opencpu_user::WispNet::new()),
+        ..TestHost::default()
+    };
+    let mut server = WispServer::default();
+    let exit = loop {
+        let status = process.step(&mut host, 10_000).unwrap();
+        if let StepStatus::Exited(exit) = status {
+            break exit;
+        }
+        let wisp = host.wisp.as_mut().unwrap();
+        if wisp.wants_link() {
+            wisp.link_opened();
+            server.greet();
+        }
+        for _ in 0..2 {
+            for frame in wisp.take_frames() {
+                server.receive(&frame);
+            }
+            server.pump();
+            for frame in server.out.drain(..) {
+                wisp.receive(&frame);
+            }
+        }
+        if status == StepStatus::Blocked {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    };
     assert_eq!(
         String::from_utf8_lossy(&host.stdout),
         String::from_utf8_lossy(&read("tests/programs/nettest.out"))

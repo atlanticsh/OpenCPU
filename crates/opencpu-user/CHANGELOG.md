@@ -19,6 +19,16 @@ against the same program's output under qemu-riscv64.
   `HostNet` (feature `host-net`) implements them on this machine's
   sockets. Every file system starts with `/etc/resolv.conf` and
   `/etc/hosts`.
+- `WispNet`: the same network calls over a Wisp proxy (version 2 with
+  stream open confirmation and UDP, or version 1), for hosts without
+  sockets such as the browser. The host owns the WebSocket
+  (`wants_link`, `link_opened`, `link_closed`, `receive`, `take_frames`).
+  OpenCPU's extension 0xF0 carries `shutdown(SHUT_WR)` as an empty DATA
+  frame.
+- Connections into the guest from outside: `Process::listening_ports`,
+  `inbound_connect` (to a server listening on 127.0.0.1 or on every
+  address), `inbound_write`, `inbound_read`, `inbound_shutdown` and
+  `inbound_close`, for publishing a guest server's port.
 
 - Local networking: Unix stream and datagram sockets bound to paths,
   abstract names or unnamed, and TCP and UDP over loopback (IPv4 and

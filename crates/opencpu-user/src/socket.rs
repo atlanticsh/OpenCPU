@@ -31,6 +31,11 @@
 //! TCP connections leave no `TIME_WAIT`; `SOCK_SEQPACKET` and raw sockets
 //! are not supported; the guest cannot listen on the host's network, and
 //! `FIONREAD` reports nothing buffered on a host connection.
+//!
+//! The host can also open connections into the guest
+//! ([`Process::inbound_connect`]): to publish a guest server's port on the
+//! machine, or to let a browser tab reach it. They arrive from 127.0.0.1,
+//! as if from a program in the guest.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -109,7 +114,7 @@ const BUFFER_SIZE: u32 = 212_992;
 /// Datagrams a socket holds before senders wait (Unix) or lose them (UDP).
 const INBOX_MESSAGES: usize = 256;
 /// Largest datagram: UDP's limit over IPv4, and Unix's default buffer.
-const MAX_UDP: usize = 65_507;
+pub(crate) const MAX_UDP: usize = 65_507;
 /// Ephemeral ports, Linux's default range.
 const EPHEMERAL: std::ops::RangeInclusive<u16> = 32768..=60999;
 /// The guest's address on the network (qemu's user-mode one).
@@ -303,6 +308,10 @@ pub(crate) struct Names {
     next_autobind: u32,
     /// Host handles of sockets that are gone, to close.
     pub closed: Rc<RefCell<Vec<u64>>>,
+    /// Connections from outside the guest ([`Process::inbound_connect`]):
+    /// the outside end of each, by id.
+    inbound: HashMap<u64, Stream>,
+    next_inbound: u64,
 }
 
 impl Names {
@@ -2042,4 +2051,112 @@ pub(crate) fn setsockopt(
     }
     s.borrow_mut().options.insert((level, name), v);
     0
+}
+
+// ---- Connections from outside ---------------------------------------
+
+impl Process {
+    /// The TCP ports where a guest server accepts connections to
+    /// 127.0.0.1 (bound to it or to every address), in order: what a host
+    /// can publish with [`inbound_connect`](Self::inbound_connect).
+    pub fn listening_ports(&mut self) -> Vec<u16> {
+        let mut ports: Vec<u16> = self
+            .names
+            .ports
+            .iter()
+            .filter(|((kind, port), list)| {
+                let dest = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), *port);
+                *kind == Kind::Stream
+                    && list.iter().filter_map(Weak::upgrade).any(|s| {
+                        let s = s.borrow();
+                        s.listen.is_some() && s.inet_local().is_some_and(|l| accepts(&s, l, dest))
+                    })
+            })
+            .map(|((_, port), _)| *port)
+            .collect();
+        ports.sort_unstable();
+        ports
+    }
+
+    /// Opens a TCP connection from outside the guest to the server
+    /// listening on 127.0.0.1:`port`, which accepts it like any other (its
+    /// peer is 127.0.0.1 and an ephemeral port). Returns the connection's
+    /// id, or `-ECONNREFUSED` if no server listens there.
+    pub fn inbound_connect(&mut self, port: u16) -> Result<u64, i64> {
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let local = self.names.ephemeral(Kind::Stream, ip)?;
+        let mut client = Socket::new(
+            Domain::Inet,
+            Kind::Stream,
+            Cred {
+                pid: 0,
+                uid: UID as u32,
+            },
+        );
+        client.local = Some(Addr::Inet(SocketAddr::new(ip, local)));
+        let client = Rc::new(RefCell::new(client));
+        connect_stream(self, &client, Addr::Inet(SocketAddr::new(ip, port)))?;
+        let stream = client
+            .borrow_mut()
+            .stream
+            .take()
+            .expect("a connected stream");
+        self.names.next_inbound += 1;
+        let id = self.names.next_inbound;
+        self.names.inbound.insert(id, stream);
+        Ok(id)
+    }
+
+    /// Sends bytes to the guest on an inbound connection: how many it took
+    /// (up to a socket buffer), `-EAGAIN` while its buffer is full,
+    /// `-EPIPE` once the guest closed its end.
+    pub fn inbound_write(&mut self, id: u64, data: &[u8]) -> i64 {
+        let Some(tx) = self.names.inbound.get(&id).and_then(|s| s.tx.as_ref()) else {
+            return EBADF;
+        };
+        let mut b = tx.end.buffer.borrow_mut();
+        if b.readers == 0 {
+            return EPIPE;
+        }
+        let n = (pipe::CAPACITY - b.data.len()).min(data.len());
+        if n == 0 && !data.is_empty() {
+            return EAGAIN;
+        }
+        b.data.extend(&data[..n]);
+        b.generation += 1;
+        n as i64
+    }
+
+    /// Receives what the guest sent on an inbound connection: the bytes
+    /// read, 0 once the guest closed it (or shut down its writing), or
+    /// `-EAGAIN` if nothing is waiting.
+    pub fn inbound_read(&mut self, id: u64, buf: &mut [u8]) -> i64 {
+        let Some(rx) = self.names.inbound.get(&id).and_then(|s| s.rx.as_ref()) else {
+            return EBADF;
+        };
+        let mut b = rx.end.buffer.borrow_mut();
+        if b.data.is_empty() {
+            return if b.writers == 0 { 0 } else { EAGAIN };
+        }
+        let n = buf.len().min(b.data.len());
+        for (dst, src) in buf.iter_mut().zip(b.data.drain(..n)) {
+            *dst = src;
+        }
+        b.generation += 1;
+        b.consumed += n as u64;
+        n as i64
+    }
+
+    /// Ends what the outside sends on an inbound connection: the guest
+    /// reads end of file, and can still answer.
+    pub fn inbound_shutdown(&mut self, id: u64) {
+        if let Some(s) = self.names.inbound.get_mut(&id) {
+            s.tx = None;
+        }
+    }
+
+    /// Closes an inbound connection.
+    pub fn inbound_close(&mut self, id: u64) {
+        self.names.inbound.remove(&id);
+    }
 }
