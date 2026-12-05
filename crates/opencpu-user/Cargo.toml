@@ -24,3 +24,7 @@ opencpu-lift-riscv.workspace = true
 opencpu-opt.workspace = true
 opencpu-backend-wasm.workspace = true
 wasmtime = { workspace = true, optional = true }
+# Images: zstd chunks (decoding in pure Rust, so it builds for the
+# browser) and their SHA-256 identity.
+ruzstd = "0.9"
+sha2 = "0.10"

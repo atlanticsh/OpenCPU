@@ -30,7 +30,8 @@
 //!
 //! Files live in an in-memory [`Fs`]: a directory tree with files,
 //! symbolic and hard links and device files, which can be loaded from a tar
-//! archive.
+//! archive or mounted from an [`Image`], whose files are fetched by the
+//! host only when a program needs them.
 //!
 //! Programs can start others (`fork`, `vfork`, `execve`, `wait4`) and
 //! threads (`clone` with `CLONE_THREAD`, `futex`), talk through pipes and
@@ -56,6 +57,7 @@ mod hash;
 mod host;
 #[cfg(feature = "host-net")]
 mod host_net;
+mod image;
 pub mod jit;
 mod memory;
 mod mm;
@@ -75,11 +77,12 @@ pub use fs::{Device, Fs, Ino, Node, NodeKind, ROOT, Timespec};
 pub use host::{Host, NetStatus, WOULD_BLOCK};
 #[cfg(feature = "host-net")]
 pub use host_net::HostNet;
+pub use image::{HEADER_LEN as IMAGE_HEADER_LEN, Image, ImageError};
 pub use jit::JitEngine;
 #[cfg(feature = "wasmtime")]
 pub use jit::WasmtimeJit;
 pub use memory::{GuestMemory, PAGE_SIZE};
 pub use process::{Exit, Pid, Process, Signal, StepStatus};
-pub use snapshot::SnapshotError;
+pub use snapshot::{SnapshotError, image_of as snapshot_image, unpack_snapshot};
 pub use tar::TarError;
 pub use wisp::WispNet;

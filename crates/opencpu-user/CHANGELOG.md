@@ -11,6 +11,37 @@ against the same program's output under qemu-riscv64.
 
 ### Added
 
+- Images (`Image`): a file system tree laid out to be read in pieces, a
+  header and a zstd index (the whole tree) followed by the files'
+  contents in zstd chunks of 256 KiB, identified by SHA-256.
+  `Image::build` makes one from an `Fs`, `Image::open` reads the index
+  (`index_end` says how many bytes to fetch), and `Image::mount` gives a
+  tree whose files are read only when a program opens, executes or maps
+  them. The host fetches chunks through the new `Host::image_read`
+  (`None` while one is on its way: the system call waits and runs
+  again). `Fs::prepare_program` reads a program and its loader in
+  before it starts. Python from Alpine reads 7.4 MB of its 12.3 MB image
+  to answer its first line.
+- `NodeKind::Stored`: a file of the image not read yet.
+- `Fs::save_files` and `Fs::load_files`: the tree alone, over its image
+  holding only what changed (an unchanged BusyBox or Python tree is a
+  few kilobytes), for keeping a user's files between visits;
+  `Fs::generation` tells when to save again. `Fs::image`.
+- Snapshots over an image refer to its unchanged files by number:
+  Python at its prompt is 14.5 MB instead of 48.8 MB (2.9 MB as
+  `opencpu snapshot` writes it, compressed). `Process::restore_with_image`
+  restores one (`SnapshotError::NeedsImage` without it,
+  `SnapshotError::Pending` while files it needs are on their way),
+  `snapshot_image` names the image a snapshot needs, and
+  `unpack_snapshot` decompresses one. Restoring accepts snapshots
+  compressed as a zstd frame.
+
+### Changed
+
+- The snapshot format is version 2 (the image it needs, and the image
+  files a restore needs at once, come first); version 1 snapshots are
+  not read.
+
 - Snapshots: `Process::snapshot` saves the whole system (every process
   and thread, memory with the pages processes share, the file system,
   descriptors, pipes, `epoll`, `eventfd`, `timerfd`, `signalfd`,

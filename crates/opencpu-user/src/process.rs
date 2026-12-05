@@ -1560,6 +1560,14 @@ impl Process {
         argv: u64,
         envp: u64,
     ) -> SyscallResult {
+        // Files still in the image (the program, its interpreter) are read
+        // first; the call waits for them.
+        if let Ok(p) = self.mem.read_cstr(path, crate::fs::PATH_MAX) {
+            let cwd = self.cwd;
+            if !self.fs.prepare_program(cwd, &p, host) {
+                return SyscallResult::Block(BlockReason::Retry);
+            }
+        }
         let r = (|| {
             let path = self
                 .mem
@@ -2279,7 +2287,31 @@ impl Process {
         if !self.names.is_idle() {
             return Err(SnapshotError::Unsupported("an open socket"));
         }
-        let mut w = Writer::new();
+        let mut w = crate::snapshot::begin(&self.fs, crate::snapshot::SYSTEM);
+        let descriptions = Descriptions::collect(
+            std::iter::once(&self.fds).chain(self.procs.values().map(|s| &s.fds)),
+        );
+        // The image's files a restore needs at once (mapped, or open),
+        // listed first: a restore asks for them all before reading on.
+        let mut needed = std::collections::BTreeSet::new();
+        for mem in std::iter::once(&self.mem).chain(self.procs.values().map(|s| &s.mem)) {
+            for data in mem.mapped_files() {
+                if let Some(&(entry, _)) = w.unchanged.get(&(Rc::as_ptr(data) as usize)) {
+                    needed.insert(entry);
+                }
+            }
+        }
+        for ino in descriptions.nodes() {
+            if let NodeKind::File(data) = &self.fs.node(ino).kind
+                && let Some(&(entry, _)) = w.unchanged.get(&(Rc::as_ptr(data) as usize))
+            {
+                needed.insert(entry);
+            }
+        }
+        w.usize(needed.len());
+        for entry in needed {
+            w.u32(entry);
+        }
         w.bytes(note);
         w.i128(host_monotonic(host) + self.clock_shift);
         self.fs.save(&mut w)?;
@@ -2292,9 +2324,6 @@ impl Process {
         w.u64(self.syscalls_executed);
         w.u64(self.futex_seq);
 
-        let descriptions = Descriptions::collect(
-            std::iter::once(&self.fds).chain(self.procs.values().map(|s| &s.fds)),
-        );
         descriptions.save(&mut w)?;
         let mut locks: Vec<(Ino, u32, bool)> = Vec::new();
         for (&ino, holders) in &self.flocks {
@@ -2385,11 +2414,43 @@ impl Process {
         Ok(w.buf)
     }
 
-    /// Restores a system saved by [`snapshot`](Self::snapshot), with the
-    /// note saved with it. Its monotonic clocks continue from the time it
+    /// Restores a system saved by [`snapshot`](Self::snapshot) (as it
+    /// came, or compressed as one zstd frame), with the note saved with it. Its monotonic clocks continue from the time it
     /// was saved. The JIT is off until [`set_jit`](Self::set_jit).
     pub fn restore(data: &[u8], host: &mut dyn Host) -> Result<(Process, Vec<u8>), SnapshotError> {
-        let r = &mut Reader::new(data)?;
+        Process::restore_with_image(data, None, host)
+    }
+
+    /// [`restore`](Self::restore) for a snapshot made over an image (see
+    /// [`snapshot_image`](crate::snapshot_image)), which must be `image`.
+    /// Files the restored system has mapped or open are read from it
+    /// through the host; while some are on their way this fails with
+    /// [`SnapshotError::Pending`]: call again once they are here.
+    pub fn restore_with_image(
+        data: &[u8],
+        image: Option<&crate::Image>,
+        host: &mut dyn Host,
+    ) -> Result<(Process, Vec<u8>), SnapshotError> {
+        let data = crate::snapshot::unpack(data)?;
+        let r = &mut crate::snapshot::begin_read(&data, image, crate::snapshot::SYSTEM)?;
+        // Every file of the image needed now is asked for before anything
+        // else is read: one wait, not one per file.
+        let mut pending = false;
+        for _ in 0..r.len()? {
+            let entry = r.u32()?;
+            let Some(store) = r.image.as_mut() else {
+                return Err(SnapshotError::Format("image files without an image".into()));
+            };
+            match store.entry(entry, host) {
+                Ok(_) => {}
+                Err(crate::image::PENDING) => pending = true,
+                Err(_) => return Err(SnapshotError::Format("unreadable image file".into())),
+            }
+        }
+        if pending {
+            return Err(SnapshotError::Pending);
+        }
+        r.host = Some(host);
         let note = r.bytes()?;
         let saved_now = r.i128()?;
         let fs = Fs::load(r)?;
@@ -2465,6 +2526,21 @@ impl Process {
         }
         if !r.at_end() {
             return Err(SnapshotError::Format("trailing bytes".into()));
+        }
+        let host = r.host.take().expect("set above");
+        let mut fs = fs;
+        fs.image = r.image.take();
+        // Open files saved by number are read now: descriptors expect
+        // their contents at hand.
+        for d in &descriptions {
+            if let crate::fd::Target::Node(ino) = d.borrow().target
+                && fs.read_in(ino, host) == Err(crate::image::PENDING)
+            {
+                r.pending = true;
+            }
+        }
+        if r.pending {
+            return Err(SnapshotError::Pending);
         }
         let process = Process {
             regs: t.regs,

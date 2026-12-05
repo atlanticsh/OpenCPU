@@ -47,7 +47,12 @@ terminal widget.
   Ctrl-\ as `SIGINT` / `SIGQUIT`. Hosts only pass raw keystrokes and bytes.
 - An in-memory file system: directories, files, symbolic and hard links,
   `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/tty`, loaded from a tar
-  archive (ustar, GNU and pax). File descriptors with shared offsets
+  archive (ustar, GNU and pax) or mounted from an image (`Image`: an
+  index read at once, files in zstd chunks the host fetches when a
+  program opens, runs or maps them, through `Host::image_read`; a system
+  call waits while a chunk is on its way). The tree alone saves to bytes
+  holding what changed over its image (`Fs::save_files`), to keep a
+  user's files between visits. File descriptors with shared offsets
   (`dup`, `fcntl`), and the file calls: `openat`, `read`/`write` and their
   `p`/`v` variants, `lseek`, `getdents64`, `stat`/`statx`, `mkdirat`,
   `unlinkat`, `renameat2`, `linkat`, `symlinkat`, `readlinkat`, `chdir`,
@@ -101,7 +106,9 @@ terminal widget.
   saved to bytes (`Process::snapshot`) and restored on any host
   (`Process::restore`), with monotonic time continuing where it stopped.
   Python at its prompt with its modules imported comes back in tens of
-  milliseconds instead of seconds. Not yet: open sockets.
+  milliseconds instead of seconds. Over an image, a snapshot refers to
+  the image's unchanged files instead of carrying them
+  (`Process::restore_with_image`). Not yet: open sockets.
 - Signals: `rt_sigaction`, masks (`rt_sigprocmask`, `rt_sigsuspend`,
   `rt_sigpending`), handlers on a Linux-layout frame (`siginfo_t`,
   `ucontext_t`) returning through `rt_sigreturn`, so a handler can change

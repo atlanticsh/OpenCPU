@@ -17,6 +17,18 @@ and from 0.7.0 on each one is tagged `vX.Y.Z` in git.
 
 ### Added
 
+- File system images read on demand (roadmap B6): `opencpu image` turns
+  a tar archive into an image whose index is read at once and whose files
+  come in compressed chunks when a program needs them, by HTTP range
+  requests in the browser. The playground's shell boots from a 0.66 MB
+  image and keeps the user's files in the browser (OPFS) between visits,
+  with a button to reset them; its Python is a 4 MB snapshot over a
+  12.3 MB image, of which it fetches 6 MB (instead of a 54 MB snapshot
+  holding everything), cached for the next visit. `bench/python.py`
+  measures Python from the image and from a snapshot over it: 0.223 s to
+  its first answer (0.101 s with the old 48.8 MB snapshot; qemu starting
+  Python: 2.78 s).
+
 - Snapshots (roadmap P6): a whole guest system saved and restored, from
   the CLI (`opencpu snapshot`, `run --snapshot`) and in the browser.
   Python with `json`, `ssl` and `sqlite3` imported answers its first

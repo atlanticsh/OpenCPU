@@ -13,6 +13,10 @@
 //! trip. Translated blocks and compiled code are not saved: they are made
 //! again as the restored program runs.
 //!
+//! Over an image ([`crate::Image`]), files still as they are in the image
+//! are saved by number, not by contents: the snapshot holds what the
+//! program changed and its memory, and needs the same image to come back.
+//!
 //! What a snapshot cannot hold yet: sockets (a system with one open
 //! cannot be saved), and the host's side of things (its terminal, its
 //! network). Every restored copy starts with the same memory, so seeds
@@ -30,7 +34,7 @@ use std::rc::Rc;
 
 /// The format's first bytes, and its version.
 const MAGIC: &[u8; 8] = b"OCPUSNAP";
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 
 /// Why a snapshot could not be made or restored.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,6 +43,12 @@ pub enum SnapshotError {
     Unsupported(&'static str),
     /// Not a snapshot, or one this version cannot read.
     Format(String),
+    /// Made over an image that was not given (its id, in hexadecimal).
+    NeedsImage(String),
+    /// Files of the image are still on their way: the host has been asked
+    /// for them ([`Host::image_read`](crate::Host::image_read)); try again
+    /// once they are here.
+    Pending,
 }
 
 impl fmt::Display for SnapshotError {
@@ -46,6 +56,8 @@ impl fmt::Display for SnapshotError {
         match self {
             SnapshotError::Unsupported(what) => write!(f, "cannot save a snapshot with {what}"),
             SnapshotError::Format(why) => write!(f, "not a usable snapshot: {why}"),
+            SnapshotError::NeedsImage(id) => write!(f, "the snapshot needs the image {id}"),
+            SnapshotError::Pending => write!(f, "waiting for the image's files"),
         }
     }
 }
@@ -74,6 +86,8 @@ pub(crate) enum Kind {
 /// Writes a snapshot.
 pub(crate) struct Writer {
     pub buf: Vec<u8>,
+    /// File contents still as read from the image: written by number.
+    pub unchanged: HashMap<usize, (u32, u64)>,
     seen: HashMap<(Kind, usize), u32>,
     counts: HashMap<Kind, u32>,
 }
@@ -82,6 +96,7 @@ impl Writer {
     pub fn new() -> Writer {
         let mut w = Writer {
             buf: Vec::new(),
+            unchanged: HashMap::new(),
             seen: HashMap::new(),
             counts: HashMap::new(),
         };
@@ -158,6 +173,12 @@ pub(crate) struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
     objects: HashMap<Kind, Vec<Rc<dyn Any>>>,
+    /// The image files saved by number come from, and the host that
+    /// fetches them.
+    pub image: Option<crate::image::Store>,
+    pub host: Option<&'a mut dyn crate::Host>,
+    /// An image file was not here yet: the result is [`SnapshotError::Pending`].
+    pub pending: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -166,6 +187,9 @@ impl<'a> Reader<'a> {
             data,
             pos: 0,
             objects: HashMap::new(),
+            image: None,
+            host: None,
+            pending: false,
         };
         if r.take(MAGIC.len())? != MAGIC {
             return corrupt("missing the OCPUSNAP header");
@@ -257,6 +281,30 @@ impl<'a> Reader<'a> {
         })
     }
 
+    /// Whether file `entry` of the image has `size` bytes.
+    pub fn has_image_entry(&self, entry: u32, size: u64) -> bool {
+        self.image
+            .as_ref()
+            .is_some_and(|s| s.has_entry(entry, size))
+    }
+
+    /// The contents of file `entry` of the image, needed now (memory
+    /// mapped from it). While they are on their way, empty, and the
+    /// result of the whole restore is [`SnapshotError::Pending`].
+    pub fn image_entry(&mut self, entry: u32) -> Result<Rc<Vec<u8>>> {
+        let (Some(store), Some(host)) = (self.image.as_mut(), self.host.as_deref_mut()) else {
+            return corrupt("a file of an image, without one");
+        };
+        match store.entry(entry, host) {
+            Ok(data) => Ok(data),
+            Err(crate::image::PENDING) => {
+                self.pending = true;
+                Ok(Rc::default())
+            }
+            Err(_) => corrupt("unreadable image file"),
+        }
+    }
+
     /// An object written with [`Writer::shared`].
     pub fn shared<T: 'static>(
         &mut self,
@@ -291,6 +339,90 @@ impl<'a> Reader<'a> {
             _ => corrupt("bad object tag"),
         }
     }
+}
+
+/// What a snapshot holds: a whole system, or a file system alone
+/// ([`Fs::save_files`](crate::Fs::save_files)).
+pub(crate) const SYSTEM: u8 = 0;
+pub(crate) const FILES: u8 = 1;
+
+/// Starts writing `what` over `fs`: the image it needs, if any, then what
+/// it is.
+pub(crate) fn begin(fs: &crate::Fs, what: u8) -> Writer {
+    let mut w = Writer::new();
+    match fs.image() {
+        Some(image) => {
+            w.bool(true);
+            w.buf.extend_from_slice(&image.id());
+        }
+        None => w.bool(false),
+    }
+    w.u8(what);
+    if let Some(store) = &fs.image {
+        w.unchanged = store.unchanged();
+    }
+    w
+}
+
+/// Snapshots may come compressed as one zstd frame (`opencpu snapshot`
+/// writes them so: memory compresses well, often five times): the bytes
+/// to read, decompressed if they were.
+pub(crate) fn unpack(data: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
+    use std::io::Read;
+    if !data.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        return Ok(std::borrow::Cow::Borrowed(data));
+    }
+    let mut source = data;
+    let mut out = Vec::new();
+    ruzstd::decoding::StreamingDecoder::new(&mut source)
+        .map_err(|e| SnapshotError::Format(format!("zstd: {e}")))?
+        .read_to_end(&mut out)
+        .map_err(|e| SnapshotError::Format(format!("zstd: {e}")))?;
+    Ok(std::borrow::Cow::Owned(out))
+}
+
+/// Starts reading what [`begin`] wrote, with the image it was made over.
+pub(crate) fn begin_read<'a>(
+    data: &'a [u8],
+    image: Option<&crate::Image>,
+    what: u8,
+) -> Result<Reader<'a>> {
+    let mut r = Reader::new(data)?;
+    if let Some(id) = image_id(&mut r)? {
+        match image {
+            Some(image) if image.id() == id => {
+                r.image = Some(crate::image::Store::new(image.clone()));
+            }
+            _ => return Err(SnapshotError::NeedsImage(crate::image::hex(&id))),
+        }
+    }
+    if r.u8()? != what {
+        return corrupt(if what == SYSTEM {
+            "a saved file system, not a whole system"
+        } else {
+            "a whole system, not a saved file system"
+        });
+    }
+    Ok(r)
+}
+
+fn image_id(r: &mut Reader) -> Result<Option<[u8; 32]>> {
+    Ok(if r.bool()? { Some(r.array()?) } else { None })
+}
+
+/// A snapshot as [`Process::restore`](crate::Process::restore) reads it:
+/// decompressed, if it came compressed. Worth doing once when restoring
+/// may be tried again (while an image's pieces are on their way).
+pub fn unpack_snapshot(data: &[u8]) -> Result<Vec<u8>> {
+    Ok(unpack(data)?.into_owned())
+}
+
+/// The id (hexadecimal) of the image a snapshot or saved file system was
+/// made over, if any: the image to give back when restoring it.
+pub fn image_of(data: &[u8]) -> Result<Option<String>> {
+    let data = unpack(data)?;
+    let mut r = Reader::new(&data)?;
+    Ok(image_id(&mut r)?.map(|id| crate::image::hex(&id)))
 }
 
 /// The host as a restored system sees it: monotonic clocks moved by
@@ -335,6 +467,9 @@ impl crate::Host for Shifted<'_> {
     }
     fn trace_syscall(&mut self, nr: u64, args: [u64; 6], result: i64) {
         self.host.trace_syscall(nr, args, result);
+    }
+    fn image_read(&mut self, offset: u64, len: u32) -> Option<Vec<u8>> {
+        self.host.image_read(offset, len)
     }
     fn tcp_connect(&mut self, addr: std::net::SocketAddr) -> std::result::Result<u64, i64> {
         self.host.tcp_connect(addr)

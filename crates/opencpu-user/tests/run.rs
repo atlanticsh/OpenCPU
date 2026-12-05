@@ -25,6 +25,11 @@ struct TestHost {
     /// The network through a Wisp proxy instead (`WispServer`).
     #[cfg(feature = "host-net")]
     wisp: Option<opencpu_user::WispNet>,
+    /// The bytes of the image the file system was mounted from.
+    image: Option<std::rc::Rc<Vec<u8>>>,
+    /// Pieces of it asked for: the first request for each finds it on its
+    /// way, as over a network.
+    asked: std::collections::HashSet<u64>,
 }
 
 impl Host for TestHost {
@@ -69,6 +74,15 @@ impl Host for TestHost {
 
     fn random(&mut self, buf: &mut [u8]) {
         buf.fill(0x5a);
+    }
+
+    fn image_read(&mut self, offset: u64, len: u32) -> Option<Vec<u8>> {
+        let image = self.image.as_ref()?;
+        if self.asked.insert(offset) {
+            return None;
+        }
+        let at = usize::try_from(offset).ok()?;
+        image.get(at..at + len as usize).map(<[u8]>::to_vec)
     }
 
     #[cfg(feature = "host-net")]
@@ -1046,4 +1060,229 @@ fn snapshot_at_a_prompt_body() {
     let expected = "terminal 100x30\r\nname? Ana\x08 \x08n\r\nhello, Ann!\r\n\
                     press keys, q to quit\r\nkey 97\r\nkey 98\r\nbye\r\n";
     assert_eq!(String::from_utf8_lossy(&host.stdout), expected);
+}
+
+// ---- Images ------------------------------------------------------------
+
+fn zstd_fast(data: &[u8]) -> Vec<u8> {
+    ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest)
+}
+
+/// An image with the test programs in /bin, a file to change in /etc and
+/// an empty /tmp, its bytes, and the image opened from its index alone.
+fn programs_image() -> (std::rc::Rc<Vec<u8>>, opencpu_user::Image) {
+    let mut fs = Fs::empty();
+    for name in ["fstest", "proctest", "threadtest", "evtest"] {
+        let elf = read(&format!("tests/programs/{name}.elf"));
+        fs.write_file(format!("bin/{name}").as_bytes(), &elf, 0o755)
+            .unwrap();
+    }
+    fs.write_file(b"etc/motd", b"welcome\n", 0o644).unwrap();
+    fs.mkdir_all(b"tmp", 0o1777).unwrap();
+    let bytes = opencpu_user::Image::build(&fs, zstd_fast).unwrap();
+    let end = opencpu_user::Image::index_end(&bytes).unwrap();
+    let image = opencpu_user::Image::open(&bytes[..end]).unwrap();
+    (std::rc::Rc::new(bytes), image)
+}
+
+/// Starts `/bin/NAME` of a mounted image, reading it in first as a host
+/// would: asking, then waiting for the pieces.
+fn start_from_image(mut fs: Fs, host: &mut TestHost, name: &str, cwd: &[u8]) -> Process {
+    let path = format!("/bin/{name}");
+    let mut tries = 0;
+    while !fs.prepare_program(ROOT, path.as_bytes(), host) {
+        tries += 1;
+        assert!(tries < 5, "{name} never arrived");
+    }
+    let elf = fs.read_file(path.as_bytes()).unwrap().to_vec();
+    let cwd = fs.lookup(ROOT, cwd, true).unwrap();
+    load_with_fs(fs, cwd, &elf, &[path.as_bytes()], &[], [7; 16]).unwrap()
+}
+
+#[test]
+fn programs_run_from_an_image() {
+    programs_run_from_an_image_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn programs_run_from_an_image_jit() {
+    with_jit(programs_run_from_an_image_body);
+}
+
+/// The test programs, started from an image whose every piece arrives
+/// only on the second request (each `open` and `execve` waits once),
+/// print what qemu printed.
+fn programs_run_from_an_image_body() {
+    let (bytes, image) = programs_image();
+    for name in ["fstest", "proctest", "threadtest", "evtest"] {
+        let mut host = TestHost {
+            image: Some(bytes.clone()),
+            ..TestHost::default()
+        };
+        let cwd: &[u8] = if name == "fstest" { b"/tmp" } else { b"/" };
+        let mut process = start_from_image(image.mount(), &mut host, name, cwd);
+        let exit = process.run(&mut host).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&host.stdout),
+            String::from_utf8_lossy(&read(&format!("tests/programs/{name}.out"))),
+            "{name}"
+        );
+        let status = String::from_utf8(read(&format!("tests/programs/{name}.status"))).unwrap();
+        assert_eq!(exit.status().to_string(), status.trim(), "{name}");
+    }
+}
+
+#[test]
+fn snapshots_over_an_image() {
+    snapshots_over_an_image_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn snapshots_over_an_image_jit() {
+    with_jit(snapshots_over_an_image_body);
+}
+
+/// Snapshots of programs run from an image refer to its files instead of
+/// carrying them, need it back to restore (waiting for the pieces the
+/// restored system has mapped or open), and go on as a run without
+/// snapshots does.
+fn snapshots_over_an_image_body() {
+    const EVERY: u64 = 400;
+    let (bytes, image) = programs_image();
+    for name in ["fstest", "proctest"] {
+        let cwd: &[u8] = if name == "fstest" { b"/tmp" } else { b"/" };
+        let mut plain_host = TestHost {
+            image: Some(bytes.clone()),
+            ..TestHost::default()
+        };
+        let mut plain = start_from_image(image.mount(), &mut plain_host, name, cwd);
+        let plain_exit = loop {
+            if let StepStatus::Exited(exit) = plain.step(&mut plain_host, EVERY).unwrap() {
+                break exit;
+            }
+        };
+
+        let mut host = TestHost {
+            image: Some(bytes.clone()),
+            ..TestHost::default()
+        };
+        let mut process = start_from_image(image.mount(), &mut host, name, cwd);
+        let mut taken = 0;
+        let exit = loop {
+            if let StepStatus::Exited(exit) = process.step(&mut host, EVERY).unwrap() {
+                break exit;
+            }
+            let saved = match process.snapshot(&mut host, b"") {
+                Ok(saved) => saved,
+                Err(opencpu_user::SnapshotError::Unsupported(_)) => continue,
+                Err(e) => panic!("{e}"),
+            };
+            let id = opencpu_user::snapshot_image(&saved).unwrap();
+            assert_eq!(id, Some(image.id_hex()));
+            assert!(matches!(
+                Process::restore(&saved, &mut host),
+                Err(opencpu_user::SnapshotError::NeedsImage(_))
+            ));
+            // Another host, which has fetched nothing yet.
+            let mut fresh = TestHost {
+                image: Some(bytes.clone()),
+                ..TestHost::default()
+            };
+            let mut tries = 0;
+            let restored = loop {
+                match Process::restore_with_image(&saved, Some(&image), &mut fresh) {
+                    Ok((p, _)) => break p,
+                    Err(opencpu_user::SnapshotError::Pending) => tries += 1,
+                    Err(e) => panic!("{name}: {e}"),
+                }
+                assert!(tries < 5, "{name}: pieces never arrived");
+            };
+            host.asked.extend(fresh.asked);
+            process = prepare(Ok(restored)).unwrap();
+            taken += 1;
+            if taken == 1 {
+                // Files of the image the program has not read are not in
+                // the snapshot.
+                // (A piece of evtest that the running program does not
+                // share: both link the same C library.)
+                let other = read("tests/programs/evtest.elf");
+                let mine = read(&format!("tests/programs/{name}.elf"));
+                let piece = (0..other.len() - 64)
+                    .step_by(64)
+                    .map(|at| &other[at..at + 64])
+                    .find(|p| p.iter().any(|&b| b != 0) && !mine.windows(64).any(|w| w == *p))
+                    .unwrap();
+                assert!(
+                    !saved.windows(piece.len()).any(|w| w == piece),
+                    "{name}: evtest's bytes are in the snapshot"
+                );
+            }
+        };
+        assert!(taken > 3, "{name}: only {taken} snapshots");
+        assert_eq!(
+            String::from_utf8_lossy(&host.stdout),
+            String::from_utf8_lossy(&plain_host.stdout),
+            "{name}"
+        );
+        assert_eq!(exit, plain_exit, "{name}");
+    }
+}
+
+/// A tree saved over an image holds what changed, and comes back with
+/// it: new and rewritten files, removals and renames, the rest still read
+/// from the image when opened.
+#[test]
+fn saved_files_keep_changes() {
+    let (bytes, image) = programs_image();
+    let mut host = TestHost {
+        image: Some(bytes),
+        ..TestHost::default()
+    };
+    let fs = image.mount();
+    let untouched = fs.save_files();
+    assert!(
+        untouched.len() < 4096,
+        "an unchanged tree is only names: {} bytes",
+        untouched.len()
+    );
+
+    // fstest changes the tree in /tmp; then a few changes by hand.
+    let mut process = start_from_image(fs, &mut host, "fstest", b"/tmp");
+    process.run(&mut host).unwrap();
+    let mut fs = process.fs().clone();
+    let before = fs.generation();
+    fs.write_file(b"/etc/motd", b"changed\n", 0o600).unwrap();
+    fs.write_file(b"/home/notes.txt", b"mine\n", 0o644).unwrap();
+    let bin = fs.lookup(ROOT, b"/bin", true).unwrap();
+    fs.unlink(bin, b"evtest", false).unwrap();
+    fs.rename(bin, b"threadtest", bin, b"renamed", false)
+        .unwrap();
+    assert!(fs.generation() > before);
+    let saved = fs.save_files();
+    assert!(saved.len() < 4096, "{} bytes", saved.len());
+
+    assert!(matches!(
+        Fs::load_files(&saved, None),
+        Err(opencpu_user::SnapshotError::NeedsImage(_))
+    ));
+    let back = Fs::load_files(&saved, Some(&image)).unwrap();
+    assert_eq!(back.read_file(b"/etc/motd").unwrap(), b"changed\n");
+    assert_eq!(back.read_file(b"/home/notes.txt").unwrap(), b"mine\n");
+    assert!(back.lookup(ROOT, b"/bin/evtest", true).is_err());
+    assert!(back.lookup(ROOT, b"/bin/threadtest", true).is_err());
+    host.stdout.clear();
+    let mut process = start_from_image(back.clone(), &mut host, "renamed", b"/");
+    process.run(&mut host).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&host.stdout),
+        String::from_utf8_lossy(&read("tests/programs/threadtest.out"))
+    );
+    // What fstest left in /tmp is there too.
+    assert_eq!(
+        back.list(back.lookup(ROOT, b"/tmp", true).unwrap())
+            .unwrap(),
+        fs.list(fs.lookup(ROOT, b"/tmp", true).unwrap()).unwrap()
+    );
 }

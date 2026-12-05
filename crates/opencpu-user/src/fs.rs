@@ -63,6 +63,12 @@ pub enum NodeKind {
         parent: Ino,
     },
     Symlink(Vec<u8>),
+    /// A file of the image the tree was mounted from, not read yet: it
+    /// becomes [`File`](Self::File) when opened (see [`crate::Image`]).
+    Stored {
+        entry: u32,
+        size: u64,
+    },
     Device(Device),
     /// A Unix socket bound to this path; the socket itself is found
     /// through the process's socket names.
@@ -95,7 +101,7 @@ impl Node {
     /// `st_mode`: file type and permissions.
     pub fn mode(&self) -> u32 {
         let kind = match self.kind {
-            NodeKind::File(_) => S_IFREG,
+            NodeKind::File(_) | NodeKind::Stored { .. } => S_IFREG,
             NodeKind::Dir { .. } => S_IFDIR,
             NodeKind::Symlink(_) => S_IFLNK,
             NodeKind::Device(_) => S_IFCHR,
@@ -108,6 +114,7 @@ impl Node {
     pub fn size(&self) -> u64 {
         match &self.kind {
             NodeKind::File(data) => data.len() as u64,
+            NodeKind::Stored { size, .. } => *size,
             NodeKind::Symlink(data) => data.len() as u64,
             // As tmpfs reports it: 20 bytes per entry, counting . and ..
             NodeKind::Dir { entries, .. } => (entries.len() as u64 + 2) * 20,
@@ -118,11 +125,11 @@ impl Node {
     /// `d_type` for `getdents64`.
     pub fn dirent_type(&self) -> u8 {
         match self.kind {
-            NodeKind::File(_) => 8,     // DT_REG
-            NodeKind::Dir { .. } => 4,  // DT_DIR
-            NodeKind::Symlink(_) => 10, // DT_LNK
-            NodeKind::Device(_) => 2,   // DT_CHR
-            NodeKind::Socket => 12,     // DT_SOCK
+            NodeKind::File(_) | NodeKind::Stored { .. } => 8, // DT_REG
+            NodeKind::Dir { .. } => 4,                        // DT_DIR
+            NodeKind::Symlink(_) => 10,                       // DT_LNK
+            NodeKind::Device(_) => 2,                         // DT_CHR
+            NodeKind::Socket => 12,                           // DT_SOCK
         }
     }
 
@@ -146,6 +153,10 @@ pub struct Fs {
     /// The time new inodes are stamped with, set by the process from the
     /// host's clock before each change.
     pub(crate) now: Timespec,
+    /// The image the tree was mounted from.
+    pub(crate) image: Option<crate::image::Store>,
+    /// Bumped by every change (see [`generation`](Self::generation)).
+    pub(crate) generation: u64,
 }
 
 impl Default for Fs {
@@ -173,6 +184,8 @@ impl Fs {
         Fs {
             nodes: vec![None, Some(root)],
             now: Timespec::default(),
+            image: None,
+            generation: 0,
         }
     }
 
@@ -232,7 +245,14 @@ impl Fs {
     }
 
     pub(crate) fn node_mut(&mut self, ino: Ino) -> &mut Node {
+        self.generation += 1;
         self.nodes[ino].as_mut().expect("live inode")
+    }
+
+    /// Replaces what `ino` holds without counting it as a change (a file
+    /// read from the image).
+    pub(crate) fn set_kind_quietly(&mut self, ino: Ino, kind: NodeKind) {
+        self.nodes[ino].as_mut().expect("live inode").kind = kind;
     }
 
     fn entries(&self, dir: Ino) -> Result<&BTreeMap<Vec<u8>, Ino>, i64> {
@@ -292,6 +312,7 @@ impl Fs {
         };
         let ino = self.nodes.len();
         self.nodes.push(Some(node));
+        self.generation += 1;
         self.entries_mut(dir)?.insert(name.to_vec(), ino);
         if is_dir {
             self.node_mut(dir).nlink += 1;
@@ -314,6 +335,7 @@ impl Fs {
             ctime: self.now,
         };
         self.nodes.push(Some(node));
+        self.generation += 1;
         self.nodes.len() - 1
     }
 
@@ -602,10 +624,13 @@ impl Fs {
         }
     }
 
-    /// Reads a whole file at an absolute `path`.
+    /// Reads a whole file at an absolute `path`. A file still in the
+    /// image ([`NodeKind::Stored`]) is `EAGAIN`: it must be read in first
+    /// ([`prepare_program`](Self::prepare_program)).
     pub fn read_file(&self, path: &[u8]) -> Result<&[u8], i64> {
         match &self.node(self.lookup(ROOT, path, true)?).kind {
             NodeKind::File(data) => Ok(data),
+            NodeKind::Stored { .. } => Err(EAGAIN),
             NodeKind::Dir { .. } => Err(EISDIR),
             _ => Err(EINVAL),
         }
@@ -648,19 +673,68 @@ fn load_time(r: &mut Reader) -> SnapResult<Timespec> {
 }
 
 impl Fs {
+    /// Saves the tree alone (no processes), to mount again later with
+    /// [`load_files`](Self::load_files): how a browser keeps a user's
+    /// files between visits. Over an image, files still as in the image
+    /// are saved by number, so this holds what changed plus the tree's
+    /// names, about a hundred bytes per file.
+    pub fn save_files(&self) -> Vec<u8> {
+        let mut w = crate::snapshot::begin(self, crate::snapshot::FILES);
+        self.save_nodes(&mut w, true)
+            .expect("a tree alone always saves");
+        w.buf
+    }
+
+    /// Mounts a tree saved by [`save_files`](Self::save_files), over the
+    /// image it was made over if any (the same image:
+    /// [`SnapshotError::NeedsImage`] otherwise).
+    pub fn load_files(data: &[u8], image: Option<&crate::Image>) -> Result<Fs, SnapshotError> {
+        let data = crate::snapshot::unpack(data)?;
+        let r = &mut crate::snapshot::begin_read(&data, image, crate::snapshot::FILES)?;
+        let mut fs = Fs::load(r)?;
+        if !r.at_end() {
+            return Err(SnapshotError::Format("trailing bytes".into()));
+        }
+        fs.image = r.image.take();
+        Ok(fs)
+    }
+
     /// Writes every node; file contents mapped in memory are written once.
     pub(crate) fn save(&self, w: &mut Writer) -> SnapResult<()> {
+        self.save_nodes(w, false)
+    }
+
+    /// `named_only`: without processes, files with no name left (removed,
+    /// or `/proc` views made for an `open`) are of no use.
+    fn save_nodes(&self, w: &mut Writer, named_only: bool) -> SnapResult<()> {
         save_time(w, self.now);
         w.usize(self.nodes.len());
-        for node in &self.nodes {
-            let Some(n) = node else {
+        for (ino, node) in self.nodes.iter().enumerate() {
+            let Some(n) = node
+                .as_ref()
+                .filter(|n| !named_only || n.nlink > 0 || ino == ROOT)
+            else {
                 w.u8(0);
                 continue;
             };
             match &n.kind {
-                NodeKind::File(data) => {
-                    w.u8(1);
-                    save_blob(w, data)?;
+                NodeKind::File(data) => match w.unchanged.get(&(Rc::as_ptr(data) as usize)) {
+                    // Still as in the image: saved by number, read again
+                    // when opened.
+                    Some(&(entry, size)) => {
+                        w.u8(6);
+                        w.u32(entry);
+                        w.u64(size);
+                    }
+                    None => {
+                        w.u8(1);
+                        save_blob(w, data)?;
+                    }
+                },
+                NodeKind::Stored { entry, size } => {
+                    w.u8(6);
+                    w.u32(*entry);
+                    w.u64(*size);
                 }
                 NodeKind::Dir { entries, parent } => {
                     w.u8(2);
@@ -727,6 +801,14 @@ impl Fs {
                     _ => return Err(bad()),
                 }),
                 5 => NodeKind::Socket,
+                6 => {
+                    let entry = r.u32()?;
+                    let size = r.u64()?;
+                    if !r.has_image_entry(entry, size) {
+                        return Err(bad());
+                    }
+                    NodeKind::Stored { entry, size }
+                }
                 _ => return Err(bad()),
             };
             nodes.push(Some(Node {
@@ -740,7 +822,14 @@ impl Fs {
                 ctime: load_time(r)?,
             }));
         }
-        Ok(Fs { nodes, now })
+        Ok(Fs {
+            nodes,
+            now,
+            // Set by the caller, once everything that reads from the
+            // image is loaded.
+            image: None,
+            generation: 0,
+        })
     }
 }
 

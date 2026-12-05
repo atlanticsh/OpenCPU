@@ -76,7 +76,7 @@ pub(crate) fn dispatch(
         nr::PREAD64 => read(p, host, fd, a[1], a[2], Some(a[3])),
         nr::PWRITE64 => write(p, host, fd, a[1], a[2], Some(a[3])),
         nr::READV | nr::WRITEV => vectored(p, host, number == nr::WRITEV, fd, a[1], a[2]),
-        nr::OPENAT => Ok(openat(p, host, a[0] as i32, a[1], a[2] as u32, a[3] as u32)),
+        nr::OPENAT => image_wait(openat(p, host, a[0] as i32, a[1], a[2] as u32, a[3] as u32)),
         nr::CLOSE => Ok(if p.fds.close(fd) { 0 } else { EBADF }),
         nr::CLOSE_RANGE => {
             for open in p.fds.open_fds() {
@@ -200,8 +200,8 @@ pub(crate) fn dispatch(
             Err(e) => e,
         }),
         nr::UTIMENSAT => Ok(utimensat(p, a[0] as i32, a[1], a[2], a[3])),
-        nr::TRUNCATE => Ok(match lookup_at(p, AT_FDCWD, a[0], 0) {
-            Ok(Some(ino)) => truncate(p, ino, a[1]),
+        nr::TRUNCATE => image_wait(match lookup_at(p, AT_FDCWD, a[0], 0) {
+            Ok(Some(ino)) => truncate_path(p, host, ino, a[1]),
             Ok(None) => EBADF,
             Err(e) => e,
         }),
@@ -354,6 +354,15 @@ fn openat(
         Err(e) => return e,
     };
     let ino = proc_file(p, ino);
+    // A file still in the image is read now (unless emptied anyway): the
+    // descriptor then sees ordinary contents.
+    if flags & O_PATH == 0
+        && matches!(p.fs.node(ino).kind, NodeKind::Stored { .. })
+        && !(flags & O_TRUNC != 0 && flags & O_ACCMODE != 0)
+        && let Err(e) = p.fs.read_in(ino, host)
+    {
+        return e;
+    }
 
     let node = p.fs.node(ino);
     let access = flags & O_ACCMODE;
@@ -374,7 +383,10 @@ fn openat(
             _ if flags & O_DIRECTORY != 0 => return ENOTDIR,
             _ => {}
         }
-        if flags & O_TRUNC != 0 && access != 0 && matches!(node.kind, NodeKind::File(_)) {
+        if flags & O_TRUNC != 0
+            && access != 0
+            && matches!(node.kind, NodeKind::File(_) | NodeKind::Stored { .. })
+        {
             truncate(p, ino, 0);
         }
     } else if flags & O_DIRECTORY != 0 && !node.is_dir() {
@@ -543,6 +555,8 @@ fn read_fd(
                 }
                 NodeKind::Device(Device::Tty) => Vec::new(),
                 NodeKind::Socket => return Err(ENXIO.into()),
+                // Read in when opened: only an `O_PATH` descriptor sees one.
+                NodeKind::Stored { .. } => return Err(EBADF.into()),
             };
             if at.is_none() && matches!(p.fs.node(ino).kind, NodeKind::File(_)) {
                 d.offset += data.len() as u64;
@@ -673,7 +687,7 @@ fn write_fd(p: &mut Process, host: &mut dyn Host, fd: i32, data: &[u8], at: Opti
                 NodeKind::Device(_) => data.len() as i64,
                 NodeKind::Socket => ENXIO,
                 NodeKind::Dir { .. } => EISDIR,
-                NodeKind::Symlink(_) => EBADF,
+                NodeKind::Symlink(_) | NodeKind::Stored { .. } => EBADF,
             }
         }
     }
@@ -1065,9 +1079,33 @@ fn set_owner(p: &mut Process, ino: Ino, uid: u64, gid: u64) {
     node.ctime = now;
 }
 
+/// `truncate(path)`: a file still in the image is read first, unless
+/// emptied.
+fn truncate_path(p: &mut Process, host: &mut dyn Host, ino: Ino, len: u64) -> i64 {
+    if len > 0
+        && let Err(e) = p.fs.read_in(ino, host)
+    {
+        return e;
+    }
+    truncate(p, ino, len)
+}
+
+/// A system call result of `PENDING` (files of the image on their way)
+/// waits and runs the call again.
+fn image_wait(result: i64) -> Result<i64, SyscallResult> {
+    if result == crate::image::PENDING {
+        Err(SyscallResult::Block(BlockReason::Retry))
+    } else {
+        Ok(result)
+    }
+}
+
 fn truncate(p: &mut Process, ino: Ino, len: u64) -> i64 {
     let now = p.fs.now;
     let node = p.fs.node_mut(ino);
+    if len == 0 && matches!(node.kind, NodeKind::Stored { .. }) {
+        node.kind = NodeKind::File(Rc::default());
+    }
     match &mut node.kind {
         NodeKind::File(contents) => {
             Rc::make_mut(contents).resize(len as usize, 0);

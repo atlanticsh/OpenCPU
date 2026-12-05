@@ -115,4 +115,16 @@ pub trait Host {
 
     /// Closes a connection or socket the guest no longer uses.
     fn net_close(&mut self, _handle: u64) {}
+
+    // ---- Images ---------------------------------------------------------
+
+    /// `len` bytes at `offset` of the image the file system was mounted
+    /// from ([`crate::Image`]), or `None` if they are not here yet: the
+    /// host fetches them (an HTTP range request, say) and the guest asks
+    /// again later, so a host that has them at hand answers at once. A
+    /// guest asks for every piece it needs before waiting for any. Without
+    /// an image this is never called.
+    fn image_read(&mut self, _offset: u64, _len: u32) -> Option<Vec<u8>> {
+        None
+    }
 }

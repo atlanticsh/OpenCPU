@@ -74,6 +74,30 @@ pub(crate) const PIE_BASE: u64 = 0x10_0000_0000;
 /// stack.
 pub(crate) const INTERP_BASE: u64 = 0x30_0000_0000;
 
+/// The dynamic loader an ELF file asks for (`PT_INTERP`), if it is one
+/// and asks for one: what must be at hand before it can start.
+pub(crate) fn interp_of(elf: &[u8]) -> Option<Vec<u8>> {
+    let u16_at = |o: usize| Some(u16::from_le_bytes(elf.get(o..o + 2)?.try_into().ok()?));
+    let u32_at = |o: usize| Some(u32::from_le_bytes(elf.get(o..o + 4)?.try_into().ok()?));
+    let u64_at = |o: usize| Some(u64::from_le_bytes(elf.get(o..o + 8)?.try_into().ok()?));
+    if elf.get(..6)? != b"\x7fELF\x02\x01" {
+        return None;
+    }
+    let phoff = usize::try_from(u64_at(32)?).ok()?;
+    let phent = usize::from(u16_at(54)?);
+    for i in 0..usize::from(u16_at(56)?) {
+        let ph = phoff.checked_add(i.checked_mul(phent)?)?;
+        if u32_at(ph)? == PT_INTERP {
+            let offset = usize::try_from(u64_at(ph + 8)?).ok()?;
+            let size = usize::try_from(u64_at(ph + 32)?).ok()?;
+            let path = elf.get(offset..offset.checked_add(size)?)?;
+            let len = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+            return Some(path[..len].to_vec());
+        }
+    }
+    None
+}
+
 /// Maps an ELF file's `PT_LOAD` segments into `mem` with their
 /// permissions, placing a position-independent one (`ET_DYN`) at
 /// `dyn_base`. `name` names the areas in `/proc/self/maps`.
