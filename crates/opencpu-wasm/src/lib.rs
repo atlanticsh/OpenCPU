@@ -229,6 +229,43 @@ impl GuestProcess {
         GuestProcess::start(fs, &cwd, &elf, argv, envp, on_output)
     }
 
+    /// Goes on from a snapshot (`opencpu snapshot`, or `snapshot()` here):
+    /// the whole system as it was saved, in milliseconds. What its terminal
+    /// showed then goes to `on_output` first, as standard output.
+    #[wasm_bindgen(js_name = fromSnapshot)]
+    pub fn from_snapshot(data: &[u8], on_output: Function) -> Result<GuestProcess, JsError> {
+        let mut host = JsHost {
+            on_output,
+            input: VecDeque::new(),
+            size: (24, 80),
+            net: None,
+        };
+        let (process, screen) =
+            Process::restore(data, &mut host).map_err(|e| JsError::new(&e.to_string()))?;
+        if !screen.is_empty() {
+            host.write(1, &screen);
+        }
+        Ok(GuestProcess {
+            process,
+            host,
+            exit: None,
+        })
+    }
+
+    /// Saves the whole system, to go on later with `fromSnapshot`. Fails
+    /// while a socket is open.
+    pub fn snapshot(&mut self) -> Result<Vec<u8>, JsError> {
+        self.process
+            .snapshot(&mut self.host, &[])
+            .map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// Whether a program waits for the keyboard (after `Blocked`).
+    #[wasm_bindgen(getter)]
+    pub fn waiting_for_input(&self) -> bool {
+        self.process.waiting_for_input()
+    }
+
     fn start(
         fs: Fs,
         cwd: &str,

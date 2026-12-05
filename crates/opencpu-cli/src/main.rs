@@ -5,9 +5,11 @@
 //! ```
 
 use std::collections::hash_map::RandomState;
+use std::ffi::{OsStr, OsString};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{IsTerminal, Read, Write};
 use std::net::SocketAddr;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,6 +21,8 @@ use publish::{Publisher, Spec};
 
 const USAGE: &str = "\
 Usage: opencpu run [OPTIONS] PROGRAM [ARGS...]
+       opencpu run [OPTIONS] --snapshot FILE
+       opencpu snapshot [OPTIONS] -o FILE PROGRAM [ARGS...]
 
 Runs a RISC-V 64-bit Linux executable (RV64GC) through the OpenCPU
 translator: blocks are interpreted, and hot ones compiled to WebAssembly
@@ -44,7 +48,19 @@ Options:
   --stats           print instructions run, blocks and speed at exit
   --no-jit          interpret every block (no compilation)
   --jit-threshold N compile a block after it ran N times
+  -e, --env KEY=VALUE
+                    set a variable of the program's environment
+  --snapshot FILE   go on from a snapshot instead of starting a program
   -h, --help        print this help
+
+`opencpu snapshot` runs PROGRAM on a virtual terminal (80x24) until it
+waits for the keyboard (a shell or Python at its prompt), then saves the
+whole system to FILE (-o) and exits; `run --snapshot` starts there, in
+milliseconds. --type KEYS types KEYS first (\\n for Enter), so the snapshot
+can be taken after commands (imports, say). Open sockets cannot be saved.
+A snapshot is meant to be shared, so its program does not get this
+machine's environment, only PATH, HOME=/root, TERM=xterm-256color,
+LANG=C.UTF-8 and the -e variables.
   -V, --version";
 
 /// While alive, the real terminal is in raw mode: keystrokes reach the
@@ -217,10 +233,29 @@ struct LocalHost {
     random: RandomState,
     random_counter: u64,
     net: HostNet,
+    /// `opencpu snapshot`: the program's terminal is a virtual one.
+    recording: Option<Recording>,
+}
+
+/// The virtual terminal of `opencpu snapshot`: keystrokes to type, and
+/// what the program showed (kept with the snapshot, shown again when it is
+/// restored).
+struct Recording {
+    /// What the program can read now.
+    keys: std::collections::VecDeque<u8>,
+    /// Lines still to type, each when the program waits for input, as a
+    /// person would at a prompt.
+    lines: std::collections::VecDeque<Vec<u8>>,
+    screen: Vec<u8>,
 }
 
 impl Host for LocalHost {
     fn write(&mut self, fd: i32, data: &[u8]) -> i64 {
+        if let Some(r) = &mut self.recording
+            && (fd == 1 || fd == 2)
+        {
+            r.screen.extend_from_slice(data);
+        }
         let result = match fd {
             1 => std::io::stdout()
                 .write_all(data)
@@ -238,6 +273,16 @@ impl Host for LocalHost {
         if fd != 0 {
             return -9;
         }
+        if let Some(r) = &mut self.recording {
+            if r.keys.is_empty() {
+                return WOULD_BLOCK;
+            }
+            let n = buf.len().min(r.keys.len());
+            for (dst, src) in buf.iter_mut().zip(r.keys.drain(..n)) {
+                *dst = src;
+            }
+            return n as i64;
+        }
         if self.interactive && !stdin_ready(0) {
             return WOULD_BLOCK;
         }
@@ -248,6 +293,9 @@ impl Host for LocalHost {
     }
 
     fn is_tty(&mut self, fd: i32) -> bool {
+        if self.recording.is_some() {
+            return (0..=2).contains(&fd);
+        }
         match fd {
             0 => std::io::stdin().is_terminal(),
             1 => std::io::stdout().is_terminal(),
@@ -257,6 +305,9 @@ impl Host for LocalHost {
     }
 
     fn window_size(&mut self) -> (u16, u16) {
+        if self.recording.is_some() {
+            return (24, 80);
+        }
         terminal_size().unwrap_or((24, 80))
     }
 
@@ -467,14 +518,134 @@ fn enable_jit(process: &mut Process) {
 #[cfg(not(feature = "jit"))]
 fn enable_jit(_: &mut Process) {}
 
+/// Loads PROGRAM (from the image when it is there, else from this
+/// machine) with this machine's environment.
+fn start_program(
+    program: &OsStr,
+    image: Option<&OsStr>,
+    cwd: &[u8],
+    guest_args: &[OsString],
+    env: &[OsString],
+    seed: [u8; 16],
+) -> Result<Process, ExitCode> {
+    let fs = match image {
+        None => Fs::new(),
+        Some(path) => match std::fs::read(path).map(|tar| Fs::from_tar(&tar)) {
+            Ok(Ok(fs)) => fs,
+            Ok(Err(e)) => {
+                eprintln!("opencpu: {}: {e}", path.to_string_lossy());
+                return Err(ExitCode::from(2));
+            }
+            Err(e) => {
+                eprintln!("opencpu: {}: {e}", path.to_string_lossy());
+                return Err(ExitCode::from(2));
+            }
+        },
+    };
+    let cwd = match fs.lookup(ROOT, cwd, true) {
+        Ok(ino) if fs.node(ino).is_dir() => ino,
+        _ => {
+            eprintln!("opencpu: --cwd: no such directory in the guest");
+            return Err(ExitCode::from(2));
+        }
+    };
+    let in_image = image
+        .is_some()
+        .then(|| {
+            fs.read_file(program.as_encoded_bytes())
+                .ok()
+                .map(<[u8]>::to_vec)
+        })
+        .flatten();
+    let elf = match in_image.map_or_else(|| std::fs::read(program), Ok) {
+        Ok(elf) => elf,
+        Err(e) => {
+            eprintln!("opencpu: {}: {e}", program.to_string_lossy());
+            return Err(ExitCode::from(127));
+        }
+    };
+    let argv_owned: Vec<Vec<u8>> = std::iter::once(program)
+        .chain(guest_args.iter().map(OsString::as_os_str))
+        .map(|a| a.as_encoded_bytes().to_vec())
+        .collect();
+    let argv: Vec<&[u8]> = argv_owned.iter().map(Vec::as_slice).collect();
+    let envp: Vec<&[u8]> = env.iter().map(|e| e.as_encoded_bytes()).collect();
+    Process::load_with_fs(fs, cwd, &elf, &argv, &envp, seed).map_err(|e| {
+        eprintln!("opencpu: {}: {e}", program.to_string_lossy());
+        ExitCode::from(126)
+    })
+}
+
+/// `opencpu snapshot`: runs until the program waits for the keyboard with
+/// every typed key read, then saves the system and what its terminal
+/// showed.
+fn record(process: &mut Process, host: &mut LocalHost, output: &Path) -> ExitCode {
+    let started = Instant::now();
+    loop {
+        match process.step(host, 100_000) {
+            Err(e) => {
+                eprintln!("opencpu: internal error: {e}");
+                return ExitCode::from(70);
+            }
+            Ok(StepStatus::Exited(exit)) => {
+                eprintln!("opencpu snapshot: the program {exit} before waiting for input");
+                return ExitCode::from(1);
+            }
+            Ok(StepStatus::Running) => {}
+            Ok(StepStatus::Blocked) => {
+                let r = host.recording.as_mut().expect("recording");
+                if r.keys.is_empty() && process.waiting_for_input() {
+                    match r.lines.pop_front() {
+                        Some(line) => {
+                            r.keys.extend(line);
+                            continue;
+                        }
+                        None => break,
+                    }
+                }
+                // A timer or the network: look again soon.
+                #[cfg(unix)]
+                let net = host.net.fds();
+                #[cfg(not(unix))]
+                let net: Vec<(i32, bool)> = Vec::new();
+                wait_input(false, &net, 10);
+            }
+        }
+    }
+    let screen = host
+        .recording
+        .as_ref()
+        .map_or(&[][..], |r| &r.screen)
+        .to_vec();
+    let bytes = match process.snapshot(host, &screen) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("opencpu snapshot: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(e) = std::fs::write(output, &bytes) {
+        eprintln!("opencpu snapshot: {}: {e}", output.display());
+        return ExitCode::from(1);
+    }
+    eprintln!(
+        "\r\nopencpu: saved {} ({:.1} MB) after {:.1} s",
+        output.display(),
+        bytes.len() as f64 / 1e6,
+        started.elapsed().as_secs_f64()
+    );
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let mut strace = false;
     let mut stats = false;
     let mut use_jit = cfg!(feature = "jit");
     let mut jit_threshold = None;
-    match args.next().as_deref().and_then(|a| a.to_str()) {
-        Some("run") => {}
+    let recording = match args.next().as_deref().and_then(|a| a.to_str()) {
+        Some("run") => false,
+        Some("snapshot") => true,
         Some("-h" | "--help") => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -487,9 +658,13 @@ fn main() -> ExitCode {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
-    }
+    };
 
     let mut program = None;
+    let mut output = None;
+    let mut from_snapshot = None;
+    let mut keys = Vec::new();
+    let mut env_vars: Vec<OsString> = Vec::new();
     let mut image = None;
     let mut cwd = b"/".to_vec();
     let mut guest_args = Vec::new();
@@ -522,6 +697,34 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
+            Some("-e" | "--env") => match args.next() {
+                Some(v) if v.as_encoded_bytes().contains(&b'=') => env_vars.push(v),
+                _ => {
+                    eprintln!("opencpu: {} needs KEY=VALUE", arg.to_string_lossy());
+                    return ExitCode::from(2);
+                }
+            },
+            Some("-o" | "--output" | "--snapshot" | "--type") => {
+                let Some(value) = args.next() else {
+                    eprintln!("opencpu: {} needs a value", arg.to_string_lossy());
+                    return ExitCode::from(2);
+                };
+                match arg.to_str() {
+                    Some("--snapshot") => from_snapshot = Some(value),
+                    Some("--type") => {
+                        keys = value
+                            .as_encoded_bytes()
+                            .iter()
+                            .map(|&b| if b == b'\n' { b'\r' } else { b })
+                            .collect();
+                        // `\n` written out, as a shell would pass it.
+                        keys = String::from_utf8_lossy(&keys)
+                            .replace("\\n", "\r")
+                            .into_bytes();
+                    }
+                    _ => output = Some(value),
+                }
+            }
             Some("--image") | Some("--cwd") => {
                 let Some(value) = args.next() else {
                     eprintln!("opencpu: {} needs a value", arg.to_string_lossy());
@@ -536,85 +739,107 @@ fn main() -> ExitCode {
             _ => program = Some(arg),
         }
     }
-    let Some(program) = program else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
+    let mut host = LocalHost {
+        strace,
+        raw: false,
+        interactive: !recording && std::io::stdin().is_terminal(),
+        start: Instant::now(),
+        random: RandomState::new(),
+        random_counter: 0,
+        net: HostNet::new(),
+        recording: recording.then(|| Recording {
+            keys: Default::default(),
+            lines: keys
+                .split_inclusive(|&b| b == b'\r')
+                .map(<[u8]>::to_vec)
+                .collect(),
+            screen: Vec::new(),
+        }),
     };
 
-    let fs = match &image {
-        None => Fs::new(),
-        Some(path) => match std::fs::read(path).map(|tar| Fs::from_tar(&tar)) {
-            Ok(Ok(fs)) => fs,
-            Ok(Err(e)) => {
-                eprintln!("opencpu: {}: {e}", path.to_string_lossy());
-                return ExitCode::from(2);
+    let (mut process, name) = if let Some(path) = &from_snapshot {
+        if recording || program.is_some() {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+        let started = Instant::now();
+        let restored = std::fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|data| Process::restore(&data, &mut host).map_err(|e| e.to_string()));
+        match restored {
+            Ok((process, screen)) => {
+                if stats {
+                    eprintln!(
+                        "opencpu: restored in {:.1} ms",
+                        started.elapsed().as_secs_f64() * 1e3
+                    );
+                }
+                // What the terminal showed when the snapshot was taken.
+                host.write(1, &screen);
+                (process, path.to_string_lossy().into_owned())
             }
             Err(e) => {
                 eprintln!("opencpu: {}: {e}", path.to_string_lossy());
                 return ExitCode::from(2);
             }
-        },
-    };
-    let cwd = match fs.lookup(ROOT, &cwd, true) {
-        Ok(ino) if fs.node(ino).is_dir() => ino,
-        _ => {
-            eprintln!("opencpu: --cwd: no such directory in the guest");
+        }
+    } else {
+        let Some(program) = program else {
+            eprintln!("{USAGE}");
             return ExitCode::from(2);
+        };
+        let mut seed = [0u8; 16];
+        host.random(&mut seed);
+        // A snapshot leaves this machine: none of its environment goes in.
+        let mut env: Vec<OsString> = if recording {
+            [
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "HOME=/root",
+                "TERM=xterm-256color",
+                "LANG=C.UTF-8",
+            ]
+            .map(OsString::from)
+            .to_vec()
+        } else {
+            std::env::vars_os()
+                .map(|(k, v)| {
+                    let mut kv = k;
+                    kv.push("=");
+                    kv.push(v);
+                    kv
+                })
+                .collect()
+        };
+        for var in env_vars {
+            let key = var
+                .as_encoded_bytes()
+                .split(|&b| b == b'=')
+                .next()
+                .map(<[u8]>::to_vec);
+            env.retain(|e| {
+                e.as_encoded_bytes()
+                    .split(|&b| b == b'=')
+                    .next()
+                    .map(<[u8]>::to_vec)
+                    != key
+            });
+            env.push(var);
+        }
+        match start_program(&program, image.as_deref(), &cwd, &guest_args, &env, seed) {
+            Ok(process) => (process, program.to_string_lossy().into_owned()),
+            Err(code) => return code,
         }
     };
-
-    // The program comes from the image when it is there, else from this
-    // machine.
-    let in_image = image
-        .is_some()
-        .then(|| {
-            fs.read_file(program.as_encoded_bytes())
-                .ok()
-                .map(<[u8]>::to_vec)
-        })
-        .flatten();
-    let elf = match in_image.map_or_else(|| std::fs::read(&program), Ok) {
-        Ok(elf) => elf,
-        Err(e) => {
-            eprintln!("opencpu: {}: {e}", program.to_string_lossy());
-            return ExitCode::from(127);
+    if recording {
+        let Some(output) = output else {
+            eprintln!("opencpu snapshot: -o FILE is required");
+            return ExitCode::from(2);
+        };
+        if use_jit {
+            enable_jit(&mut process);
         }
-    };
-
-    let argv_owned: Vec<Vec<u8>> = std::iter::once(&program)
-        .chain(&guest_args)
-        .map(|a| a.as_encoded_bytes().to_vec())
-        .collect();
-    let envp_owned: Vec<Vec<u8>> = std::env::vars_os()
-        .map(|(k, v)| {
-            let mut kv = k.as_encoded_bytes().to_vec();
-            kv.push(b'=');
-            kv.extend_from_slice(v.as_encoded_bytes());
-            kv
-        })
-        .collect();
-    let argv: Vec<&[u8]> = argv_owned.iter().map(Vec::as_slice).collect();
-    let envp: Vec<&[u8]> = envp_owned.iter().map(Vec::as_slice).collect();
-
-    let mut host = LocalHost {
-        strace,
-        raw: false,
-        interactive: std::io::stdin().is_terminal(),
-        start: Instant::now(),
-        random: RandomState::new(),
-        random_counter: 0,
-        net: HostNet::new(),
-    };
-    let mut seed = [0u8; 16];
-    host.random(&mut seed);
-
-    let mut process = match Process::load_with_fs(fs, cwd, &elf, &argv, &envp, seed) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("opencpu: {}: {e}", program.to_string_lossy());
-            return ExitCode::from(126);
-        }
-    };
+        return record(&mut process, &mut host, Path::new(&output));
+    }
     let mut published = match Publisher::bind(&publish) {
         Ok(p) => p,
         Err(e) => {
@@ -633,6 +858,10 @@ fn main() -> ExitCode {
     #[cfg(unix)]
     {
         host.raw = raw_terminal.is_some();
+    }
+    if from_snapshot.is_some() && host.interactive {
+        // The snapshot's terminal was 80x24; this one may differ.
+        process.window_resized();
     }
     let started = Instant::now();
     let result = run(&mut process, &mut host, &mut published);
@@ -654,7 +883,7 @@ fn main() -> ExitCode {
     match result {
         Ok(exit) => {
             if let Exit::Signal { .. } = exit {
-                eprintln!("opencpu: {}: {exit}", program.to_string_lossy());
+                eprintln!("opencpu: {name}: {exit}");
             }
             ExitCode::from(exit.status() as u8)
         }

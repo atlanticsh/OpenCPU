@@ -16,6 +16,7 @@
     "check": "prettier --check .",
     "wasm": "cargo build --release -p opencpu-wasm --target wasm32-unknown-unknown && wasm-bindgen --target web --out-dir opencpu ../../target/wasm32-unknown-unknown/release/opencpu_wasm.wasm && cp ../../crates/opencpu-user/tests/programs/hello.elf ../../crates/opencpu-user/tests/programs/interact.elf public/",
     "image": "sh scripts/image.sh",
+    "snapshot:python": "sh scripts/python-snapshot.sh",
     "image:missing": "test -f public/busybox.tar || sh scripts/image.sh",
     "deploy": "bun run wasm && bun run image:missing && OPENCPU_BASE=/opencpu/playground/ vite build && cf deploy dist"
   },

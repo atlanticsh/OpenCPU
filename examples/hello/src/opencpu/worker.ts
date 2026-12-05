@@ -173,21 +173,23 @@ async function run(message: Extract<ToWorker, { type: 'run' }>) {
     post({ type: 'output', fd, bytes }, [bytes.buffer])
   const { source } = message
   const guest =
-    source.kind === 'elf'
-      ? new GuestProcess(
-          new Uint8Array(source.elf),
-          message.argv,
-          message.envp,
-          onOutput,
-        )
-      : GuestProcess.fromImage(
-          new Uint8Array(source.image),
-          source.path,
-          source.cwd,
-          message.argv,
-          message.envp,
-          onOutput,
-        )
+    source.kind === 'snapshot'
+      ? GuestProcess.fromSnapshot(new Uint8Array(source.snapshot), onOutput)
+      : source.kind === 'elf'
+        ? new GuestProcess(
+            new Uint8Array(source.elf),
+            message.argv,
+            message.envp,
+            onOutput,
+          )
+        : GuestProcess.fromImage(
+            new Uint8Array(source.image),
+            source.path,
+            source.cwd,
+            message.argv,
+            message.envp,
+            onOutput,
+          )
   guest.set_window_size(message.rows, message.cols)
   if (message.jit) guest.enable_jit()
   if (message.network) {

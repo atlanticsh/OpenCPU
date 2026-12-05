@@ -308,6 +308,9 @@ pub struct Process {
     jit: Option<Jit>,
     /// `sched_yield`: end the running thread's slice.
     pub(crate) yield_now: bool,
+    /// Added to the host's monotonic clocks: a restored snapshot's time
+    /// continues from where it was saved.
+    clock_shift: i128,
 }
 
 impl Process {
@@ -381,6 +384,7 @@ impl Process {
             last_block: Link::NONE,
             jit: None,
             yield_now: false,
+            clock_shift: 0,
         })
     }
 
@@ -399,6 +403,21 @@ impl Process {
     /// if the first process exits or everything waits for input. Lets a
     /// caller (a browser event loop) interleave other work.
     pub fn step(
+        &mut self,
+        host: &mut dyn Host,
+        max_blocks: u64,
+    ) -> Result<StepStatus, InterpError> {
+        if self.clock_shift != 0 {
+            let mut shifted = crate::snapshot::Shifted {
+                host,
+                shift: self.clock_shift,
+            };
+            return self.step_inner(&mut shifted, max_blocks);
+        }
+        self.step_inner(host, max_blocks)
+    }
+
+    fn step_inner(
         &mut self,
         host: &mut dyn Host,
         max_blocks: u64,
@@ -445,6 +464,12 @@ impl Process {
         }
     }
 
+    /// Whether a thread waits for input from the host (the keyboard): a
+    /// program at its prompt, after [`StepStatus::Blocked`].
+    pub fn waiting_for_input(&self) -> bool {
+        self.count_threads(|s| *s == State::Blocked(BlockReason::HostInput)) > 0
+    }
+
     /// The earliest time a sleeping thread wakes up (`nanosleep`, a `poll`
     /// or `futex` timeout), in nanoseconds of the host's monotonic clock
     /// ([`Host::clock`] 1). A host that got [`StepStatus::Blocked`] waits
@@ -461,7 +486,8 @@ impl Process {
         let timers = std::iter::once(&self.timers)
             .chain(self.procs.values().map(|s| &s.timers))
             .filter_map(Timers::next);
-        threads.chain(timers).min()
+        // Deadlines are in the guest's time; the host waits in its own.
+        threads.chain(timers).min().map(|t| t - self.clock_shift)
     }
 
     /// Sends the signals of the timers that have expired, in every process.
@@ -2018,4 +2044,474 @@ fn build_stack(
             .expect("stack is mapped");
     }
     sp
+}
+
+// ---- Snapshots ------------------------------------------------------------
+
+use crate::fd::{Descriptions, load_descriptions};
+use crate::snapshot::{Reader, Result as SnapResult, SnapshotError, Writer, host_monotonic};
+
+fn save_regs(w: &mut Writer, regs: &RegFile) {
+    for i in 0..REGS.len() {
+        let v = regs.get(opencpu_ir::RegId(i as u16));
+        w.buf.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn load_regs(r: &mut Reader) -> SnapResult<RegFile> {
+    let mut regs = RegFile::new(&REGS);
+    for i in 0..REGS.len() {
+        let v = u128::from_le_bytes(r.array::<16>()?);
+        regs.set(opencpu_ir::RegId(i as u16), v);
+    }
+    Ok(regs)
+}
+
+fn save_state(w: &mut Writer, state: State) {
+    match state {
+        State::Running => w.u8(0),
+        State::Blocked(BlockReason::HostInput) => w.u8(1),
+        State::Blocked(BlockReason::Retry) => w.u8(2),
+        State::Vfork(child) => {
+            w.u8(3);
+            w.u32(child);
+        }
+        State::Exited => w.u8(4),
+    }
+}
+
+fn load_state(r: &mut Reader) -> SnapResult<State> {
+    Ok(match r.u8()? {
+        0 => State::Running,
+        1 => State::Blocked(BlockReason::HostInput),
+        2 => State::Blocked(BlockReason::Retry),
+        3 => State::Vfork(r.u32()?),
+        4 => State::Exited,
+        _ => return Err(SnapshotError::Format("bad thread state".into())),
+    })
+}
+
+fn save_exit(w: &mut Writer, exit: Option<Exit>) {
+    match exit {
+        None => w.u8(0),
+        Some(Exit::Code(c)) => {
+            w.u8(1);
+            w.u32(c as u32);
+        }
+        Some(Exit::Signal { signal, pc }) => {
+            w.u8(2);
+            w.u8(signal.number() as u8);
+            w.u64(pc);
+        }
+    }
+}
+
+fn load_exit(r: &mut Reader) -> SnapResult<Option<Exit>> {
+    Ok(match r.u8()? {
+        0 => None,
+        1 => Some(Exit::Code(r.u32()? as i32)),
+        2 => Some(Exit::Signal {
+            signal: Signal::from_number(r.u8()?),
+            pc: r.u64()?,
+        }),
+        _ => return Err(SnapshotError::Format("bad exit".into())),
+    })
+}
+
+/// A thread's own state, running or not.
+struct ThreadState {
+    regs: RegFile,
+    pc: u64,
+    tid: Pid,
+    sig: Signals,
+    state: State,
+    sleep_until: Option<i128>,
+    suspend_mask: Option<u64>,
+    write_progress: usize,
+    clear_tid: u64,
+    futex: Option<FutexWait>,
+    wake_hint: Option<i128>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_thread(
+    w: &mut Writer,
+    regs: &RegFile,
+    pc: u64,
+    tid: Pid,
+    sig: &Signals,
+    state: State,
+    sleep_until: Option<i128>,
+    suspend_mask: Option<u64>,
+    write_progress: usize,
+    clear_tid: u64,
+    futex: Option<FutexWait>,
+    wake_hint: Option<i128>,
+) {
+    save_regs(w, regs);
+    w.u64(pc);
+    w.u32(tid);
+    sig.save(w);
+    save_state(w, state);
+    w.opt_i128(sleep_until);
+    w.bool(suspend_mask.is_some());
+    w.u64(suspend_mask.unwrap_or(0));
+    w.usize(write_progress);
+    w.u64(clear_tid);
+    w.bool(futex.is_some());
+    if let Some(f) = futex {
+        w.u64(f.addr);
+        w.u32(f.bitset);
+        w.bool(f.woken);
+        w.u64(f.seq);
+    }
+    w.opt_i128(wake_hint);
+}
+
+fn load_thread(r: &mut Reader) -> SnapResult<ThreadState> {
+    Ok(ThreadState {
+        regs: load_regs(r)?,
+        pc: r.u64()?,
+        tid: r.u32()?,
+        sig: Signals::load(r)?,
+        state: load_state(r)?,
+        sleep_until: r.opt_i128()?,
+        suspend_mask: {
+            let some = r.bool()?;
+            let mask = r.u64()?;
+            some.then_some(mask)
+        },
+        write_progress: r.usize()?,
+        clear_tid: r.u64()?,
+        futex: if r.bool()? {
+            Some(FutexWait {
+                addr: r.u64()?,
+                bitset: r.u32()?,
+                woken: r.bool()?,
+                seq: r.u64()?,
+            })
+        } else {
+            None
+        },
+        wake_hint: r.opt_i128()?,
+    })
+}
+
+/// A process's own state, running or not.
+struct ProcessState {
+    mem: GuestMemory,
+    brk_start: u64,
+    brk: u64,
+    fds: FdTable,
+    cwd: Ino,
+    umask: u32,
+    pid: Pid,
+    exe: Vec<u8>,
+    ppid: Pid,
+    pgid: Pid,
+    sid: Pid,
+    zombie: Option<Exit>,
+    timers: Timers,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_process(
+    w: &mut Writer,
+    descriptions: &Descriptions,
+    mem: &GuestMemory,
+    brk_start: u64,
+    brk: u64,
+    fds: &FdTable,
+    cwd: Ino,
+    umask: u32,
+    pid: Pid,
+    exe: &[u8],
+    ppid: Pid,
+    pgid: Pid,
+    sid: Pid,
+    zombie: Option<Exit>,
+    timers: &Timers,
+) -> SnapResult<()> {
+    mem.save(w)?;
+    w.u64(brk_start);
+    w.u64(brk);
+    fds.save(w, descriptions);
+    w.usize(cwd);
+    w.u32(umask);
+    w.u32(pid);
+    w.bytes(exe);
+    w.u32(ppid);
+    w.u32(pgid);
+    w.u32(sid);
+    save_exit(w, zombie);
+    timers.save(w);
+    Ok(())
+}
+
+fn load_process(r: &mut Reader, descriptions: &[crate::fd::Shared]) -> SnapResult<ProcessState> {
+    Ok(ProcessState {
+        mem: GuestMemory::load(r)?,
+        brk_start: r.u64()?,
+        brk: r.u64()?,
+        fds: FdTable::load(r, descriptions)?,
+        cwd: r.usize()?,
+        umask: r.u32()?,
+        pid: r.u32()?,
+        exe: r.bytes()?,
+        ppid: r.u32()?,
+        pgid: r.u32()?,
+        sid: r.u32()?,
+        zombie: load_exit(r)?,
+        timers: Timers::load(r)?,
+    })
+}
+
+impl Process {
+    /// Saves the whole system (every process and thread, the file system,
+    /// the terminal) as bytes that [`restore`](Self::restore) turns back
+    /// into a system, here or on another host. Call it between
+    /// [`step`](Self::step)s; `note` is kept with it for the host (what
+    /// its terminal showed, say). Fails if a socket is open.
+    pub fn snapshot(&self, host: &mut dyn Host, note: &[u8]) -> Result<Vec<u8>, SnapshotError> {
+        if self.system_exit.is_some() {
+            return Err(SnapshotError::Unsupported("a system that has exited"));
+        }
+        if !self.names.is_idle() {
+            return Err(SnapshotError::Unsupported("an open socket"));
+        }
+        let mut w = Writer::new();
+        w.bytes(note);
+        w.i128(host_monotonic(host) + self.clock_shift);
+        self.fs.save(&mut w)?;
+        self.tty.save(&mut w);
+        w.u32(self.tty_pgrp);
+        w.u32(self.next_pid);
+        w.u32(self.init);
+        w.u64(self.blocks_executed);
+        w.u64(self.instructions_executed);
+        w.u64(self.syscalls_executed);
+        w.u64(self.futex_seq);
+
+        let descriptions = Descriptions::collect(
+            std::iter::once(&self.fds).chain(self.procs.values().map(|s| &s.fds)),
+        );
+        descriptions.save(&mut w)?;
+        let mut locks: Vec<(Ino, u32, bool)> = Vec::new();
+        for (&ino, holders) in &self.flocks {
+            for (d, exclusive) in holders {
+                if let Some(i) = d.upgrade().and_then(|d| descriptions.index_of(&d)) {
+                    locks.push((ino, i, *exclusive));
+                }
+            }
+        }
+        locks.sort_unstable();
+        w.usize(locks.len());
+        for (ino, d, exclusive) in locks {
+            w.usize(ino);
+            w.u32(d);
+            w.bool(exclusive);
+        }
+
+        // The running thread and its process, then the others.
+        save_thread(
+            &mut w,
+            &self.regs,
+            self.pc,
+            self.tid,
+            &self.sig,
+            self.state,
+            self.sleep_until,
+            self.suspend_mask,
+            self.write_progress,
+            self.clear_tid,
+            self.futex,
+            self.wake_hint,
+        );
+        save_process(
+            &mut w,
+            &descriptions,
+            &self.mem,
+            self.brk_start,
+            self.brk,
+            &self.fds,
+            self.cwd,
+            self.umask,
+            self.pid,
+            &self.exe,
+            self.ppid,
+            self.pgid,
+            self.sid,
+            self.zombie,
+            &self.timers,
+        )?;
+        w.usize(self.threads.len());
+        for t in self.threads.values() {
+            w.u32(t.pid);
+            save_thread(
+                &mut w,
+                &t.regs,
+                t.pc,
+                t.tid,
+                &t.sig,
+                t.state,
+                t.sleep_until,
+                t.suspend_mask,
+                t.write_progress,
+                t.clear_tid,
+                t.futex,
+                t.wake_hint,
+            );
+        }
+        w.usize(self.procs.len());
+        for s in self.procs.values() {
+            save_process(
+                &mut w,
+                &descriptions,
+                &s.mem,
+                s.brk_start,
+                s.brk,
+                &s.fds,
+                s.cwd,
+                s.umask,
+                s.pid,
+                &s.exe,
+                s.ppid,
+                s.pgid,
+                s.sid,
+                s.zombie,
+                &s.timers,
+            )?;
+        }
+        Ok(w.buf)
+    }
+
+    /// Restores a system saved by [`snapshot`](Self::snapshot), with the
+    /// note saved with it. Its monotonic clocks continue from the time it
+    /// was saved. The JIT is off until [`set_jit`](Self::set_jit).
+    pub fn restore(data: &[u8], host: &mut dyn Host) -> Result<(Process, Vec<u8>), SnapshotError> {
+        let r = &mut Reader::new(data)?;
+        let note = r.bytes()?;
+        let saved_now = r.i128()?;
+        let fs = Fs::load(r)?;
+        let tty = Tty::load(r)?;
+        let tty_pgrp = r.u32()?;
+        let next_pid = r.u32()?;
+        let init = r.u32()?;
+        let blocks_executed = r.u64()?;
+        let instructions_executed = r.u64()?;
+        let syscalls_executed = r.u64()?;
+        let futex_seq = r.u64()?;
+
+        let descriptions = load_descriptions(r)?;
+        let mut flocks = Flocks::default();
+        for _ in 0..r.len()? {
+            let ino = r.usize()?;
+            let d = descriptions
+                .get(r.u32()? as usize)
+                .ok_or_else(|| SnapshotError::Format("bad lock".into()))?;
+            let exclusive = r.bool()?;
+            flocks
+                .entry(ino)
+                .or_default()
+                .push((Rc::downgrade(d), exclusive));
+        }
+
+        let t = load_thread(r)?;
+        let p = load_process(r, &descriptions)?;
+        let mut threads = BTreeMap::new();
+        for _ in 0..r.len()? {
+            let pid = r.u32()?;
+            let s = load_thread(r)?;
+            threads.insert(
+                s.tid,
+                Thread {
+                    regs: s.regs,
+                    pc: s.pc,
+                    tid: s.tid,
+                    pid,
+                    sig: s.sig,
+                    state: s.state,
+                    sleep_until: s.sleep_until,
+                    suspend_mask: s.suspend_mask,
+                    write_progress: s.write_progress,
+                    clear_tid: s.clear_tid,
+                    futex: s.futex,
+                    wake_hint: s.wake_hint,
+                },
+            );
+        }
+        let mut procs = BTreeMap::new();
+        for _ in 0..r.len()? {
+            let s = load_process(r, &descriptions)?;
+            procs.insert(
+                s.pid,
+                Shared {
+                    mem: s.mem,
+                    brk_start: s.brk_start,
+                    brk: s.brk,
+                    fds: s.fds,
+                    cwd: s.cwd,
+                    umask: s.umask,
+                    cache: Translations::default(),
+                    pid: s.pid,
+                    exe: s.exe,
+                    ppid: s.ppid,
+                    pgid: s.pgid,
+                    sid: s.sid,
+                    zombie: s.zombie,
+                    timers: s.timers,
+                },
+            );
+        }
+        if !r.at_end() {
+            return Err(SnapshotError::Format("trailing bytes".into()));
+        }
+        let process = Process {
+            regs: t.regs,
+            pc: t.pc,
+            tid: t.tid,
+            sig: t.sig,
+            state: t.state,
+            sleep_until: t.sleep_until,
+            suspend_mask: t.suspend_mask,
+            write_progress: t.write_progress,
+            clear_tid: t.clear_tid,
+            futex: t.futex,
+            wake_hint: t.wake_hint,
+            mem: p.mem,
+            brk_start: p.brk_start,
+            brk: p.brk,
+            fds: p.fds,
+            cwd: p.cwd,
+            umask: p.umask,
+            cache: Translations::default(),
+            pid: p.pid,
+            exe: p.exe,
+            ppid: p.ppid,
+            pgid: p.pgid,
+            sid: p.sid,
+            zombie: p.zombie,
+            timers: p.timers,
+            tty,
+            tty_pgrp,
+            fs,
+            flocks,
+            names: Default::default(),
+            threads,
+            procs,
+            next_pid,
+            init,
+            system_exit: None,
+            interp: Interpreter::new(),
+            blocks_executed,
+            instructions_executed,
+            syscalls_executed,
+            futex_seq,
+            last_block: Link::NONE,
+            jit: None,
+            yield_now: false,
+            clock_shift: saved_now - host_monotonic(host),
+        };
+        Ok((process, note))
+    }
 }

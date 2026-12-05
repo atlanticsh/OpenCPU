@@ -296,3 +296,72 @@ pub(crate) fn timer_delete(p: &mut Process, id: u64) -> i64 {
         EINVAL
     }
 }
+
+// ---- Snapshots ----------------------------------------------------------
+
+use crate::snapshot::{Reader, Result as SnapResult, SnapshotError, Writer};
+
+fn save_countdown(w: &mut Writer, c: &Countdown) {
+    w.opt_i128(c.next);
+    w.i128(c.interval);
+}
+
+fn load_countdown(r: &mut Reader) -> SnapResult<Countdown> {
+    Ok(Countdown {
+        next: r.opt_i128()?,
+        interval: r.i128()?,
+    })
+}
+
+impl Timers {
+    pub(crate) fn save(&self, w: &mut Writer) {
+        save_countdown(w, &self.real);
+        w.usize(self.posix.len());
+        for (&id, t) in &self.posix {
+            w.u32(id as u32);
+            w.u32(t.clock as u32);
+            save_countdown(w, &t.countdown);
+            match t.notify {
+                Notify::None => w.u8(0),
+                Notify::Process(sig) => {
+                    w.u8(1);
+                    w.u8(sig);
+                }
+                Notify::Thread(sig, tid) => {
+                    w.u8(2);
+                    w.u8(sig);
+                    w.u32(tid);
+                }
+            }
+            w.u32(t.overrun);
+            w.u64(t.value);
+        }
+    }
+
+    pub(crate) fn load(r: &mut Reader) -> SnapResult<Timers> {
+        let real = load_countdown(r)?;
+        let mut posix = BTreeMap::new();
+        for _ in 0..r.len()? {
+            let id = r.u32()? as i32;
+            let clock = r.u32()? as i32;
+            let countdown = load_countdown(r)?;
+            let notify = match r.u8()? {
+                0 => Notify::None,
+                1 => Notify::Process(r.u8()?),
+                2 => Notify::Thread(r.u8()?, r.u32()?),
+                _ => return Err(SnapshotError::Format("bad timer".into())),
+            };
+            posix.insert(
+                id,
+                PosixTimer {
+                    clock,
+                    countdown,
+                    notify,
+                    overrun: r.u32()?,
+                    value: r.u64()?,
+                },
+            );
+        }
+        Ok(Timers { real, posix })
+    }
+}

@@ -991,3 +991,79 @@ pub(crate) fn rt_sigtimedwait(
     done(p);
     Ok(EAGAIN)
 }
+
+// ---- Snapshots ----------------------------------------------------------
+
+use crate::snapshot::{Reader, Result as SnapResult, Writer};
+
+/// A watch read from a snapshot, waiting for the descriptions to exist.
+pub(crate) struct PendingWatch {
+    pub epoll: Rc<RefCell<Epoll>>,
+    pub fd: i32,
+    pub description: u32,
+    events: u32,
+    data: u64,
+    last_mask: u32,
+    last_generation: u64,
+}
+
+impl PendingWatch {
+    pub fn attach(self, description: &Rc<RefCell<Description>>) {
+        self.epoll.borrow_mut().entries.insert(
+            self.fd,
+            Interest {
+                description: Rc::downgrade(description),
+                events: self.events,
+                data: self.data,
+                last_mask: self.last_mask,
+                last_generation: self.last_generation,
+            },
+        );
+    }
+}
+
+impl Epoll {
+    /// Writes the watches whose descriptions are still open, each by its
+    /// number in the snapshot's list (`index`).
+    pub(crate) fn save(
+        &self,
+        w: &mut Writer,
+        index: &dyn Fn(&Rc<RefCell<Description>>) -> Option<u32>,
+    ) {
+        let live: Vec<(i32, &Interest, u32)> = self
+            .entries
+            .iter()
+            .filter_map(|(&fd, i)| Some((fd, i, index(&i.description.upgrade()?)?)))
+            .collect();
+        w.usize(live.len());
+        for (fd, i, d) in live {
+            w.u32(fd as u32);
+            w.u32(d);
+            w.u32(i.events);
+            w.u64(i.data);
+            w.u32(i.last_mask);
+            w.u64(i.last_generation);
+        }
+    }
+
+    /// An empty instance, and its watches to attach once the descriptions
+    /// exist.
+    pub(crate) fn load(
+        r: &mut Reader,
+        pending: &mut Vec<PendingWatch>,
+    ) -> SnapResult<Rc<RefCell<Epoll>>> {
+        let epoll = Rc::new(RefCell::new(Epoll::default()));
+        for _ in 0..r.len()? {
+            pending.push(PendingWatch {
+                epoll: Rc::clone(&epoll),
+                fd: r.u32()? as i32,
+                description: r.u32()?,
+                events: r.u32()?,
+                data: r.u64()?,
+                last_mask: r.u32()?,
+                last_generation: r.u64()?,
+            });
+        }
+        Ok(epoll)
+    }
+}

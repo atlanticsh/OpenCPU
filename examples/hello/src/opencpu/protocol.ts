@@ -9,6 +9,8 @@ export type { HttpRequest, HttpResponse }
 export type Source =
   | { kind: 'elf'; elf: ArrayBuffer }
   | { kind: 'image'; image: ArrayBuffer; path: string; cwd: string }
+  /** A whole system saved by `opencpu snapshot`, going on where it was. */
+  | { kind: 'snapshot'; snapshot: ArrayBuffer }
 
 export type ToWorker =
   | {

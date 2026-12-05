@@ -923,6 +923,137 @@ impl Memory for GuestMemory {
     }
 }
 
+// ---- Snapshots ----------------------------------------------------------
+
+use crate::snapshot::{Kind, Reader, Result as SnapResult, Writer};
+
+/// A page's contents: one byte for a page of zeros, else its bytes.
+fn save_page(w: &mut Writer, page: &Page) {
+    if page.iter().all(|&b| b == 0) {
+        w.u8(0);
+    } else {
+        w.u8(1);
+        w.buf.extend_from_slice(page);
+    }
+}
+
+fn load_page(r: &mut Reader) -> SnapResult<Page> {
+    Ok(if r.bool()? {
+        r.array::<PAGE>()?
+    } else {
+        [0; PAGE]
+    })
+}
+
+/// A file's contents, shared by every mapping and file that holds them.
+pub(crate) fn save_blob(w: &mut Writer, data: &Rc<Vec<u8>>) -> SnapResult<()> {
+    w.shared(Kind::Blob, data, |w, d| {
+        w.bytes(d);
+        Ok(())
+    })
+}
+
+pub(crate) fn load_blob(r: &mut Reader) -> SnapResult<Rc<Vec<u8>>> {
+    r.shared(Kind::Blob, |r| Ok(Rc::new(r.bytes()?)))
+}
+
+impl GuestMemory {
+    /// Writes the areas and the pages touched so far; pages shared with
+    /// other address spaces stay shared.
+    pub(crate) fn save(&self, w: &mut Writer) -> SnapResult<()> {
+        w.usize(self.areas.len());
+        for (&start, a) in &self.areas {
+            w.u64(start);
+            w.u64(a.end);
+            w.u8(a.prot.0);
+            w.bool(a.shared);
+            match &a.backing {
+                Backing::Anonymous => w.u8(0),
+                Backing::File { ino, data, offset } => {
+                    w.u8(1);
+                    w.usize(*ino);
+                    save_blob(w, data)?;
+                    w.u64(*offset);
+                }
+            }
+            w.bytes(&a.name);
+        }
+        let mut pages: Vec<(u64, u32)> = self.table.iter().map(|(&v, &s)| (v, s)).collect();
+        pages.sort_unstable();
+        w.usize(pages.len());
+        for (vpn, slot) in pages {
+            w.u64(vpn);
+            match self.frames[slot as usize].as_ref().expect("mapped page") {
+                Frame::Private(page) => {
+                    w.u8(0);
+                    w.shared(Kind::Page, page, |w, p| {
+                        save_page(w, p);
+                        Ok(())
+                    })?;
+                }
+                Frame::Shared(page) => {
+                    w.u8(1);
+                    w.shared(Kind::SharedPage, page, |w, p| {
+                        save_page(w, &p.borrow());
+                        Ok(())
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn load(r: &mut Reader) -> SnapResult<GuestMemory> {
+        let mut mem = GuestMemory::new();
+        for _ in 0..r.len()? {
+            let start = r.u64()?;
+            let end = r.u64()?;
+            let prot = Prot(r.u8()?);
+            let shared = r.bool()?;
+            let backing = match r.u8()? {
+                0 => Backing::Anonymous,
+                1 => Backing::File {
+                    ino: r.usize()?,
+                    data: load_blob(r)?,
+                    offset: r.u64()?,
+                },
+                _ => {
+                    return Err(crate::snapshot::SnapshotError::Format(
+                        "bad memory area".into(),
+                    ));
+                }
+            };
+            let name: Rc<[u8]> = Rc::from(r.bytes()?);
+            mem.areas.insert(
+                start,
+                Area {
+                    end,
+                    prot,
+                    shared,
+                    backing,
+                    name,
+                },
+            );
+        }
+        for _ in 0..r.len()? {
+            let vpn = r.u64()?;
+            let frame = match r.u8()? {
+                0 => Frame::Private(r.shared(Kind::Page, |r| Ok(Rc::new(load_page(r)?)))?),
+                1 => Frame::Shared(r.shared(Kind::SharedPage, |r| {
+                    Ok(Rc::new(RefCell::new(load_page(r)?)))
+                })?),
+                _ => {
+                    return Err(crate::snapshot::SnapshotError::Format("bad page".into()));
+                }
+            };
+            let slot = mem.frames.len() as u32;
+            mem.frames.push(Some(frame));
+            mem.table.insert(vpn, slot);
+        }
+        Ok(mem)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

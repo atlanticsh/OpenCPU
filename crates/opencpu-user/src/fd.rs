@@ -172,3 +172,233 @@ impl FdTable {
             .collect()
     }
 }
+
+// ---- Snapshots ----------------------------------------------------------
+
+use std::collections::HashMap;
+
+use crate::events::PendingWatch;
+use crate::snapshot::{Kind, Reader, Result as SnapResult, SnapshotError, Writer};
+
+/// The open file descriptions of every descriptor table, each once, in
+/// the order first met: a snapshot numbers them so that descriptors
+/// sharing one (`dup`, `fork`) still share it when restored.
+pub(crate) struct Descriptions {
+    pub list: Vec<Shared>,
+    index: HashMap<usize, u32>,
+}
+
+impl Descriptions {
+    pub fn collect<'a>(tables: impl Iterator<Item = &'a FdTable>) -> Descriptions {
+        let mut d = Descriptions {
+            list: Vec::new(),
+            index: HashMap::new(),
+        };
+        for table in tables {
+            for slot in table.slots.iter().flatten() {
+                let key = Rc::as_ptr(&slot.description) as usize;
+                if !d.index.contains_key(&key) {
+                    d.index.insert(key, d.list.len() as u32);
+                    d.list.push(Rc::clone(&slot.description));
+                }
+            }
+        }
+        d
+    }
+
+    pub fn index_of(&self, description: &Shared) -> Option<u32> {
+        self.index.get(&(Rc::as_ptr(description) as usize)).copied()
+    }
+
+    pub fn save(&self, w: &mut Writer) -> SnapResult<()> {
+        w.usize(self.list.len());
+        for description in &self.list {
+            let d = description.borrow();
+            w.u64(d.offset);
+            w.u32(d.flags);
+            w.usize(d.dir_pos);
+            self.save_target(w, &d.target)?;
+        }
+        Ok(())
+    }
+
+    fn save_target(&self, w: &mut Writer, target: &Target) -> SnapResult<()> {
+        match target {
+            Target::Host(fd) => {
+                w.u8(0);
+                w.u32(*fd as u32);
+            }
+            Target::Node(ino) => {
+                w.u8(1);
+                w.usize(*ino);
+            }
+            Target::Pipe(end) => {
+                w.u8(2);
+                w.bool(end.write);
+                w.shared(Kind::PipeBuffer, &end.buffer, |w, b| {
+                    let b = b.borrow();
+                    let (front, back) = b.data.as_slices();
+                    w.usize(front.len() + back.len());
+                    w.buf.extend_from_slice(front);
+                    w.buf.extend_from_slice(back);
+                    w.u64(b.generation);
+                    w.u64(b.consumed);
+                    Ok(())
+                })?;
+            }
+            Target::Socket(_) => return Err(SnapshotError::Unsupported("an open socket")),
+            Target::EventFd(e) => {
+                w.u8(3);
+                w.shared(Kind::EventFd, e, |w, e| {
+                    let e = e.borrow();
+                    w.u64(e.count);
+                    w.bool(e.semaphore);
+                    w.u64(e.generation);
+                    Ok(())
+                })?;
+            }
+            Target::TimerFd(t) => {
+                w.u8(4);
+                w.shared(Kind::TimerFd, t, |w, t| {
+                    let t = t.borrow();
+                    w.u32(t.clock as u32);
+                    w.opt_i128(t.next);
+                    w.i128(t.interval);
+                    w.u64(t.expired);
+                    w.u64(t.generation);
+                    Ok(())
+                })?;
+            }
+            Target::SignalFd(s) => {
+                w.u8(5);
+                w.shared(Kind::SignalFd, s, |w, s| {
+                    w.u64(s.borrow().mask);
+                    Ok(())
+                })?;
+            }
+            Target::Epoll(e) => {
+                w.u8(6);
+                w.shared(Kind::Epoll, e, |w, e| {
+                    e.borrow().save(w, &|d| self.index_of(d));
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The descriptions written by [`Descriptions::save`], with their `epoll`
+/// watches attached.
+pub(crate) fn load_descriptions(r: &mut Reader) -> SnapResult<Vec<Shared>> {
+    let mut pending = Vec::new();
+    let count = r.len()?;
+    let mut list = Vec::with_capacity(count);
+    for _ in 0..count {
+        let offset = r.u64()?;
+        let flags = r.u32()?;
+        let dir_pos = r.usize()?;
+        let target = load_target(r, &mut pending)?;
+        list.push(Rc::new(RefCell::new(Description {
+            target,
+            offset,
+            flags,
+            dir_pos,
+        })));
+    }
+    for watch in pending {
+        let Some(d) = list.get(watch.description as usize) else {
+            return Err(SnapshotError::Format(
+                "epoll watch of no description".into(),
+            ));
+        };
+        let d = Rc::clone(d);
+        watch.attach(&d);
+    }
+    Ok(list)
+}
+
+fn load_target(r: &mut Reader, pending: &mut Vec<PendingWatch>) -> SnapResult<Target> {
+    Ok(match r.u8()? {
+        0 => Target::Host(r.u32()? as i32),
+        1 => Target::Node(r.usize()?),
+        2 => {
+            let write = r.bool()?;
+            let buffer = r.shared(Kind::PipeBuffer, |r| {
+                let n = r.len()?;
+                let mut data = std::collections::VecDeque::with_capacity(n);
+                for _ in 0..n {
+                    data.push_back(r.u8()?);
+                }
+                Ok(Rc::new(RefCell::new(pipe::Buffer {
+                    data,
+                    readers: 0,
+                    writers: 0,
+                    generation: r.u64()?,
+                    consumed: r.u64()?,
+                })))
+            })?;
+            Target::Pipe(Rc::new(pipe::attach(&buffer, write)))
+        }
+        3 => Target::EventFd(r.shared(Kind::EventFd, |r| {
+            Ok(Rc::new(RefCell::new(EventFd {
+                count: r.u64()?,
+                semaphore: r.bool()?,
+                generation: r.u64()?,
+            })))
+        })?),
+        4 => Target::TimerFd(r.shared(Kind::TimerFd, |r| {
+            Ok(Rc::new(RefCell::new(TimerFd {
+                clock: r.u32()? as i32,
+                next: r.opt_i128()?,
+                interval: r.i128()?,
+                expired: r.u64()?,
+                generation: r.u64()?,
+            })))
+        })?),
+        5 => Target::SignalFd(r.shared(Kind::SignalFd, |r| {
+            Ok(Rc::new(RefCell::new(SignalFd { mask: r.u64()? })))
+        })?),
+        6 => Target::Epoll(r.shared(Kind::Epoll, |r| Epoll::load(r, pending))?),
+        _ => return Err(SnapshotError::Format("bad file description".into())),
+    })
+}
+
+impl FdTable {
+    pub(crate) fn save(&self, w: &mut Writer, descriptions: &Descriptions) {
+        w.usize(self.slots.len());
+        for slot in &self.slots {
+            match slot {
+                None => w.u8(0),
+                Some(s) => {
+                    w.u8(1);
+                    w.u32(
+                        descriptions
+                            .index_of(&s.description)
+                            .expect("collected from this table"),
+                    );
+                    w.bool(s.cloexec);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn load(r: &mut Reader, descriptions: &[Shared]) -> SnapResult<FdTable> {
+        let mut table = FdTable::default();
+        for _ in 0..r.len()? {
+            table.slots.push(match r.u8()? {
+                0 => None,
+                _ => {
+                    let d = descriptions
+                        .get(r.u32()? as usize)
+                        .ok_or_else(|| SnapshotError::Format("bad descriptor".into()))?;
+                    Some(Slot {
+                        description: Rc::clone(d),
+                        cloexec: r.bool()?,
+                    })
+                }
+            });
+        }
+        Ok(table)
+    }
+}

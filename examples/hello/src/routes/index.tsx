@@ -2,6 +2,7 @@ import { createFileRoute } from '@tanstack/react-router'
 import {
   Activity,
   ArrowUpRight,
+  Code,
   Keyboard,
   Maximize2,
   Minimize2,
@@ -56,6 +57,8 @@ type Program = {
   file: string
   /** For an image: the program to start in it, and where. */
   image?: { path: string; cwd: string; argv0: string }
+  /** A snapshot (`opencpu snapshot`) to go on from. */
+  snapshot?: boolean
   args: Array<string>
   title: string
 }
@@ -68,6 +71,16 @@ const PROGRAMS = {
     image: { path: '/bin/sh', cwd: '/home/guest', argv0: '-sh' },
     args: [],
     title: 'guest@opencpu: ~',
+  },
+  python: {
+    label: 'python',
+    icon: Code,
+    // Built by `bun run snapshot:python`: Python 3 from Alpine, saved at
+    // its prompt with json, ssl and sqlite3 imported.
+    file: 'python.snap',
+    snapshot: true,
+    args: [],
+    title: 'python3',
   },
   hello: {
     label: 'hello',
@@ -149,7 +162,11 @@ function Playground() {
           throw new Error(`${program.file}: ${response.status}`)
         }
         const bytes = await response.arrayBuffer()
-        if (program.image) {
+        if (program.snapshot) {
+          source = { kind: 'snapshot', snapshot: bytes }
+          argv = []
+          envp = []
+        } else if (program.image) {
           const { path, cwd, argv0 } = program.image
           source = { kind: 'image', image: bytes, path, cwd }
           argv = [argv0]

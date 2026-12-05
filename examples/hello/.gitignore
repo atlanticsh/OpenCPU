@@ -19,5 +19,8 @@ todos.json
 # Built by `bun run image` (contains GPL BusyBox)
 /public/*.tar
 
+# Built by `bun run snapshot:python` (contains Python and Alpine packages)
+/public/*.snap
+
 # cf build output
 /.cloudflare/

@@ -664,6 +664,47 @@ pub fn name(sig: u8) -> Option<&'static str> {
     NAMES.get(usize::from(sig).checked_sub(1)?).copied()
 }
 
+// ---- Snapshots ----------------------------------------------------------
+
+use crate::snapshot::{Reader, Result as SnapResult, Writer};
+
+impl Signals {
+    pub(crate) fn save(&self, w: &mut Writer) {
+        for a in &self.actions {
+            w.u64(a.handler);
+            w.u64(a.flags);
+            w.u64(a.mask);
+        }
+        w.u64(self.mask);
+        w.u64(self.pending);
+        w.usize(self.queued.len());
+        for info in &self.queued {
+            w.buf.extend_from_slice(info.bytes());
+        }
+        w.u64(self.altstack.sp);
+        w.u64(self.altstack.size);
+        w.u32(self.altstack.flags);
+    }
+
+    pub(crate) fn load(r: &mut Reader) -> SnapResult<Signals> {
+        let mut s = Signals::default();
+        for a in s.actions.iter_mut() {
+            a.handler = r.u64()?;
+            a.flags = r.u64()?;
+            a.mask = r.u64()?;
+        }
+        s.mask = r.u64()?;
+        s.pending = r.u64()?;
+        for _ in 0..r.len()? {
+            s.queued.push(SigInfo(r.array::<{ SigInfo::SIZE }>()?));
+        }
+        s.altstack.sp = r.u64()?;
+        s.altstack.size = r.u64()?;
+        s.altstack.flags = r.u32()?;
+        Ok(s)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

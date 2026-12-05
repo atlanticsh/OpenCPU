@@ -92,7 +92,11 @@ export function runProgram(
   const jit = new URLSearchParams(location.search).get('jit') !== '0'
   const { network } = options
   send({ type: 'run', source, argv, envp, ...size, jit, network }, [
-    source.kind === 'elf' ? source.elf : source.image,
+    source.kind === 'elf'
+      ? source.elf
+      : source.kind === 'image'
+        ? source.image
+        : source.snapshot,
   ])
   return {
     done,

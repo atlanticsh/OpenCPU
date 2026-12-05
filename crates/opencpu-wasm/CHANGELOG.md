@@ -10,6 +10,10 @@ published to crates.io or npm yet (`publish = false`).
 
 ### Added
 
+- `GuestProcess.fromSnapshot` goes on from a saved system (showing its
+  saved screen through the output callback), `snapshot()` saves one, and
+  `waiting_for_input` tells whether a program waits for the keyboard.
+
 - The network through a Wisp proxy whose WebSocket JavaScript owns:
   `enable_network`, `net_wants_link`, `net_link_opened`,
   `net_link_closed`, `net_receive` and `net_take_frames`.

@@ -17,6 +17,14 @@ and from 0.7.0 on each one is tagged `vX.Y.Z` in git.
 
 ### Added
 
+- Snapshots (roadmap P6): a whole guest system saved and restored, from
+  the CLI (`opencpu snapshot`, `run --snapshot`) and in the browser.
+  Python with `json`, `ssl` and `sqlite3` imported answers its first
+  line 0.101 s after the CLI starts, instead of 15.8 s from scratch and
+  2.7 s under qemu-riscv64 (`bench/python.py`); restoring takes 15-50 ms
+  in the browser. The playground gets a `python` program, from
+  a snapshot built with `bun run snapshot:python` (not committed).
+
 - Network in the browser (roadmap U8): the playground's guests reach the
   internet through a Wisp proxy (`proxy/`: a Cloudflare Worker, plus a
   Bun server for development, `bun run proxy`), with DNS over HTTPS. A

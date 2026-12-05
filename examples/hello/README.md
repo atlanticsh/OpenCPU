@@ -9,6 +9,12 @@ to WebAssembly inside a Web Worker, with an xterm.js terminal.
   page opens; `/etc/profile` runs `neofetch` and `about` as if typed, and
   `help` lists every command. These scripts and the rest of the image's own
   files are in `image/`.
+- `python`: Python 3 from Alpine, restored from a snapshot taken at its
+  prompt with `json`, `ssl` and `sqlite3` imported: it opens in tens of
+  milliseconds. `bun run snapshot:python` builds `public/python.snap`
+  (`scripts/python-snapshot.sh`, which fetches the Alpine packages, about
+  35 MB, and runs `opencpu snapshot`). Python and the packages keep their
+  licenses, so the snapshot is not committed.
 - `hello`: stdio, `malloc`, strings and 64-bit arithmetic.
 - `interact`: reads a line (with line editing and Ctrl-C), then single keys in
   raw mode. The terminal handling (echo, editing, `termios`, signals) is

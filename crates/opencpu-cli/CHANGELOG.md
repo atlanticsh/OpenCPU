@@ -11,6 +11,13 @@ crates.io yet (`publish = false`).
 
 ### Added
 
+- `opencpu snapshot -o FILE PROGRAM`: runs PROGRAM on a virtual 80x24
+  terminal until it waits for the keyboard (typing the `--type` lines,
+  each at a prompt) and saves the system, with a clean environment
+  (PATH, HOME, TERM, LANG) so nothing of this machine goes in.
+  `opencpu run --snapshot FILE` goes on from it, showing the saved
+  screen first. `-e`/`--env KEY=VALUE` sets a variable for either.
+
 - Programs reach the network through this machine's (`HostNet`): TCP
   and UDP, DNS through the machine's resolver at 10.0.2.3, and the
   machine itself at 10.0.2.2. While the guest waits, the CLI sleeps on

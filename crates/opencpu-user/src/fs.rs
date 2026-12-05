@@ -630,6 +630,120 @@ fn trim_trailing_slashes(path: &[u8]) -> &[u8] {
     &path[..end]
 }
 
+// ---- Snapshots ----------------------------------------------------------
+
+use crate::memory::{load_blob, save_blob};
+use crate::snapshot::{Reader, Result as SnapResult, SnapshotError, Writer};
+
+fn save_time(w: &mut Writer, t: Timespec) {
+    w.i64(t.sec);
+    w.i64(t.nsec);
+}
+
+fn load_time(r: &mut Reader) -> SnapResult<Timespec> {
+    Ok(Timespec {
+        sec: r.i64()?,
+        nsec: r.i64()?,
+    })
+}
+
+impl Fs {
+    /// Writes every node; file contents mapped in memory are written once.
+    pub(crate) fn save(&self, w: &mut Writer) -> SnapResult<()> {
+        save_time(w, self.now);
+        w.usize(self.nodes.len());
+        for node in &self.nodes {
+            let Some(n) = node else {
+                w.u8(0);
+                continue;
+            };
+            match &n.kind {
+                NodeKind::File(data) => {
+                    w.u8(1);
+                    save_blob(w, data)?;
+                }
+                NodeKind::Dir { entries, parent } => {
+                    w.u8(2);
+                    w.usize(*parent);
+                    w.usize(entries.len());
+                    for (name, ino) in entries {
+                        w.bytes(name);
+                        w.usize(*ino);
+                    }
+                }
+                NodeKind::Symlink(target) => {
+                    w.u8(3);
+                    w.bytes(target);
+                }
+                NodeKind::Device(d) => {
+                    w.u8(4);
+                    w.u8(match d {
+                        Device::Null => 0,
+                        Device::Zero => 1,
+                        Device::Random => 2,
+                        Device::Tty => 3,
+                    });
+                }
+                NodeKind::Socket => w.u8(5),
+            }
+            w.u32(n.perm);
+            w.u32(n.uid);
+            w.u32(n.gid);
+            w.u32(n.nlink);
+            save_time(w, n.atime);
+            save_time(w, n.mtime);
+            save_time(w, n.ctime);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn load(r: &mut Reader) -> SnapResult<Fs> {
+        let bad = || SnapshotError::Format("bad file system node".into());
+        let now = load_time(r)?;
+        let count = r.len()?;
+        let mut nodes = Vec::with_capacity(count);
+        for _ in 0..count {
+            let kind = match r.u8()? {
+                0 => {
+                    nodes.push(None);
+                    continue;
+                }
+                1 => NodeKind::File(load_blob(r)?),
+                2 => {
+                    let parent = r.usize()?;
+                    let mut entries = BTreeMap::new();
+                    for _ in 0..r.len()? {
+                        let name = r.bytes()?;
+                        entries.insert(name, r.usize()?);
+                    }
+                    NodeKind::Dir { entries, parent }
+                }
+                3 => NodeKind::Symlink(r.bytes()?),
+                4 => NodeKind::Device(match r.u8()? {
+                    0 => Device::Null,
+                    1 => Device::Zero,
+                    2 => Device::Random,
+                    3 => Device::Tty,
+                    _ => return Err(bad()),
+                }),
+                5 => NodeKind::Socket,
+                _ => return Err(bad()),
+            };
+            nodes.push(Some(Node {
+                kind,
+                perm: r.u32()?,
+                uid: r.u32()?,
+                gid: r.u32()?,
+                nlink: r.u32()?,
+                atime: load_time(r)?,
+                mtime: load_time(r)?,
+                ctime: load_time(r)?,
+            }));
+        }
+        Ok(Fs { nodes, now })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
