@@ -43,7 +43,10 @@ qemu-riscv64. `build.sh` rebuilds them.
   `tests/run.rs`, reached at 10.0.2.2): blocking and non-blocking TCP
   connections, refused ones (`SO_ERROR`), peeking, `shutdown`,
   edge-triggered `epoll`, a megabyte echoed with both directions full,
-  and UDP (truncation, connected sockets).
+  and UDP (truncation, connected sockets). `tests/run.rs` runs it twice:
+  on this machine's sockets (`HostNet`) and through a Wisp proxy that
+  lives in the test (`WispNet`), as in the browser; both must print what
+  qemu printed.
 - `evtest.c`: event I/O and timers: `eventfd`, `timerfd`, `signalfd`,
   `epoll` (level, edge, one-shot, nested), `poll`, `select`, `O_NONBLOCK`,
   `socketpair`, `setitimer`, POSIX timers, `sigtimedwait`.

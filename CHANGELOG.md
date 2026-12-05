@@ -17,6 +17,12 @@ and from 0.7.0 on each one is tagged `vX.Y.Z` in git.
 
 ### Added
 
+- Network in the browser (roadmap U8): the playground's guests reach the
+  internet through a Wisp proxy (`proxy/`: a Cloudflare Worker, plus a
+  Bun server for development, `bun run proxy`), with DNS over HTTPS. A
+  guest server opens in a browser tab at `port/N/`, through a Service
+  Worker. The CLI publishes guest ports with `-p`.
+
 - Complete signals in user mode (roadmap U5): handlers for faults with
   `si_addr`, `sigaltstack`, full `siginfo_t`, queued real-time signals
   and `sigqueue`, checked by a new test program (`sigtest.c`) against

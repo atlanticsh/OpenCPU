@@ -33,6 +33,7 @@ under the [GNU Affero General Public License v3.0 only](LICENSE-AGPL):
 | `opencpu-system` | System mode: full RISC-V machine |
 | `opencpu-wasm` | JavaScript bindings for the browser |
 | `opencpu-cli` | Command-line tool (it links `opencpu-user`) |
+| `proxy/` (not a crate) | Wisp proxy that carries the browser guests' network |
 
 Anything that links these crates, including a WebAssembly build served to
 browsers, is covered by the AGPL. In short: if you distribute it, or let users

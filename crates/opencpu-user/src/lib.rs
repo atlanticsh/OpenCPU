@@ -67,6 +67,7 @@ mod syscall;
 mod tar;
 mod timers;
 mod tty;
+mod wisp;
 
 pub use elf::{LoadError, LoadedElf};
 pub use fs::{Device, Fs, Ino, Node, NodeKind, ROOT, Timespec};
@@ -79,3 +80,4 @@ pub use jit::WasmtimeJit;
 pub use memory::{GuestMemory, PAGE_SIZE};
 pub use process::{Exit, Pid, Process, Signal, StepStatus};
 pub use tar::TarError;
+pub use wisp::WispNet;

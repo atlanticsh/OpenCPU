@@ -336,3 +336,63 @@ fn interactive_shell_survives_ctrl_c_body() {
     assert!(!screen.contains("\nNOT\r\n"), "{screen:?}");
     assert!(screen.contains("alive 130\r\n"), "{screen:?}");
 }
+
+#[test]
+fn busybox_serves_an_inbound_connection() {
+    busybox_serves_an_inbound_connection_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn busybox_serves_an_inbound_connection_jit() {
+    JIT.set(true);
+    busybox_serves_an_inbound_connection_body();
+}
+
+/// `nc -l` in the guest takes a connection from outside (as a published
+/// port or a browser tab would open), with what qemu shows for the same
+/// exchange: the client's line on nc's stdout, the file's line back.
+fn busybox_serves_an_inbound_connection_body() {
+    use opencpu_user::StepStatus;
+    let Some(busybox) = busybox() else { return };
+    let mut fs = image(&busybox);
+    fs.write_file(b"/work/reply.txt", b"hello from the guest\n", 0o644)
+        .unwrap();
+    let work = fs.lookup(ROOT, b"/work", true).unwrap();
+    let argv: [&[u8]; 3] = [b"sh", b"-c", b"busybox nc -l -p 8080 < reply.txt"];
+    let mut process = load_with_fs(fs, work, &busybox, &argv, &[b"PATH=/bin"], [3; 16]).unwrap();
+    let mut out = Output::default();
+
+    assert_eq!(process.inbound_connect(8080), Err(-111));
+    for _ in 0..1000 {
+        if process.listening_ports() == [8080] {
+            break;
+        }
+        process.step(&mut out, 10_000).unwrap();
+    }
+    assert_eq!(process.listening_ports(), [8080]);
+
+    let conn = process.inbound_connect(8080).unwrap();
+    assert_eq!(process.inbound_write(conn, b"ping\n"), 5);
+    process.inbound_shutdown(conn);
+    let mut reply = Vec::new();
+    let mut buf = [0u8; 256];
+    let exit = loop {
+        let status = process.step(&mut out, 10_000).unwrap();
+        loop {
+            let n = process.inbound_read(conn, &mut buf);
+            if n <= 0 {
+                break;
+            }
+            reply.extend_from_slice(&buf[..n as usize]);
+        }
+        if let StepStatus::Exited(exit) = status {
+            break exit;
+        }
+    };
+    assert_eq!(process.inbound_read(conn, &mut buf), 0);
+    process.inbound_close(conn);
+    assert_eq!(String::from_utf8_lossy(&reply), "hello from the guest\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "ping\n");
+    assert_eq!(exit.status(), 0);
+}

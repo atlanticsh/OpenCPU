@@ -229,7 +229,49 @@ Hipótese de modelo **open core**:
   um serviço concorrente).
 - Pago: SDK com infraestrutura gerenciada (proxy de rede, CDN de imagens,
   sincronização), plano empresarial para plataformas de ensino e playgrounds,
-  suporte e SLA.
+  suporte e SLA. Os modos de rede e as chaves de API estão em
+  [Rede e contas](#rede-e-contas-decidido-em-2026-12-05).
+
+## Rede e contas (decidido em 2026-12-05)
+
+O OpenCPU roda inteiro no dispositivo; o que custa servidor é a saída para a
+internet a partir do navegador, que não abre sockets. Por isso a rede tem
+quatro modos, e o pago é o único que usa infraestrutura da Atlantic:
+
+| Modo | Como sai | O que alcança | Custo para a Atlantic |
+|---|---|---|---|
+| Local (CLI) | Sockets da máquina (`HostNet`) | Tudo | Zero |
+| Navegador, grátis | Ponte pelo `fetch()` do próprio navegador: DNS falso para guardar o nome, TLS terminado dentro do Wasm com uma CA gerada por sessão e instalada na imagem, o pedido HTTP refeito com `fetch()` | HTTP(S) para servidores com CORS (registros de pacotes, CDNs, muitas APIs); nada de TCP cru nem UDP | Zero |
+| Navegador, plano cloud | Proxy Wisp da Atlantic (`WispNet`) | Tudo (TCP, UDP/DNS), sem CORS | Pago pelo cliente |
+| Navegador, self-hosted | Proxy Wisp do cliente (`proxy/`, AGPL ou licença comercial) | Tudo | Zero |
+
+O SDK nasce com contas e chaves de API, mas **nenhuma chave secreta vai para
+o navegador** (qualquer visitante a copiaria):
+
+- **Chave secreta** (`sk_…`): só no servidor do cliente. Cria **tokens de
+  sessão** curtos (`POST /v1/sessions`), com escopo (origens, recursos como
+  rede e imagens, cotas) e validade de minutos. O SDK recebe o token, ou uma
+  função que busca um novo quando o atual expira.
+- **Chave publicável** (`pk_…`): para sites sem servidor (documentação,
+  playgrounds estáticos). Vale só nas origens cadastradas e com cotas
+  baixas, porque a origem pode ser forjada fora de um navegador.
+- O proxy verifica o token sozinho (assinatura Ed25519, sem consultar banco a
+  cada conexão) e conta bytes e tempo de conexão por conta. O token vai no
+  subprotocolo do WebSocket, que o navegador deixa definir, e não na URL,
+  que acaba em logs.
+- Self-hosted: o mesmo proxy aceita tokens de um emissor do próprio cliente
+  (a chave pública dele) ou funciona sem autenticação numa rede fechada; o
+  SDK só muda a URL.
+- Código aberto: o cliente do SDK, a ponte pelo `fetch()` e a verificação de
+  tokens no proxy. Fechado: o serviço de contas, a emissão de chaves, a
+  cobrança e o painel.
+
+Planos (hipótese): grátis (local e ponte pelo `fetch()`), pago (rede pelo
+proxy da Atlantic com cotas, imagens e snapshots hospedados), empresarial
+(self-hosted com licença comercial, SLA). A infraestrutura da Cloudflare
+(Workers) serve no máximo para um plano de entrada, com seus limites
+declarados: 6 conexões simultâneas por WebSocket, sem acesso a sites atrás
+da própria Cloudflare, sem UDP.
 
 ## Riscos
 

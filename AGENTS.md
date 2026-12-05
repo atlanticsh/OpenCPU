@@ -39,6 +39,7 @@ vision. Both are in Portuguese.
 | `crates/opencpu-backend-wasm` | IR → WebAssembly modules (the JIT's code generator); differential test under wasmtime |
 | `crates/opencpu-runtime`, `-system`, `-backend-cranelift`, `-*-aarch64`, `-*-x86`, `opencpu` | Placeholders that reserve the crate names |
 | `examples/hello` | Browser demo: Vite + React + xterm.js, guest in a Web Worker (Bun) |
+| `proxy/` | Wisp proxy for the browser's network: Cloudflare Worker and a Bun dev server (AGPL-3.0) |
 | `bench/` | Benchmarks against native and `qemu-riscv64` |
 | `docs/` | Vision, CPU requirements of the IR, roadmap (Portuguese) |
 | `linkedin/` | Local marketing drafts, gitignored: never commit or edit |
