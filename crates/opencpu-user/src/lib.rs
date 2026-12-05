@@ -37,7 +37,10 @@
 //! socket pairs, wait on many descriptors (`epoll`, `poll`, `select`), use
 //! event descriptors (`eventfd`, `timerfd`, `signalfd`) and timers, and
 //! handle signals; a round-robin scheduler runs every thread in turn, one at
-//! a time. Not yet: network sockets and job control stops.
+//! a time. Sockets reach each other inside the guest (Unix, and TCP and
+//! UDP over loopback) and the outside world through the host's network
+//! calls (`HostNet` gives a host this machine's network, with the
+//! `host-net` feature). Not yet: job control stops.
 
 #![forbid(unsafe_code)]
 
@@ -51,6 +54,8 @@ mod fs;
 mod futex;
 mod hash;
 mod host;
+#[cfg(feature = "host-net")]
+mod host_net;
 pub mod jit;
 mod memory;
 mod mm;
@@ -65,7 +70,9 @@ mod tty;
 
 pub use elf::{LoadError, LoadedElf};
 pub use fs::{Device, Fs, Ino, Node, NodeKind, ROOT, Timespec};
-pub use host::{Host, WOULD_BLOCK};
+pub use host::{Host, NetStatus, WOULD_BLOCK};
+#[cfg(feature = "host-net")]
+pub use host_net::HostNet;
 pub use jit::JitEngine;
 #[cfg(feature = "wasmtime")]
 pub use jit::WasmtimeJit;

@@ -217,7 +217,24 @@ pub(crate) fn readiness(
         Target::Socket(s) => {
             let s = s.borrow();
             r.generation = s.generation;
-            if s.is_listening() {
+            if let Some(handle) = s.remote() {
+                // On the host's network: the host knows.
+                let st = host.net_poll(handle);
+                let out = if st.writable { POLLOUT } else { 0 };
+                r.mask = if st.error != 0 {
+                    POLLIN | POLLOUT | POLLERR | POLLHUP | POLLRDHUP
+                } else if s.kind == crate::socket::Kind::Dgram {
+                    out | if st.readable || s.datagrams() > 0 {
+                        POLLIN
+                    } else {
+                        0
+                    }
+                } else if !st.connected {
+                    0 // still opening
+                } else {
+                    out | if st.readable { POLLIN } else { 0 } | if st.hup { POLLRDHUP } else { 0 }
+                };
+            } else if s.is_listening() {
                 // Readable when a connection waits for accept.
                 r.mask = if s.pending() > 0 { POLLIN } else { 0 };
             } else if s.kind == crate::socket::Kind::Dgram {

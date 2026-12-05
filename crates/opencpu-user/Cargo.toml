@@ -13,6 +13,8 @@ readme = "README.md"
 [features]
 # The JIT outside the browser: compiled blocks run on wasmtime.
 wasmtime = ["dep:wasmtime"]
+# `HostNet`: the guest's network on this machine's sockets (`std::net`).
+host-net = []
 
 [dependencies]
 opencpu-decode-riscv.workspace = true

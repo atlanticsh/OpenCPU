@@ -22,7 +22,7 @@ jit = ["opencpu-user/wasmtime"]
 
 [dependencies]
 opencpu-interp.workspace = true
-opencpu-user.workspace = true
+opencpu-user = { workspace = true, features = ["host-net"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -177,7 +177,8 @@ impl Fs {
     }
 
     /// The minimal tree every process gets: `/dev` with `null`, `zero`,
-    /// `random`, `urandom` and `tty`, a world-writable `/tmp`, `/home`, and
+    /// `random`, `urandom` and `tty`, a world-writable `/tmp`, `/home`,
+    /// `/etc/resolv.conf` and `/etc/hosts` for the network, and
     /// `/proc` with `cpuinfo`, `meminfo`, `version` and `self/maps`
     /// (`/proc/self/exe` and `/proc/self/fd/N` are answered by `readlink`).
     pub fn new() -> Fs {
@@ -195,6 +196,16 @@ impl Fs {
         }
         fs.mkdir(ROOT, b"tmp", 0o1777).expect("fresh tree");
         fs.mkdir(ROOT, b"home", 0o755).expect("fresh tree");
+        // The network's names: qemu's user-mode DNS address (which the host
+        // answers through its own resolver) and this machine's names.
+        let etc = fs.mkdir(ROOT, b"etc", 0o755).expect("fresh tree");
+        for (name, text) in [
+            (&b"resolv.conf"[..], &b"nameserver 10.0.2.3\n"[..]),
+            (b"hosts", b"127.0.0.1\tlocalhost\n::1\t\tlocalhost\n"),
+        ] {
+            fs.create(etc, name, NodeKind::File(Rc::new(text.to_vec())), 0o644)
+                .expect("fresh tree");
+        }
         let proc = fs.mkdir(ROOT, b"proc", 0o555).expect("fresh tree");
         for (name, text) in [
             (&b"cpuinfo"[..], &b"processor\t: 0\nhart\t\t: 0\nisa\t\t: rv64imafdc_zicsr_zifencei\nmmu\t\t: sv39\nuarch\t\t: opencpu\n\n"[..]),

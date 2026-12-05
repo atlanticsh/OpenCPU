@@ -1,5 +1,26 @@
 //! What the guest process can reach outside its own memory.
 
+use std::net::SocketAddr;
+
+/// `-ENETUNREACH`: what the network calls return on a host without one.
+const ENETUNREACH: i64 = -101;
+const EBADF: i64 = -9;
+
+/// The state of a host network connection or socket ([`Host::net_poll`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetStatus {
+    /// A TCP connection is established (always true for UDP).
+    pub connected: bool,
+    /// Data (or end of file) can be read without waiting.
+    pub readable: bool,
+    /// Data can be written without waiting.
+    pub writable: bool,
+    /// The peer closed the connection.
+    pub hup: bool,
+    /// A failed connection's error (a negated `errno`), reported once.
+    pub error: i64,
+}
+
 /// Returned by [`Host::read`] when no input is available yet: the guest's
 /// `read` is suspended and [`Process::step`](crate::Process::step) returns
 /// [`StepStatus::Blocked`](crate::StepStatus::Blocked) until the host has
@@ -44,4 +65,54 @@ pub trait Host {
     /// Called after every system call, with its number, arguments and
     /// result, for tracing (`strace`). Does nothing by default.
     fn trace_syscall(&mut self, _nr: u64, _args: [u64; 6], _result: i64) {}
+
+    // ---- The network beyond the guest --------------------------------
+    //
+    // Guest sockets reach addresses outside the guest through these calls,
+    // which never wait: a call that cannot finish yet returns `-EAGAIN`,
+    // and the guest asks again after the host has had a chance to wait for
+    // the network (see `StepStatus::Blocked`). Addresses are as the guest
+    // sees them: 10.0.2.2 is the host machine itself and 10.0.2.3:53 its
+    // DNS resolver, as in qemu's user-mode network. Without a network
+    // (the default), everything is `-ENETUNREACH`.
+
+    /// Starts a TCP connection to `addr` and returns its handle;
+    /// [`Host::net_poll`] tells when it is established or failed.
+    fn tcp_connect(&mut self, _addr: SocketAddr) -> Result<u64, i64> {
+        Err(ENETUNREACH)
+    }
+
+    /// Opens a UDP socket and returns its handle.
+    fn udp_open(&mut self) -> Result<u64, i64> {
+        Err(ENETUNREACH)
+    }
+
+    /// Sends on a connection, or a datagram to `to`: the bytes sent, or a
+    /// negated `errno` (`-EAGAIN` if it must wait).
+    fn net_send(&mut self, _handle: u64, _data: &[u8], _to: Option<SocketAddr>) -> i64 {
+        EBADF
+    }
+
+    /// Receives into `buf` (leaving the data queued with `peek`): the bytes
+    /// received (0 at end of file) and, for UDP, the sender; or a negated
+    /// `errno` (`-EAGAIN` if nothing has arrived).
+    fn net_recv(
+        &mut self,
+        _handle: u64,
+        _buf: &mut [u8],
+        _peek: bool,
+    ) -> (i64, Option<SocketAddr>) {
+        (EBADF, None)
+    }
+
+    /// Where a connection or socket stands.
+    fn net_poll(&mut self, _handle: u64) -> NetStatus {
+        NetStatus::default()
+    }
+
+    /// Shuts down reading (0), writing (1) or both (2).
+    fn net_shutdown(&mut self, _handle: u64, _how: i32) {}
+
+    /// Closes a connection or socket the guest no longer uses.
+    fn net_close(&mut self, _handle: u64) {}
 }

@@ -11,6 +11,11 @@ crates.io yet (`publish = false`).
 
 ### Added
 
+- Programs reach the network through this machine's (`HostNet`): TCP
+  and UDP, DNS through the machine's resolver at 10.0.2.3, and the
+  machine itself at 10.0.2.2. While the guest waits, the CLI sleeps on
+  its sockets as well as on stdin.
+
 - The JIT, on by default (feature `jit`): hot code is compiled to
   WebAssembly and run by wasmtime. `--no-jit` interprets everything,
   `--jit-threshold N` sets how many runs make a block hot, and `--stats`

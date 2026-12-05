@@ -11,6 +11,15 @@ against the same program's output under qemu-riscv64.
 
 ### Added
 
+- The network beyond the guest (qemu's user-mode addresses: the guest is
+  10.0.2.15, the host 10.0.2.2, DNS 10.0.2.3): TCP and UDP to addresses
+  outside the guest go through new `Host` calls (`tcp_connect`,
+  `udp_open`, `net_send`, `net_recv`, `net_poll`, `net_shutdown`,
+  `net_close`, with `NetStatus`), whose defaults answer `ENETUNREACH`.
+  `HostNet` (feature `host-net`) implements them on this machine's
+  sockets. Every file system starts with `/etc/resolv.conf` and
+  `/etc/hosts`.
+
 - Local networking: Unix stream and datagram sockets bound to paths,
   abstract names or unnamed, and TCP and UDP over loopback (IPv4 and
   IPv6): `socket`, `bind`, `listen`, `accept`/`accept4`, `connect`,

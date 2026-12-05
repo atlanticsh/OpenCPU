@@ -19,6 +19,9 @@ struct TestHost {
     input: VecDeque<u8>,
     /// Monotonic clock: advances 1 ms per reading, so sleeps end.
     ticks: i64,
+    /// This machine's network, for the tests that reach outside.
+    #[cfg(feature = "host-net")]
+    net: Option<opencpu_user::HostNet>,
 }
 
 impl Host for TestHost {
@@ -63,6 +66,52 @@ impl Host for TestHost {
 
     fn random(&mut self, buf: &mut [u8]) {
         buf.fill(0x5a);
+    }
+
+    #[cfg(feature = "host-net")]
+    fn tcp_connect(&mut self, addr: std::net::SocketAddr) -> Result<u64, i64> {
+        match &mut self.net {
+            Some(n) => n.tcp_connect(addr),
+            None => Err(-101),
+        }
+    }
+
+    #[cfg(feature = "host-net")]
+    fn udp_open(&mut self) -> Result<u64, i64> {
+        match &mut self.net {
+            Some(n) => n.udp_open(),
+            None => Err(-101),
+        }
+    }
+
+    #[cfg(feature = "host-net")]
+    fn net_send(&mut self, handle: u64, data: &[u8], to: Option<std::net::SocketAddr>) -> i64 {
+        self.net.as_mut().unwrap().net_send(handle, data, to)
+    }
+
+    #[cfg(feature = "host-net")]
+    fn net_recv(
+        &mut self,
+        handle: u64,
+        buf: &mut [u8],
+        peek: bool,
+    ) -> (i64, Option<std::net::SocketAddr>) {
+        self.net.as_mut().unwrap().net_recv(handle, buf, peek)
+    }
+
+    #[cfg(feature = "host-net")]
+    fn net_poll(&mut self, handle: u64) -> opencpu_user::NetStatus {
+        self.net.as_mut().unwrap().net_poll(handle)
+    }
+
+    #[cfg(feature = "host-net")]
+    fn net_shutdown(&mut self, handle: u64, how: i32) {
+        self.net.as_mut().unwrap().net_shutdown(handle, how);
+    }
+
+    #[cfg(feature = "host-net")]
+    fn net_close(&mut self, handle: u64) {
+        self.net.as_mut().unwrap().net_close(handle);
     }
 }
 
@@ -372,6 +421,79 @@ fn file_system_matches_linux_body() {
     assert_eq!(exit.status().to_string(), status.trim());
     // It cleaned up after itself.
     assert!(process.fs().list(tmp).unwrap().is_empty());
+}
+
+/// A TCP and UDP echo server on this machine's loopback, as
+/// `programs/echo-server.py` is for qemu: its port, and a port nothing
+/// listens on.
+#[cfg(feature = "host-net")]
+fn echo_server() -> (u16, u16) {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, UdpSocket};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let udp = UdpSocket::bind(("127.0.0.1", port)).unwrap();
+    let closed = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let mut conn = conn.unwrap();
+            std::thread::spawn(move || {
+                let mut buf = vec![0; 65536];
+                while let Ok(n) = conn.read(&mut buf)
+                    && n > 0
+                {
+                    if conn.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    std::thread::spawn(move || {
+        let mut buf = vec![0; 65536];
+        while let Ok((n, from)) = udp.recv_from(&mut buf) {
+            let _ = udp.send_to(&buf[..n], from);
+        }
+    });
+    (port, closed)
+}
+
+#[cfg(feature = "host-net")]
+#[test]
+fn network_matches_linux() {
+    network_matches_linux_body();
+}
+
+#[cfg(all(feature = "host-net", feature = "wasmtime"))]
+#[test]
+fn network_matches_linux_jit() {
+    with_jit(network_matches_linux_body);
+}
+
+/// nettest reaches an echo server on this machine through 10.0.2.2, as
+/// qemu's user-mode network names the host.
+#[cfg(feature = "host-net")]
+fn network_matches_linux_body() {
+    let (port, closed) = echo_server();
+    let (port, closed) = (port.to_string(), closed.to_string());
+    let elf = read("tests/programs/nettest.elf");
+    let argv: [&[u8]; 4] = [b"nettest", b"10.0.2.2", port.as_bytes(), closed.as_bytes()];
+    let mut process = load(&elf, &argv, &[], [7; 16]).unwrap();
+    let mut host = TestHost {
+        net: Some(opencpu_user::HostNet::with_resolver(None)),
+        ..TestHost::default()
+    };
+    let exit = process.run(&mut host).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&host.stdout),
+        String::from_utf8_lossy(&read("tests/programs/nettest.out"))
+    );
+    let status = String::from_utf8(read("tests/programs/nettest.status")).unwrap();
+    assert_eq!(exit.status().to_string(), status.trim());
 }
 
 #[test]
