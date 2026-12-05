@@ -64,6 +64,9 @@ pub enum NodeKind {
     },
     Symlink(Vec<u8>),
     Device(Device),
+    /// A Unix socket bound to this path; the socket itself is found
+    /// through the process's socket names.
+    Socket,
 }
 
 /// An inode: what it is, plus its metadata.
@@ -86,6 +89,7 @@ pub const S_IFREG: u32 = 0o100000;
 pub const S_IFDIR: u32 = 0o040000;
 pub const S_IFLNK: u32 = 0o120000;
 pub const S_IFCHR: u32 = 0o020000;
+pub const S_IFSOCK: u32 = 0o140000;
 
 impl Node {
     /// `st_mode`: file type and permissions.
@@ -95,6 +99,7 @@ impl Node {
             NodeKind::Dir { .. } => S_IFDIR,
             NodeKind::Symlink(_) => S_IFLNK,
             NodeKind::Device(_) => S_IFCHR,
+            NodeKind::Socket => S_IFSOCK,
         };
         kind | self.perm
     }
@@ -106,7 +111,7 @@ impl Node {
             NodeKind::Symlink(data) => data.len() as u64,
             // As tmpfs reports it: 20 bytes per entry, counting . and ..
             NodeKind::Dir { entries, .. } => (entries.len() as u64 + 2) * 20,
-            NodeKind::Device(_) => 0,
+            NodeKind::Device(_) | NodeKind::Socket => 0,
         }
     }
 
@@ -117,6 +122,7 @@ impl Node {
             NodeKind::Dir { .. } => 4,  // DT_DIR
             NodeKind::Symlink(_) => 10, // DT_LNK
             NodeKind::Device(_) => 2,   // DT_CHR
+            NodeKind::Socket => 12,     // DT_SOCK
         }
     }
 

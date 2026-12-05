@@ -16,7 +16,9 @@ crates.io yet (`publish = false`).
   `--jit-threshold N` sets how many runs make a block hot, and `--stats`
   reports compiled blocks.
 - `--strace` names `sigaltstack`, `rt_sigpending`, `rt_sigqueueinfo`,
-  `rt_tgsigqueueinfo`, `flock`, `fallocate` and `riscv_flush_icache`.
+  `rt_tgsigqueueinfo`, `flock`, `fallocate`, `riscv_flush_icache` and the
+  socket calls (`socket`, `bind`, `listen`, `accept4`, `connect`,
+  `sendmsg`, `recvmsg`…).
 
 ## [0.4.1] - 2026-12-04
 

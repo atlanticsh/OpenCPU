@@ -1,6 +1,6 @@
 //! Alpine's python3, a dynamically linked program: the musl dynamic loader,
 //! shared libraries (libpython, sqlite, zlib, libffi…), file-backed `mmap`,
-//! `/proc/self` and threads. Expected output recorded from qemu-riscv64.
+//! `/proc/self`, threads, and a TCP server and client over loopback. Expected output recorded from qemu-riscv64.
 //!
 //! Python is not part of the repository: run `tests/python/fetch.sh DIR` and
 //! set `OPENCPU_PYTHON=DIR/python.tar` to enable this test (run it with
@@ -94,6 +94,18 @@ for i in range(30): q.put(i)
 for t in ts: q.put(None)
 for t in ts: t.join()
 print(sum(got), len(got), threading.active_count())
+import socket
+srv = socket.create_server(("127.0.0.1", 0))
+def serve():
+    conn, peer = srv.accept()
+    with conn:
+        while data := conn.recv(1024):
+            conn.sendall(data.upper())
+threading.Thread(target=serve).start()
+with socket.create_connection(srv.getsockname()) as c:
+    c.sendall(b"tcp echo")
+    print(c.recv(64).decode(), c.getpeername() == srv.getsockname())
+srv.close()
 "#;
 
 #[test]
@@ -146,6 +158,7 @@ fn python_matches_linux_body() {
          285 18\n\
          6\n\
          ['x', 'y'] ['f.txt'] /usr/bin/python3.14\n\
-         435 30 1\n"
+         435 30 1\n\
+         TCP ECHO True\n"
     );
 }

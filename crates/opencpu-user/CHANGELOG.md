@@ -11,6 +11,13 @@ against the same program's output under qemu-riscv64.
 
 ### Added
 
+- Local networking: Unix stream and datagram sockets bound to paths,
+  abstract names or unnamed, and TCP and UDP over loopback (IPv4 and
+  IPv6): `socket`, `bind`, `listen`, `accept`/`accept4`, `connect`,
+  `sendmsg`/`recvmsg`, descriptors passed with `SCM_RIGHTS`,
+  `SO_PEERCRED`, and the usual options, in `poll` and `epoll`. Bound
+  paths are socket files (`S_IFSOCK`).
+
 - A JIT: blocks that run 50 times are compiled in batches to WebAssembly
   (`opencpu-backend-wasm`) and run by a `JitEngine` (`Process::set_jit`,
   `set_jit_threshold`, `blocks_compiled`); `WasmtimeJit` with the

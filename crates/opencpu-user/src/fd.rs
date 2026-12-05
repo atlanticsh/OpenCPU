@@ -10,7 +10,7 @@ use std::rc::Rc;
 use crate::events::{Epoll, EventFd, SignalFd, TimerFd};
 use crate::fs::Ino;
 use crate::pipe;
-use crate::socket::UnixStream;
+use crate::socket::Socket;
 
 /// What an open file description reads and writes.
 #[derive(Clone, Debug)]
@@ -23,8 +23,8 @@ pub(crate) enum Target {
     Node(Ino),
     /// One end of a pipe.
     Pipe(Rc<pipe::End>),
-    /// One end of a connected pair of Unix stream sockets (`socketpair`).
-    Socket(Rc<RefCell<UnixStream>>),
+    /// A socket (Unix, TCP or UDP over loopback).
+    Socket(Rc<RefCell<Socket>>),
     EventFd(Rc<RefCell<EventFd>>),
     TimerFd(Rc<RefCell<TimerFd>>),
     SignalFd(Rc<RefCell<SignalFd>>),

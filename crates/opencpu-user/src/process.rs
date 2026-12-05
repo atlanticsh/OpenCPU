@@ -287,6 +287,8 @@ pub struct Process {
     /// `flock` locks, by file: the open file descriptions holding them and
     /// whether exclusively.
     pub(crate) flocks: Flocks,
+    /// The names sockets are bound to (paths, abstract names, ports).
+    pub(crate) names: crate::socket::Names,
     /// The other threads, by thread id.
     threads: BTreeMap<Pid, Thread>,
     /// The other processes (zombies included), by process id.
@@ -365,6 +367,7 @@ impl Process {
             tty_pgrp: pid,
             fs,
             flocks: Default::default(),
+            names: Default::default(),
             threads: BTreeMap::new(),
             procs: BTreeMap::new(),
             next_pid: pid + 1,

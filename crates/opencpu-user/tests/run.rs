@@ -375,6 +375,34 @@ fn file_system_matches_linux_body() {
 }
 
 #[test]
+fn sockets_match_linux() {
+    sockets_match_linux_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn sockets_match_linux_jit() {
+    with_jit(sockets_match_linux_body);
+}
+
+fn sockets_match_linux_body() {
+    // socktest binds paths in its current directory: an empty one under
+    // qemu, /tmp here.
+    let fs = Fs::new();
+    let tmp = fs.lookup(ROOT, b"/tmp", true).unwrap();
+    let elf = read("tests/programs/socktest.elf");
+    let mut process = load_with_fs(fs, tmp, &elf, &[b"socktest"], &[], [7; 16]).unwrap();
+    let mut host = TestHost::default();
+    let exit = process.run(&mut host).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&host.stdout),
+        String::from_utf8_lossy(&read("tests/programs/socktest.out"))
+    );
+    let status = String::from_utf8(read("tests/programs/socktest.status")).unwrap();
+    assert_eq!(exit.status().to_string(), status.trim());
+}
+
+#[test]
 fn memory_matches_linux() {
     memory_matches_linux_body();
 }

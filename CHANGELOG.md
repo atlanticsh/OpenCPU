@@ -26,6 +26,10 @@ and from 0.7.0 on each one is tagged `vX.Y.Z` in git.
   `tests/go.rs` with fetch scripts. A Go program with goroutines, timers,
   a recovered nil-pointer panic and preemption takes 11 s with the JIT
   and 164 s interpreted.
+- Local networking in user mode (roadmap U7): Unix sockets and TCP and
+  UDP over loopback, checked by a new test program (`socktest.c`) against
+  qemu-riscv64. Python serves HTTP with `http.server` and fetches it with
+  `urllib` inside the guest.
 - The JIT shares compiled code between processes running the same code
   and frees it past 100,000 blocks (roadmap P7); with `fallocate` and
   `flock`, `go build` inside the guest compiles and runs a program in

@@ -31,13 +31,20 @@ qemu-riscv64. `build.sh` rebuilds them.
   `tkill`, `sigqueue`, `SIGCHLD`, `SIGPIPE` and timers, queued real-time
   signals through handlers, `sigtimedwait` and `signalfd`, and a
   spinning thread preempted by `SIGURG` (how Go preempts goroutines).
+- `socktest.c`: local networking, in an empty directory: Unix stream
+  sockets on paths (bind, listen, accept, connect, names, errors, a child
+  connecting), the abstract namespace, Unix datagrams (addresses,
+  truncation, connected sockets), passing a descriptor to a child with
+  `SCM_RIGHTS`, `SO_PEERCRED`, TCP over loopback (ephemeral ports,
+  `EADDRINUSE`, a write larger than the buffers, `shutdown`,
+  `ECONNREFUSED`), non-blocking connect and `epoll`, UDP, and IPv6.
 - `evtest.c`: event I/O and timers: `eventfd`, `timerfd`, `signalfd`,
   `epoll` (level, edge, one-shot, nested), `poll`, `select`, `O_NONBLOCK`,
   `socketpair`, `setitimer`, POSIX timers, `sigtimedwait`.
 
 ## Third-party code in `hello.elf`
 
-`hello.elf`, `interact.elf`, `fstest.elf`, `proctest.elf`, `memtest.elf`, `threadtest.elf`, `evtest.elf` and `sigtest.elf` are statically linked with:
+`hello.elf`, `interact.elf`, `fstest.elf`, `proctest.elf`, `memtest.elf`, `threadtest.elf`, `evtest.elf`, `sigtest.elf` and `socktest.elf` are statically linked with:
 
 - **musl libc** 1.2.6 (Alpine package `musl-dev` 1.2.6-r3), MIT license:
   Copyright © 2005-2020 Rich Felker, et al. See

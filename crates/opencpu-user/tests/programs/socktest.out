@@ -1,0 +1,64 @@
+unsupported family: Address family not supported by protocol
+listen before bind: Invalid argument
+bind: ok
+socket file: S_IFSOCK
+bind again: Address in use
+connect before listen: Connection refused
+listen: ok
+connect: ok
+listener readable: 1
+accept4: ok, nonblocking 1
+accept again: Resource temporarily unavailable
+server name: srv.sock (len 11)
+client peer: srv.sock (len 11)
+client name: unnamed (len 2)
+accepted peer: unnamed (len 2)
+server got 4: ping
+client got 5: pong!
+empty nonblocking read: Resource temporarily unavailable
+peer credentials: pid ok 1 uid ok 1
+SO_TYPE 1 SO_ACCEPTCONN 1
+after shutdown: read 0
+from child: hello from the child
+child gone: read 0
+connect after close: Connection refused
+connect after unlink: No such file or directory
+abstract bind: ok
+abstract name: abstract @opencpu-test (len 15)
+abstract connect: ok
+abstract connect after close: Connection refused
+send unconnected: Socket not connected
+dgram 1: 5 first from a.sock
+dgram 2: 6 second, truncated 1
+queue empty: Resource temporarily unavailable
+connected dgram: connected
+idle dgram poll: in 0 out 1
+sendmsg with a descriptor: 1
+child: 1 byte(s) 'F', a descriptor 1, cloexec 1, read 'through the socket'
+child: then 'plain', controllen 0
+SO_REUSEADDR: 1
+tcp bind port 0: ok
+ephemeral port chosen: 1
+bind same port: Address in use
+bind non-local address: Address not available
+tcp connect: ok
+accepted from 127.0.0.1, ports match 1, peer port matches 1
+TCP_NODELAY: 1
+big write: 200000
+read back 200000 bytes
+eof after shutdown: 0
+still writable the other way: 2
+connect to closed port: Connection refused
+accept with nobody: Resource temporarily unavailable
+nonblocking connect: Operation in progress
+connected (writable): 1
+SO_ERROR: 0
+epoll on listener: 1
+data readable: 1
+peer closed: rdhup 1, then read 0
+udp: one, from the sender's port 1
+udp truncated: 4
+udp reply: back
+ipv6 bind: ok
+ipv6 connect: ok
+ipv6 peer ::1, len 28
