@@ -17,9 +17,16 @@
 //! console.log(p.exit_description)
 //! ```
 //!
-//! A whole system starts from a tar image (`GuestProcess.fromImage`): its
-//! files become the guest's file system, and one of its programs runs
-//! (a shell, for instance), able to start the others.
+//! A whole system starts from an image (`GuestImage`, made by `opencpu
+//! image`) or a tar archive (`GuestProcess.fromTar`): its files become the
+//! guest's file system, and one of its programs runs (a shell, for
+//! instance), able to start the others. An image is read in pieces, as the
+//! guest needs them: JavaScript fetches what `GuestImage.wanted()` lists
+//! (HTTP range requests) and hands it over with `provide`. Until the
+//! pieces a start needs are here, `fromImage` and `GuestImage.restore`
+//! return `undefined`; while the guest waits for more, `step` returns `Blocked`.
+//! `save_files` keeps the user's changes (in OPFS, say) for
+//! `GuestImage.load_files` on the next visit.
 //!
 //! The program runs in slices (`step`), so a Web Worker can interleave it
 //! with messages from the page. Output reaches JavaScript through the
@@ -34,12 +41,17 @@
 
 mod jit;
 
-use std::collections::VecDeque;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 
 use std::net::SocketAddr;
 
 use js_sys::{Array, Function, Reflect, Uint8Array};
-use opencpu_user::{Exit, Fs, Host, NetStatus, Process, ROOT, StepStatus, WOULD_BLOCK, WispNet};
+use opencpu_user::{
+    Exit, Fs, Host, Image, NetStatus, Process, ROOT, SnapshotError, StepStatus, WOULD_BLOCK,
+    WispNet,
+};
 use wasm_bindgen::prelude::*;
 
 /// The browser side of the guest: output callback, keyboard input, terminal
@@ -50,6 +62,30 @@ struct JsHost {
     size: (u16, u16),
     /// The network, once enabled.
     net: Option<WispNet>,
+    /// Pieces of the image the file system was mounted from.
+    pieces: Option<Rc<RefCell<Pieces>>>,
+}
+
+/// Pieces of an image: those here, and those the guest waits for.
+#[derive(Default)]
+struct Pieces {
+    here: HashMap<u64, Vec<u8>>,
+    /// Asked for, not yet handed to JavaScript.
+    wanted: BTreeMap<u64, u32>,
+    /// Handed to JavaScript, on their way.
+    asked: HashSet<u64>,
+}
+
+impl JsHost {
+    fn new(on_output: Function, pieces: Option<Rc<RefCell<Pieces>>>) -> JsHost {
+        JsHost {
+            on_output,
+            input: VecDeque::new(),
+            size: (24, 80),
+            net: None,
+            pieces,
+        }
+    }
 }
 
 /// `-ENETUNREACH`: no network.
@@ -170,6 +206,100 @@ impl Host for JsHost {
             n.net_close(handle);
         }
     }
+
+    fn image_read(&mut self, offset: u64, len: u32) -> Option<Vec<u8>> {
+        let mut pieces = self.pieces.as_ref()?.borrow_mut();
+        if let Some(bytes) = pieces.here.get(&offset) {
+            return Some(bytes.clone());
+        }
+        if !pieces.asked.contains(&offset) {
+            pieces.wanted.insert(offset, len);
+        }
+        None
+    }
+}
+
+/// An image made by `opencpu image`, read in pieces: the guest's file
+/// system, shared by the processes started from it.
+#[wasm_bindgen]
+pub struct GuestImage {
+    image: Image,
+    /// The tree a start gets: the image's, or one saved over it.
+    fs: Fs,
+    pieces: Rc<RefCell<Pieces>>,
+}
+
+#[wasm_bindgen]
+impl GuestImage {
+    /// How many bytes from the start of the image hold its header and
+    /// index, given at least its first 64 bytes: what to fetch for the
+    /// constructor.
+    #[wasm_bindgen(js_name = indexEnd)]
+    pub fn index_end(header: &[u8]) -> Result<f64, JsError> {
+        Ok(Image::index_end(header)? as f64)
+    }
+
+    /// Opens an image from its first bytes (`indexEnd` of them at least).
+    #[wasm_bindgen(constructor)]
+    pub fn new(start: &[u8]) -> Result<GuestImage, JsError> {
+        let image = Image::open(start)?;
+        let fs = image.mount();
+        Ok(GuestImage {
+            image,
+            fs,
+            pieces: Rc::default(),
+        })
+    }
+
+    /// The image's id (SHA-256, hexadecimal): what snapshots and saved
+    /// files made over it name.
+    #[wasm_bindgen(getter)]
+    pub fn id(&self) -> String {
+        self.image.id_hex()
+    }
+
+    /// Pieces the guest waits for and nobody fetches yet, as
+    /// `[offset, length, offset, length, ...]`: fetch each and `provide`
+    /// it. Each is listed once.
+    pub fn wanted(&self) -> Vec<f64> {
+        let mut pieces = self.pieces.borrow_mut();
+        let wanted = std::mem::take(&mut pieces.wanted);
+        let mut out = Vec::with_capacity(wanted.len() * 2);
+        for (offset, len) in wanted {
+            pieces.asked.insert(offset);
+            out.push(offset as f64);
+            out.push(f64::from(len));
+        }
+        out
+    }
+
+    /// Hands over the piece at `offset` (the bytes `wanted` asked for).
+    pub fn provide(&self, offset: f64, bytes: Vec<u8>) {
+        let mut pieces = self.pieces.borrow_mut();
+        pieces.asked.remove(&(offset as u64));
+        pieces.here.insert(offset as u64, bytes);
+    }
+
+    /// Goes on from a snapshot made over this image (`opencpu snapshot
+    /// --image`), as `GuestProcess.fromSnapshot` does; `undefined` until
+    /// the pieces the restored system has mapped or open are here: fetch
+    /// what `wanted()` lists, `provide` them, and call again.
+    pub fn restore(
+        &self,
+        snapshot: &[u8],
+        on_output: Function,
+    ) -> Result<Option<GuestProcess>, JsError> {
+        let host = JsHost::new(on_output, Some(Rc::clone(&self.pieces)));
+        GuestProcess::restore(snapshot, Some(&self.image), host)
+    }
+
+    /// Starts from files saved over this image (`save_files`) instead of
+    /// the image's own tree.
+    pub fn load_files(&mut self, data: &[u8]) -> Result<(), JsError> {
+        self.fs =
+            Fs::load_files(data, Some(&self.image)).map_err(|e| JsError::new(&e.to_string()))?;
+        Ok(())
+    }
 }
 
 /// What [`GuestProcess::step`] stopped on.
@@ -204,16 +334,23 @@ impl GuestProcess {
         envp: Vec<String>,
         on_output: Function,
     ) -> Result<GuestProcess, JsError> {
-        GuestProcess::start(Fs::new(), "/", elf, argv, envp, on_output)
+        GuestProcess::start(
+            Fs::new(),
+            JsHost::new(on_output, None),
+            "/",
+            elf,
+            argv,
+            envp,
+        )
     }
 
-    /// Unpacks the tar archive `image` as the guest's file system (over
+    /// Unpacks the tar archive `archive` as the guest's file system (over
     /// `/dev`, `/proc`, `/tmp`), then runs the executable at `path` in it,
     /// starting in directory `cwd`. Dynamically linked programs find their
-    /// loader and libraries in the image.
-    #[wasm_bindgen(js_name = fromImage)]
-    pub fn from_image(
-        image: &[u8],
+    /// loader and libraries in the archive.
+    #[wasm_bindgen(js_name = fromTar)]
+    pub fn from_tar(
+        archive: &[u8],
         path: String,
         cwd: String,
         argv: Vec<String>,
@@ -221,35 +358,94 @@ impl GuestProcess {
         on_output: Function,
     ) -> Result<GuestProcess, JsError> {
         let mut fs = Fs::new();
-        fs.extract_tar(image)?;
+        fs.extract_tar(archive)?;
         let elf = fs
             .read_file(path.as_bytes())
             .map_err(|_| JsError::new(&format!("{path}: not found in the image")))?
             .to_vec();
-        GuestProcess::start(fs, &cwd, &elf, argv, envp, on_output)
+        GuestProcess::start(fs, JsHost::new(on_output, None), &cwd, &elf, argv, envp)
     }
 
-    /// Goes on from a snapshot (`opencpu snapshot`, or `snapshot()` here):
-    /// the whole system as it was saved, in milliseconds. What its terminal
-    /// showed then goes to `on_output` first, as standard output.
+    /// Runs the executable at `path` of `image` (its tree, or the files
+    /// loaded into it), starting in directory `cwd`. `undefined` until the
+    /// pieces it needs to start are here: fetch what `image.wanted()`
+    /// lists, `provide` them, and call again.
+    #[wasm_bindgen(js_name = fromImage)]
+    pub fn from_image(
+        image: &mut GuestImage,
+        path: String,
+        cwd: String,
+        argv: Vec<String>,
+        envp: Vec<String>,
+        on_output: Function,
+    ) -> Result<Option<GuestProcess>, JsError> {
+        let mut host = JsHost::new(on_output, Some(Rc::clone(&image.pieces)));
+        if !image.fs.prepare_program(ROOT, path.as_bytes(), &mut host) {
+            return Ok(None);
+        }
+        let elf = image
+            .fs
+            .read_file(path.as_bytes())
+            .map_err(|_| JsError::new(&format!("{path}: not found in the image")))?
+            .to_vec();
+        GuestProcess::start(image.fs.clone(), host, &cwd, &elf, argv, envp).map(Some)
+    }
+
+    /// Goes on from a snapshot (`opencpu snapshot`, or `snapshot()` here)
+    /// made without an image: the whole system as it was saved, in
+    /// milliseconds. What its terminal showed then goes to `on_output`
+    /// first, as standard output. A snapshot made over an image is
+    /// restored by that image (`GuestImage.restore`).
     #[wasm_bindgen(js_name = fromSnapshot)]
     pub fn from_snapshot(data: &[u8], on_output: Function) -> Result<GuestProcess, JsError> {
-        let mut host = JsHost {
-            on_output,
-            input: VecDeque::new(),
-            size: (24, 80),
-            net: None,
+        GuestProcess::restore(data, None, JsHost::new(on_output, None))?
+            .ok_or_else(|| JsError::new("the snapshot needs an image"))
+    }
+
+    fn restore(
+        data: &[u8],
+        image: Option<&Image>,
+        mut host: JsHost,
+    ) -> Result<Option<GuestProcess>, JsError> {
+        let (process, screen) = match Process::restore_with_image(data, image, &mut host) {
+            Ok(restored) => restored,
+            Err(SnapshotError::Pending) => return Ok(None),
+            Err(e) => return Err(JsError::new(&e.to_string())),
         };
-        let (process, screen) =
-            Process::restore(data, &mut host).map_err(|e| JsError::new(&e.to_string()))?;
         if !screen.is_empty() {
             host.write(1, &screen);
         }
-        Ok(GuestProcess {
+        Ok(Some(GuestProcess {
             process,
             host,
             exit: None,
-        })
+        }))
+    }
+
+    /// A snapshot decompressed (`opencpu snapshot` compresses them), to
+    /// decompress once when `GuestImage.restore` may be called again.
+    #[wasm_bindgen(js_name = unpackSnapshot)]
+    pub fn unpack_snapshot(data: &[u8]) -> Result<Vec<u8>, JsError> {
+        opencpu_user::unpack_snapshot(data).map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// The id of the image a snapshot was made over, if any.
+    #[wasm_bindgen(js_name = snapshotImage)]
+    pub fn snapshot_image(data: &[u8]) -> Result<Option<String>, JsError> {
+        opencpu_user::snapshot_image(data).map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// The file system alone, with what changed over its image: for
+    /// `GuestImage.load_files` on the next visit.
+    pub fn save_files(&self) -> Vec<u8> {
+        self.process.fs().save_files()
+    }
+
+    /// Changes as many times as the file system changes: save it again
+    /// when this moved.
+    #[wasm_bindgen(getter)]
+    pub fn files_generation(&self) -> f64 {
+        self.process.fs().generation() as f64
     }
 
     /// Saves the whole system, to go on later with `fromSnapshot`. Fails
@@ -268,18 +464,12 @@ impl GuestProcess {
 
     fn start(
         fs: Fs,
+        mut host: JsHost,
         cwd: &str,
         elf: &[u8],
         argv: Vec<String>,
         envp: Vec<String>,
-        on_output: Function,
     ) -> Result<GuestProcess, JsError> {
-        let mut host = JsHost {
-            on_output,
-            input: VecDeque::new(),
-            size: (24, 80),
-            net: None,
-        };
         let mut seed = [0u8; 16];
         host.random(&mut seed);
         let cwd = fs

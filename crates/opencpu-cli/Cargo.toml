@@ -23,6 +23,9 @@ jit = ["opencpu-user/wasmtime"]
 [dependencies]
 opencpu-interp.workspace = true
 opencpu-user = { workspace = true, features = ["host-net"] }
+# `opencpu image`: chunks compressed at zstd's highest level (the guest
+# side decodes them in pure Rust).
+zstd = "0.13"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

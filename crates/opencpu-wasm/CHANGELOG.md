@@ -10,6 +10,21 @@ published to crates.io or npm yet (`publish = false`).
 
 ### Added
 
+- `GuestImage`: an image (`opencpu image`) read in pieces. `indexEnd`
+  and the constructor take its first bytes; `wanted()` lists the pieces
+  the guest waits for and `provide` hands them over. `fromImage` starts
+  a program in it and `restore` goes on from a snapshot made over it,
+  both `undefined` until the pieces they need are here.
+  `GuestImage.load_files` starts from files saved with
+  `GuestProcess.save_files`, and `files_generation` tells when they
+  changed. `GuestProcess.unpackSnapshot` decompresses a snapshot once,
+  and `snapshotImage` names the image it needs.
+
+### Changed
+
+- `GuestProcess.fromImage` takes a `GuestImage`; the tar archive version
+  is now `fromTar`.
+
 - `GuestProcess.fromSnapshot` goes on from a saved system (showing its
   saved screen through the output callback), `snapshot()` saves one, and
   `waiting_for_input` tells whether a program waits for the keyboard.

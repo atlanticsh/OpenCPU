@@ -68,17 +68,25 @@ from Alpine takes, from launch, to answer its first line with `json`,
 `ssl` and `sqlite3` imported: under qemu-riscv64 (`-c`), under OpenCPU
 from scratch (`-c`), and under OpenCPU from a snapshot taken at the
 prompt after those imports (`opencpu snapshot`, then `run --snapshot`
-and one line typed). Cases alternate run by run; median of 5.
+and one line typed). OpenCPU reads Python from an image (`opencpu
+image`), as the browser does, and the snapshot is made over it. Cases
+alternate run by run; median of 5.
 
 Measured on 2026-12-05, same machine and qemu as above, OpenCPU with the
 JIT:
 
 | Case | Time to first answer | vs. qemu |
 |---|---|---|
-| qemu-riscv64 | 2.725 s | 1.00× |
-| OpenCPU, from scratch | 15.820 s | 5.81× |
-| OpenCPU, from a snapshot | 0.101 s | 0.04× |
+| qemu-riscv64 | 2.781 s | 1.00× |
+| OpenCPU, from scratch | 15.958 s | 5.74× |
+| OpenCPU, from a snapshot | 0.223 s | 0.08× |
 
-The snapshot is 48.8 MB (about 19 MB gzipped). From it, OpenCPU answers
-27 times sooner than qemu starting Python, and 157 times sooner than
-itself from scratch.
+The image is 12.3 MB (the tar: 34.9 MB, 13.5 MB gzipped); Python reads
+7.4 MB of it to answer. The snapshot over it is 2.9 MB, compressed. From
+it, OpenCPU answers 12 times sooner than qemu starting Python.
+
+Before images (same day), the snapshot held every file: 48.8 MB
+uncompressed, answering in 0.101 s. The 0.12 s more now are decompressing
+(the snapshot, and the libraries Python has mapped, 5.7 MB of the
+image's chunks, with zstd in pure Rust): a download 17 times smaller for
+a tenth of a second.

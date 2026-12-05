@@ -16,13 +16,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod publish;
 
 use opencpu_interp::InterpError;
-use opencpu_user::{Exit, Fs, Host, HostNet, NetStatus, Process, ROOT, StepStatus, WOULD_BLOCK};
+use opencpu_user::{
+    Exit, Fs, Host, HostNet, IMAGE_HEADER_LEN, Image, NetStatus, Process, ROOT, SnapshotError,
+    StepStatus, WOULD_BLOCK,
+};
 use publish::{Publisher, Spec};
 
 const USAGE: &str = "\
 Usage: opencpu run [OPTIONS] PROGRAM [ARGS...]
        opencpu run [OPTIONS] --snapshot FILE
        opencpu snapshot [OPTIONS] -o FILE PROGRAM [ARGS...]
+       opencpu image -o FILE.img ARCHIVE.tar
 
 Runs a RISC-V 64-bit Linux executable (RV64GC) through the OpenCPU
 translator: blocks are interpreted, and hot ones compiled to WebAssembly
@@ -36,8 +40,10 @@ machine (its loopback), and DNS queries to 10.0.2.3 go to the resolver in
 machine reach the program's servers.
 
 Options:
-  --image FILE.tar  fill the file system from a tar archive; PROGRAM may then
-                    be a path inside it (/bin/busybox)
+  --image FILE      fill the file system from a tar archive, or from an
+                    image made by `opencpu image` (files are read from it
+                    only when a program needs them); PROGRAM may then be a
+                    path inside it (/bin/busybox)
   --cwd DIR         start in DIR of the guest file system (default /)
   -p, --publish [ADDR:]PORT:GUEST_PORT
                     listen on PORT of this machine (127.0.0.1 unless ADDR
@@ -60,7 +66,13 @@ milliseconds. --type KEYS types KEYS first (\\n for Enter), so the snapshot
 can be taken after commands (imports, say). Open sockets cannot be saved.
 A snapshot is meant to be shared, so its program does not get this
 machine's environment, only PATH, HOME=/root, TERM=xterm-256color,
-LANG=C.UTF-8 and the -e variables.
+LANG=C.UTF-8 and the -e variables. Over an image, the snapshot holds
+only what the program changed and its memory; restoring it needs the same
+--image.
+
+`opencpu image` turns a tar archive into an image: the tree in an index
+read at once, and the files' contents in compressed chunks read when
+needed (by a browser, with HTTP range requests).
   -V, --version";
 
 /// While alive, the real terminal is in raw mode: keystrokes reach the
@@ -235,6 +247,10 @@ struct LocalHost {
     net: HostNet,
     /// `opencpu snapshot`: the program's terminal is a virtual one.
     recording: Option<Recording>,
+    /// The image file the file system was mounted from.
+    image: Option<std::fs::File>,
+    /// Bytes and pieces read from it, for --stats.
+    image_read: (u64, u64),
 }
 
 /// The virtual terminal of `opencpu snapshot`: keystrokes to type, and
@@ -335,6 +351,19 @@ impl Host for LocalHost {
             let bytes = h.finish().to_le_bytes();
             chunk.copy_from_slice(&bytes[..chunk.len()]);
         }
+    }
+
+    fn image_read(&mut self, offset: u64, len: u32) -> Option<Vec<u8>> {
+        use std::io::{Seek, SeekFrom};
+        let file = self.image.as_mut()?;
+        let mut buf = vec![0; len as usize];
+        let ok = file
+            .seek(SeekFrom::Start(offset))
+            .and_then(|_| file.read_exact(&mut buf));
+        self.image_read.0 += u64::from(len);
+        self.image_read.1 += 1;
+        // A short piece is an I/O error for the guest, not a wait.
+        Some(if ok.is_ok() { buf } else { Vec::new() })
     }
 
     fn tcp_connect(&mut self, addr: SocketAddr) -> Result<u64, i64> {
@@ -518,30 +547,43 @@ fn enable_jit(process: &mut Process) {
 #[cfg(not(feature = "jit"))]
 fn enable_jit(_: &mut Process) {}
 
+/// What --image names: a tar archive, read whole, or an image, of which
+/// only the index is read now.
+enum Source {
+    Tar(Vec<u8>),
+    Image(Image, std::fs::File),
+}
+
+fn open_source(path: &OsStr) -> Result<Source, String> {
+    let name = path.to_string_lossy();
+    let mut file = std::fs::File::open(path).map_err(|e| format!("{name}: {e}"))?;
+    let mut header = vec![0; IMAGE_HEADER_LEN];
+    let n = file.read(&mut header).map_err(|e| format!("{name}: {e}"))?;
+    if n == IMAGE_HEADER_LEN && header.starts_with(b"OCPUIMG") {
+        let end = Image::index_end(&header).map_err(|e| format!("{name}: {e}"))?;
+        let mut start = header;
+        start.resize(end, 0);
+        file.read_exact(&mut start[IMAGE_HEADER_LEN..])
+            .map_err(|e| format!("{name}: {e}"))?;
+        let image = Image::open(&start).map_err(|e| format!("{name}: {e}"))?;
+        return Ok(Source::Image(image, file));
+    }
+    std::fs::read(path)
+        .map(Source::Tar)
+        .map_err(|e| format!("{name}: {e}"))
+}
+
 /// Loads PROGRAM (from the image when it is there, else from this
 /// machine) with this machine's environment.
 fn start_program(
     program: &OsStr,
-    image: Option<&OsStr>,
+    mut fs: Fs,
+    host: &mut LocalHost,
     cwd: &[u8],
     guest_args: &[OsString],
     env: &[OsString],
     seed: [u8; 16],
 ) -> Result<Process, ExitCode> {
-    let fs = match image {
-        None => Fs::new(),
-        Some(path) => match std::fs::read(path).map(|tar| Fs::from_tar(&tar)) {
-            Ok(Ok(fs)) => fs,
-            Ok(Err(e)) => {
-                eprintln!("opencpu: {}: {e}", path.to_string_lossy());
-                return Err(ExitCode::from(2));
-            }
-            Err(e) => {
-                eprintln!("opencpu: {}: {e}", path.to_string_lossy());
-                return Err(ExitCode::from(2));
-            }
-        },
-    };
     let cwd = match fs.lookup(ROOT, cwd, true) {
         Ok(ino) if fs.node(ino).is_dir() => ino,
         _ => {
@@ -549,14 +591,13 @@ fn start_program(
             return Err(ExitCode::from(2));
         }
     };
-    let in_image = image
-        .is_some()
-        .then(|| {
-            fs.read_file(program.as_encoded_bytes())
-                .ok()
-                .map(<[u8]>::to_vec)
-        })
-        .flatten();
+    // This machine has the image at hand: nothing waits.
+    fs.prepare_program(ROOT, program.as_encoded_bytes(), host);
+    // A program in the guest's files (the image's), else on this machine.
+    let in_image = fs
+        .read_file(program.as_encoded_bytes())
+        .ok()
+        .map(<[u8]>::to_vec);
     let elf = match in_image.map_or_else(|| std::fs::read(program), Ok) {
         Ok(elf) => elf,
         Err(e) => {
@@ -574,6 +615,66 @@ fn start_program(
         eprintln!("opencpu: {}: {e}", program.to_string_lossy());
         ExitCode::from(126)
     })
+}
+
+/// `opencpu image -o OUT ARCHIVE.tar`.
+fn make_image(mut args: impl Iterator<Item = OsString>) -> ExitCode {
+    let (mut output, mut input) = (None, None);
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("-o" | "--output") => output = args.next(),
+            _ if input.is_none() => input = Some(arg),
+            _ => {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let (Some(output), Some(input)) = (output, input) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    let started = Instant::now();
+    let mut fs = Fs::empty();
+    let archive = match std::fs::read(&input) {
+        Ok(archive) => archive,
+        Err(e) => {
+            eprintln!("opencpu image: {}: {e}", input.to_string_lossy());
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(e) = fs.extract_tar(&archive) {
+        eprintln!("opencpu image: {}: {e}", input.to_string_lossy());
+        return ExitCode::from(1);
+    }
+    let built = Image::build(&fs, |data| {
+        zstd::bulk::compress(data, 19).expect("compressing in memory")
+    });
+    let bytes = match built {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("opencpu image: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(e) = std::fs::write(&output, &bytes) {
+        eprintln!("opencpu image: {}: {e}", output.to_string_lossy());
+        return ExitCode::from(1);
+    }
+    let image = Image::open(&bytes).expect("just built");
+    let index = Image::index_end(&bytes).expect("just built");
+    eprintln!(
+        "opencpu image: {} files, {:.1} MB, in {} ({:.1} MB, index {:.0} KB) in {:.1} s\n\
+         id {}",
+        image.files(),
+        image.bytes() as f64 / 1e6,
+        output.to_string_lossy(),
+        bytes.len() as f64 / 1e6,
+        index as f64 / 1e3,
+        started.elapsed().as_secs_f64(),
+        image.id_hex()
+    );
+    ExitCode::SUCCESS
 }
 
 /// `opencpu snapshot`: runs until the program waits for the keyboard with
@@ -618,7 +719,8 @@ fn record(process: &mut Process, host: &mut LocalHost, output: &Path) -> ExitCod
         .map_or(&[][..], |r| &r.screen)
         .to_vec();
     let bytes = match process.snapshot(host, &screen) {
-        Ok(bytes) => bytes,
+        // Memory compresses well; restoring decompresses on its own.
+        Ok(bytes) => zstd::bulk::compress(&bytes, 19).expect("compressing in memory"),
         Err(e) => {
             eprintln!("opencpu snapshot: {e}");
             return ExitCode::from(1);
@@ -646,6 +748,7 @@ fn main() -> ExitCode {
     let recording = match args.next().as_deref().and_then(|a| a.to_str()) {
         Some("run") => false,
         Some("snapshot") => true,
+        Some("image") => return make_image(args),
         Some("-h" | "--help") => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -755,6 +858,32 @@ fn main() -> ExitCode {
                 .collect(),
             screen: Vec::new(),
         }),
+        image: None,
+        image_read: (0, 0),
+    };
+    let source = match image.as_deref().map(open_source).transpose() {
+        Ok(source) => source,
+        Err(e) => {
+            eprintln!("opencpu: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let (fs, mounted) = match source {
+        None => (Fs::new(), None),
+        Some(Source::Tar(archive)) => match Fs::from_tar(&archive) {
+            Ok(fs) => (fs, None),
+            Err(e) => {
+                eprintln!(
+                    "opencpu: {}: {e}",
+                    image.as_deref().unwrap().to_string_lossy()
+                );
+                return ExitCode::from(2);
+            }
+        },
+        Some(Source::Image(mounted, file)) => {
+            host.image = Some(file);
+            (mounted.mount(), Some(mounted))
+        }
     };
 
     let (mut process, name) = if let Some(path) = &from_snapshot {
@@ -765,7 +894,15 @@ fn main() -> ExitCode {
         let started = Instant::now();
         let restored = std::fs::read(path)
             .map_err(|e| e.to_string())
-            .and_then(|data| Process::restore(&data, &mut host).map_err(|e| e.to_string()));
+            .and_then(|data| {
+                // This machine has the image at hand: no restore waits.
+                match Process::restore_with_image(&data, mounted.as_ref(), &mut host) {
+                    Err(SnapshotError::NeedsImage(id)) => {
+                        Err(format!("saved over an image ({id}): give it with --image"))
+                    }
+                    r => r.map_err(|e| e.to_string()),
+                }
+            });
         match restored {
             Ok((process, screen)) => {
                 if stats {
@@ -825,7 +962,7 @@ fn main() -> ExitCode {
             });
             env.push(var);
         }
-        match start_program(&program, image.as_deref(), &cwd, &guest_args, &env, seed) {
+        match start_program(&program, fs, &mut host, &cwd, &guest_args, &env, seed) {
             Ok(process) => (process, program.to_string_lossy().into_owned()),
             Err(code) => return code,
         }
@@ -879,6 +1016,13 @@ fn main() -> ExitCode {
             process.blocks_compiled(),
             insts as f64 / secs / 1e6
         );
+        if host.image.is_some() {
+            eprintln!(
+                "opencpu: read {:.2} MB of the image in {} pieces",
+                host.image_read.0 as f64 / 1e6,
+                host.image_read.1
+            );
+        }
     }
     match result {
         Ok(exit) => {

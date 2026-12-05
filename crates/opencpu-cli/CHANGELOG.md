@@ -11,6 +11,15 @@ crates.io yet (`publish = false`).
 
 ### Added
 
+- `opencpu image -o FILE.img ARCHIVE.tar`: turns a tar archive into an
+  image whose files are read when needed (chunks compressed at zstd's
+  highest level). `--image` takes either; over an image, `--stats`
+  reports how much of it was read.
+- `opencpu snapshot --image FILE.img` saves a snapshot that refers to the
+  image's unchanged files, and `run --snapshot` needs the same `--image`
+  to restore it. Snapshots are written compressed (zstd): Python at its
+  prompt is 2.9 MB instead of 48.8 MB.
+
 - `opencpu snapshot -o FILE PROGRAM`: runs PROGRAM on a virtual 80x24
   terminal until it waits for the keyboard (typing the `--type` lines,
   each at a prompt) and saves the system, with a clean environment

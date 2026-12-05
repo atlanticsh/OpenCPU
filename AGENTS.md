@@ -33,7 +33,7 @@ vision. Both are in Portuguese.
 | `crates/opencpu-lift-riscv` | RISC-V → IR lifter; riscv-tests, differential and `llvm-mc` tests |
 | `crates/opencpu-interp` | Reference IR interpreter (`no_std`), `Memory` trait |
 | `crates/opencpu-user` | User mode: ELF loader, syscalls, memory, fs, processes, signals, tty |
-| `crates/opencpu-cli` | `opencpu` binary (`opencpu run [--image TAR] [--cwd DIR] [-p PORT:GUEST] [--stats] [--strace] PROGRAM`, `opencpu run --snapshot FILE`, `opencpu snapshot -o FILE PROGRAM`) |
+| `crates/opencpu-cli` | `opencpu` binary (`opencpu run [--image TAR] [--cwd DIR] [-p PORT:GUEST] [--stats] [--strace] PROGRAM`, `opencpu run --snapshot FILE`, `opencpu snapshot -o FILE PROGRAM`, `opencpu image -o FILE.img ARCHIVE.tar`) |
 | `crates/opencpu-wasm` | `wasm-bindgen` bindings (`GuestProcess`) for the browser |
 | `crates/opencpu-opt` | IR optimizer (forwarding, folding, dead writes and code) |
 | `crates/opencpu-backend-wasm` | IR → WebAssembly modules (the JIT's code generator); differential test under wasmtime |
@@ -157,5 +157,6 @@ Ask before downloading anything new, and say what, from where and how big.
   memory with areas and permissions"), then a body describing what changed
   and why, with measured results when relevant.
 - Do not commit build products (`target/`, `examples/hello/opencpu/`,
-  `examples/hello/public/*.elf`, `examples/hello/public/*.tar`, which holds
-  GPL BusyBox), core dumps, or anything in `linkedin/`.
+  `examples/hello/public/*.elf`, and `examples/hello/public/*.tar`,
+  `*.img` and `*.snap`, which hold GPL BusyBox, Python and Alpine
+  packages), core dumps, or anything in `linkedin/`.

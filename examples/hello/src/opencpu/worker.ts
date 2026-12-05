@@ -1,6 +1,9 @@
 // Runs a RISC-V Linux program with OpenCPU, off the page's main thread:
-// a static executable, or a whole file system from a tar image (a shell and
-// the programs it starts).
+// a static executable, or a whole file system from an image (a shell and
+// the programs it starts), or a snapshot. Images are fetched in pieces as
+// the guest opens files (see `image.ts`); while one is on its way the
+// guest waits, and the worker with it. A shell's changes to its files are
+// kept in this browser.
 //
 // The program runs in slices. Between slices the worker yields, so it keeps
 // receiving messages from the page. When every process waits, the worker
@@ -14,12 +17,16 @@
 
 import init, { GuestProcess, StepResult } from '../../opencpu/opencpu_wasm.js'
 import { ResponseReader, encodeRequest } from './http'
+import { loadFiles, saveFiles } from './files'
+import { RemoteImage } from './image'
 import type { FromWorker, HttpReply, ToWorker } from './protocol'
 
 const BLOCKS_PER_SLICE = 20_000
 /** How long the worker runs the guest before handling messages again. */
 const SLICE_MS = 8
 const STATS_INTERVAL_MS = 500
+/** Saving the user's files waits this long after the last save. */
+const SAVE_INTERVAL_MS = 1000
 
 const post = (message: FromWorker, transfer: Array<Transferable> = []) =>
   self.postMessage(message, { transfer })
@@ -172,24 +179,66 @@ async function run(message: Extract<ToWorker, { type: 'run' }>) {
   const onOutput = (fd: number, bytes: Uint8Array) =>
     post({ type: 'output', fd, bytes }, [bytes.buffer])
   const { source } = message
-  const guest =
-    source.kind === 'snapshot'
-      ? GuestProcess.fromSnapshot(new Uint8Array(source.snapshot), onOutput)
-      : source.kind === 'elf'
-        ? new GuestProcess(
-            new Uint8Array(source.elf),
-            message.argv,
-            message.envp,
-            onOutput,
-          )
-        : GuestProcess.fromImage(
-            new Uint8Array(source.image),
-            source.path,
-            source.cwd,
-            message.argv,
-            message.envp,
-            onOutput,
-          )
+  const opening = performance.now()
+  let remote: RemoteImage | null = null
+  let guest: GuestProcess | undefined
+  if (source.kind === 'elf') {
+    guest = new GuestProcess(
+      new Uint8Array(source.elf),
+      message.argv,
+      message.envp,
+      onOutput,
+    )
+  } else if (source.kind === 'snapshot' && !source.image) {
+    guest = GuestProcess.fromSnapshot(new Uint8Array(source.snapshot), onOutput)
+  } else if (source.kind === 'snapshot') {
+    const [image, snapshot] = await Promise.all([
+      RemoteImage.open(source.image!),
+      GuestProcess.unpackSnapshot(new Uint8Array(source.snapshot)),
+    ])
+    remote = image
+    const unpacked = performance.now()
+    // Undefined until the pieces it has mapped or open are here.
+    let tries = 0
+    while (!(guest = remote.image.restore(snapshot, onOutput))) {
+      tries++
+      await remote.provideWanted()
+    }
+    console.info(
+      `opencpu: snapshot unpacked in ${(unpacked - opening).toFixed(0)} ms, ` +
+        `restored in ${(performance.now() - unpacked).toFixed(0)} ms ` +
+        `(${tries + 1} tries)`,
+    )
+  } else {
+    remote = await RemoteImage.open(source.url)
+    const saved = source.persist ? await loadFiles(source.persist) : null
+    if (saved) {
+      try {
+        remote.image.load_files(saved)
+      } catch (error) {
+        // Saved over another image (it was rebuilt): start afresh.
+        console.warn('opencpu: saved files not used:', error)
+      }
+    }
+    for (;;) {
+      guest = GuestProcess.fromImage(
+        remote.image,
+        source.path,
+        source.cwd,
+        message.argv,
+        message.envp,
+        onOutput,
+      )
+      if (guest) break
+      await remote.provideWanted()
+    }
+  }
+  const persist = source.kind === 'image' ? source.persist : undefined
+  if (remote) {
+    const mb = (remote.fetched / 1e6).toFixed(2)
+    const ms = (performance.now() - opening).toFixed(0)
+    console.info(`opencpu: started in ${ms} ms, ${mb} MB of the image fetched`)
+  }
   guest.set_window_size(message.rows, message.cols)
   if (message.jit) guest.enable_jit()
   if (message.network) {
@@ -214,10 +263,46 @@ async function run(message: Extract<ToWorker, { type: 'run' }>) {
         threads: guest.thread_count,
         memoryUsed: guest.memory_used,
         memoryReserved: guest.memory_reserved,
+        imageFetched: remote?.fetched ?? 0,
       },
     })
   sample()
   const sampler = setInterval(sample, STATS_INTERVAL_MS)
+
+  // The user's files: saved when the guest waits for the keyboard and
+  // they changed since the last save.
+  let savedGeneration = guest.files_generation
+  let lastSave = 0
+  let saving = false
+  const save = async () => {
+    if (!persist || saving) return
+    const generation = guest.files_generation
+    if (generation === savedGeneration) return
+    saving = true
+    try {
+      await saveFiles(persist, guest.save_files())
+      savedGeneration = generation
+      lastSave = performance.now()
+    } catch (error) {
+      console.warn('opencpu: files not saved:', error)
+    } finally {
+      saving = false
+    }
+  }
+
+  // Pieces of the image the guest asked for, fetched while it waits.
+  let fetching = false
+  const serviceImage = () => {
+    if (!remote || fetching) return
+    fetching = true
+    remote
+      .provideWanted()
+      .then((provided) => {
+        fetching = false
+        if (provided) wake()
+      })
+      .catch((error) => post({ type: 'error', message: String(error) }))
+  }
 
   const start = performance.now()
   let waited = 0
@@ -228,9 +313,16 @@ async function run(message: Extract<ToWorker, { type: 'run' }>) {
       status = guest.step(BLOCKS_PER_SLICE)
     }
     if (status === StepResult.Exited) break
+    serviceImage()
     serviceNetwork(guest)
     const progressed = serviceHttp(guest)
     if (status === StepResult.Blocked && !progressed) {
+      if (
+        guest.waiting_for_input &&
+        performance.now() - lastSave > SAVE_INTERVAL_MS
+      ) {
+        await save()
+      }
       const since = performance.now()
       await waitForInput(guest.wait_ms)
       waited += performance.now() - since
@@ -238,6 +330,7 @@ async function run(message: Extract<ToWorker, { type: 'run' }>) {
       await yieldToMessages()
     }
   }
+  await save()
   clearInterval(sampler)
   sample()
   post({

@@ -206,6 +206,14 @@ impl Descriptions {
         d
     }
 
+    /// The files these descriptions have open.
+    pub fn nodes(&self) -> impl Iterator<Item = crate::fs::Ino> + '_ {
+        self.list.iter().filter_map(|d| match d.borrow().target {
+            Target::Node(ino) => Some(ino),
+            _ => None,
+        })
+    }
+
     pub fn index_of(&self, description: &Shared) -> Option<u32> {
         self.index.get(&(Rc::as_ptr(description) as usize)).copied()
     }

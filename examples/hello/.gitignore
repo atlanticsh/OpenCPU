@@ -18,6 +18,7 @@ todos.json
 
 # Built by `bun run image` (contains GPL BusyBox)
 /public/*.tar
+/public/*.img
 
 # Built by `bun run snapshot:python` (contains Python and Alpine packages)
 /public/*.snap

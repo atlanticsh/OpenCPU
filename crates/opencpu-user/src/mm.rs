@@ -273,6 +273,7 @@ pub(crate) fn madvise(p: &mut Process, addr: u64, len: u64, advice: u64) -> i64 
 /// a file are dropped: a mapping does not grow its file.
 pub(crate) fn write_back(p: &mut Process, writebacks: Vec<Writeback>) {
     for wb in writebacks {
+        p.fs.load_read(wb.ino);
         if let NodeKind::File(data) = &mut p.fs.node_mut(wb.ino).kind {
             let Ok(at) = usize::try_from(wb.offset) else {
                 continue;

@@ -4,13 +4,23 @@ import type { HttpRequest, HttpResponse } from './http'
 
 export type { HttpRequest, HttpResponse }
 
-/** What to run: a static executable, or a program inside a tar image
- * that becomes the guest's file system. */
+/** What to run: a static executable, or a program inside an image (made
+ * by `opencpu image`, at `url`, fetched in pieces) that becomes the
+ * guest's file system. */
 export type Source =
   | { kind: 'elf'; elf: ArrayBuffer }
-  | { kind: 'image'; image: ArrayBuffer; path: string; cwd: string }
-  /** A whole system saved by `opencpu snapshot`, going on where it was. */
-  | { kind: 'snapshot'; snapshot: ArrayBuffer }
+  | {
+      kind: 'image'
+      url: string
+      path: string
+      cwd: string
+      /** Keep the user's changes to the files in this browser, under
+       * this name. */
+      persist?: string
+    }
+  /** A whole system saved by `opencpu snapshot`, going on where it was;
+   * over the image at `image`, if it was made over one. */
+  | { kind: 'snapshot'; snapshot: ArrayBuffer; image?: string }
 
 export type ToWorker =
   | {
@@ -50,6 +60,8 @@ export type Stats = {
   threads: number
   memoryUsed: number
   memoryReserved: number
+  /** Bytes of the image fetched over the network so far. */
+  imageFetched: number
 }
 
 export type FromWorker =

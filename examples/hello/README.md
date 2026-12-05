@@ -3,18 +3,23 @@
 RISC-V Linux programs running in the browser, executed by OpenCPU compiled
 to WebAssembly inside a Web Worker, with an xterm.js terminal.
 
-- `shell`: Alpine's BusyBox, unmodified, booted from a tar image that
-  becomes the guest's file system: a login shell and its 300 commands,
-  pipes, `vi`, Ctrl-C, terminal resizing (`SIGWINCH`). It starts when the
-  page opens; `/etc/profile` runs `neofetch` and `about` as if typed, and
-  `help` lists every command. These scripts and the rest of the image's own
-  files are in `image/`.
+- `shell`: Alpine's BusyBox, unmodified, booted from an image (`opencpu
+  image`) that becomes the guest's file system: a login shell and its 300
+  commands, pipes, `vi`, Ctrl-C, terminal resizing (`SIGWINCH`). It
+  starts when the page opens; `/etc/profile` runs `neofetch` and `about`
+  as if typed, and `help` lists every command. These scripts and the rest
+  of the image's own files are in `image/`. What the user changes in the
+  files is kept in this browser (OPFS) and is there on the next visit;
+  the eraser button in the title bar forgets it.
 - `python`: Python 3 from Alpine, restored from a snapshot taken at its
-  prompt with `json`, `ssl` and `sqlite3` imported: it opens in tens of
-  milliseconds. `bun run snapshot:python` builds `public/python.snap`
-  (`scripts/python-snapshot.sh`, which fetches the Alpine packages, about
-  35 MB, and runs `opencpu snapshot`). Python and the packages keep their
-  licenses, so the snapshot is not committed.
+  prompt with `json`, `ssl` and `sqlite3` imported, over its image: the
+  4 MB snapshot holds Python's memory, and files come from the image as
+  Python needs them (6 MB of its 12.3 MB on the first visit, cached for
+  the next). `bun run snapshot:python` builds `public/python.img` and
+  `public/python.snap` (`scripts/python-snapshot.sh`, which fetches the
+  Alpine packages, about 35 MB, and runs `opencpu image` and `opencpu
+  snapshot`). Python and the packages keep their licenses, so neither is
+  committed.
 - `hello`: stdio, `malloc`, strings and 64-bit arithmetic.
 - `interact`: reads a line (with line editing and Ctrl-C), then single keys in
   raw mode. The terminal handling (echo, editing, `termios`, signals) is
@@ -35,11 +40,17 @@ bun run dev        # builds the Wasm package, then starts Vite on :3000
 `bun run wasm` alone rebuilds `opencpu/` (the generated JavaScript package)
 and copies the programs into `public/`; both are generated, not committed.
 
-`bun run image` builds `public/busybox.tar` (`scripts/image.sh`). BusyBox is
+`bun run image` builds `public/busybox.img` (`scripts/image.sh`). BusyBox is
 GPL-2.0 and not committed: the script fetches Alpine's static riscv64
 build (about 1 MB), or takes a path to one (`sh scripts/image.sh
 /path/to/busybox`). `bun run dev` and `bun run build` build the image when
 it is missing.
+
+Images are read with HTTP range requests (`src/opencpu/image.ts`): the
+header and index first, then the chunks the guest asks for, fetched
+together when they are neighbours and kept in Cache Storage under the
+image's id. A server that ignores `Range` still works: the whole image
+arrives in the first answer.
 
 ## Network
 

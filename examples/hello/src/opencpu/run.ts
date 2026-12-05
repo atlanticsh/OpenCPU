@@ -39,7 +39,8 @@ export type RunningProgram = {
 
 /**
  * Starts a RISC-V Linux program in a new Web Worker: a static executable,
- * or a program inside a tar image. Output is streamed to `onOutput`.
+ * a program inside an image, or a snapshot. Output is streamed to
+ * `onOutput`.
  */
 export function runProgram(
   source: Source,
@@ -91,13 +92,14 @@ export function runProgram(
   // `?jit=0` in the page's address interprets everything, to compare.
   const jit = new URLSearchParams(location.search).get('jit') !== '0'
   const { network } = options
-  send({ type: 'run', source, argv, envp, ...size, jit, network }, [
+  send(
+    { type: 'run', source, argv, envp, ...size, jit, network },
     source.kind === 'elf'
-      ? source.elf
-      : source.kind === 'image'
-        ? source.image
-        : source.snapshot,
-  ])
+      ? [source.elf]
+      : source.kind === 'snapshot'
+        ? [source.snapshot]
+        : [],
+  )
   return {
     done,
     input: (data) => send({ type: 'input', data }),

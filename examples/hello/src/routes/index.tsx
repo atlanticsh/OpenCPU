@@ -3,6 +3,7 @@ import {
   Activity,
   ArrowUpRight,
   Code,
+  Eraser,
   Keyboard,
   Maximize2,
   Minimize2,
@@ -17,6 +18,7 @@ import type { LucideIcon } from 'lucide-react'
 import { HISTORY, MetricsPanel } from '../components/MetricsPanel'
 import { Terminal } from '../components/Terminal'
 import type { TerminalHandle } from '../components/Terminal'
+import { removeFiles } from '../opencpu/files'
 import {
   announce,
   portUrl,
@@ -55,10 +57,15 @@ type Program = {
   /** In `public/` (built by `bun run wasm` and `bun run image`), relative
    * to the app's base URL. */
   file: string
-  /** For an image: the program to start in it, and where. */
+  /** For an image (`opencpu image`): the program to start in it, and
+   * where. */
   image?: { path: string; cwd: string; argv0: string }
-  /** A snapshot (`opencpu snapshot`) to go on from. */
-  snapshot?: boolean
+  /** Keep the user's changes to the image's files in this browser, under
+   * this name. */
+  persist?: string
+  /** A snapshot (`opencpu snapshot`) to go on from, made over the image
+   * in this file of `public/` if any. */
+  snapshot?: { image?: string }
   args: Array<string>
   title: string
 }
@@ -67,8 +74,9 @@ const PROGRAMS = {
   shell: {
     label: 'shell',
     icon: SquareTerminal,
-    file: 'busybox.tar',
+    file: 'busybox.img',
     image: { path: '/bin/sh', cwd: '/home/guest', argv0: '-sh' },
+    persist: 'shell',
     args: [],
     title: 'guest@opencpu: ~',
   },
@@ -76,9 +84,10 @@ const PROGRAMS = {
     label: 'python',
     icon: Code,
     // Built by `bun run snapshot:python`: Python 3 from Alpine, saved at
-    // its prompt with json, ssl and sqlite3 imported.
+    // its prompt with json, ssl and sqlite3 imported, over its image (the
+    // snapshot holds the memory; files come from the image as needed).
     file: 'python.snap',
-    snapshot: true,
+    snapshot: { image: 'python.img' },
     args: [],
     title: 'python3',
   },
@@ -157,25 +166,40 @@ function Playground() {
         term.write(`${GREEN}$${RESET} opencpu run ${argv.join(' ')}\r\n`)
       } else {
         const program: Program = PROGRAMS[next.name]
-        const response = await fetch(import.meta.env.BASE_URL + program.file)
-        if (!response.ok) {
-          throw new Error(`${program.file}: ${response.status}`)
-        }
-        const bytes = await response.arrayBuffer()
-        if (program.snapshot) {
-          source = { kind: 'snapshot', snapshot: bytes }
-          argv = []
-          envp = []
-        } else if (program.image) {
+        const url = (file: string) => import.meta.env.BASE_URL + file
+        if (program.image) {
+          // Fetched by the worker, in pieces.
           const { path, cwd, argv0 } = program.image
-          source = { kind: 'image', image: bytes, path, cwd }
+          source = {
+            kind: 'image',
+            url: url(program.file),
+            path,
+            cwd,
+            persist: program.persist,
+          }
           argv = [argv0]
           envp = ['HOME=/home/guest', ...ENV]
         } else {
-          source = { kind: 'elf', elf: bytes }
-          argv = [next.name, ...program.args]
-          envp = ['HOME=/', ...ENV]
-          term.write(`${GREEN}$${RESET} opencpu run ${argv.join(' ')}\r\n`)
+          const response = await fetch(url(program.file))
+          if (!response.ok) {
+            throw new Error(`${program.file}: ${response.status}`)
+          }
+          const bytes = await response.arrayBuffer()
+          if (program.snapshot) {
+            const { image } = program.snapshot
+            source = {
+              kind: 'snapshot',
+              snapshot: bytes,
+              image: image && url(image),
+            }
+            argv = []
+            envp = []
+          } else {
+            source = { kind: 'elf', elf: bytes }
+            argv = [next.name, ...program.args]
+            envp = ['HOME=/', ...ENV]
+            term.write(`${GREEN}$${RESET} opencpu run ${argv.join(' ')}\r\n`)
+          }
         }
       }
       // A single program's stderr shows in red. A shell writes its prompt
@@ -233,6 +257,20 @@ function Playground() {
 
   const active = (name: ProgramName) =>
     selection.kind === 'builtin' && selection.name === name
+
+  /** Where the running program keeps its files, if it does. */
+  const persisted: string | undefined =
+    selection.kind === 'builtin'
+      ? (PROGRAMS[selection.name] as Program).persist
+      : undefined
+
+  /** Forgets the program's saved files and starts it on the image's. */
+  async function resetFiles(key: string) {
+    running.current?.stop()
+    running.current = null
+    await removeFiles(key)
+    void start(lastRun.current)
+  }
 
   return (
     <main className="relative flex h-dvh min-h-[36rem] flex-col overflow-hidden bg-black text-[#f7f6f7]">
@@ -321,6 +359,13 @@ function Playground() {
                     icon={RotateCcw}
                     onClick={() => void start(lastRun.current)}
                   />
+                  {persisted && (
+                    <WindowButton
+                      label="Reset files (they are kept in this browser)"
+                      icon={Eraser}
+                      onClick={() => void resetFiles(persisted)}
+                    />
+                  )}
                   <WindowButton
                     label={expanded ? 'Exit full screen' : 'Full screen'}
                     icon={expanded ? Minimize2 : Maximize2}

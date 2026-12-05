@@ -947,17 +947,43 @@ fn load_page(r: &mut Reader) -> SnapResult<Page> {
 
 /// A file's contents, shared by every mapping and file that holds them.
 pub(crate) fn save_blob(w: &mut Writer, data: &Rc<Vec<u8>>) -> SnapResult<()> {
+    let unchanged = w.unchanged.get(&(Rc::as_ptr(data) as usize)).copied();
     w.shared(Kind::Blob, data, |w, d| {
-        w.bytes(d);
+        match unchanged {
+            // A file of the image, as read: by number.
+            Some((entry, _)) => {
+                w.u8(1);
+                w.u32(entry);
+            }
+            None => {
+                w.u8(0);
+                w.bytes(d);
+            }
+        }
         Ok(())
     })
 }
 
 pub(crate) fn load_blob(r: &mut Reader) -> SnapResult<Rc<Vec<u8>>> {
-    r.shared(Kind::Blob, |r| Ok(Rc::new(r.bytes()?)))
+    r.shared(Kind::Blob, |r| match r.u8()? {
+        0 => Ok(Rc::new(r.bytes()?)),
+        1 => {
+            let entry = r.u32()?;
+            r.image_entry(entry)
+        }
+        _ => Err(crate::snapshot::SnapshotError::Format("bad blob".into())),
+    })
 }
 
 impl GuestMemory {
+    /// The file contents mapped in this address space.
+    pub(crate) fn mapped_files(&self) -> impl Iterator<Item = &Rc<Vec<u8>>> {
+        self.areas.values().filter_map(|a| match &a.backing {
+            Backing::File { data, .. } => Some(data),
+            Backing::Anonymous => None,
+        })
+    }
+
     /// Writes the areas and the pages touched so far; pages shared with
     /// other address spaces stay shared.
     pub(crate) fn save(&self, w: &mut Writer) -> SnapResult<()> {

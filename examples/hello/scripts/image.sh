@@ -1,7 +1,8 @@
 #!/bin/sh
-# Builds public/busybox.tar, the file system the page boots the shell from:
+# Builds public/busybox.img, the file system the page boots the shell from:
 # Alpine's static BusyBox for riscv64 with its applets linked in /bin, the
-# files in image/ (/etc/profile, /etc/motd…) and a home directory.
+# files in image/ (/etc/profile, /etc/motd…) and a home directory, as an
+# image (`opencpu image`) the page fetches in pieces.
 #
 # BusyBox is GPL-2.0 and not committed: without an argument it is fetched
 # from Alpine (crates/opencpu-user/tests/busybox/fetch.sh, about 1 MB).
@@ -31,7 +32,10 @@ for applet in $(cat "$work/applets"); do
     [ "$applet" = busybox ] || ln -s busybox "$root/bin/$applet"
 done
 
-out="$here/public/busybox.tar"
-tar --numeric-owner --owner=0 --group=0 -C "$root" --exclude=./home/guest -cf "$out" .
-tar --numeric-owner --owner=1000 --group=1000 -C "$root" -rf "$out" ./home/guest
+tar="$work/busybox.tar"
+tar --numeric-owner --owner=0 --group=0 -C "$root" --exclude=./home/guest -cf "$tar" .
+tar --numeric-owner --owner=1000 --group=1000 -C "$root" -rf "$tar" ./home/guest
+out="$here/public/busybox.img"
+cargo run -q --release --manifest-path "$repo/Cargo.toml" -p opencpu-cli -- \
+    image -o "$out" "$tar"
 echo "$out: $(wc -c < "$out") bytes, $(wc -l < "$work/applets") applets"
