@@ -15,6 +15,8 @@ and from 0.7.0 on each one is tagged `vX.Y.Z` in git.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-05
+
 ### Added
 
 - File system images read on demand (roadmap B6): `opencpu image` turns
@@ -185,14 +187,17 @@ lifter → IR → interpreter.
 | [`opencpu-ir`](crates/opencpu-ir/CHANGELOG.md) | 0.4.0 | Apache-2.0 |
 | [`opencpu-decode-riscv`](crates/opencpu-decode-riscv/CHANGELOG.md) | 0.3.0 | Apache-2.0 |
 | [`opencpu-lift-riscv`](crates/opencpu-lift-riscv/CHANGELOG.md) | 0.5.0 | Apache-2.0 |
-| [`opencpu-interp`](crates/opencpu-interp/CHANGELOG.md) | 0.4.0 | Apache-2.0 |
-| [`opencpu-user`](crates/opencpu-user/CHANGELOG.md) | 0.7.1 | AGPL-3.0-only |
-| [`opencpu-cli`](crates/opencpu-cli/CHANGELOG.md) | 0.4.1 | AGPL-3.0-only |
-| [`opencpu-wasm`](crates/opencpu-wasm/CHANGELOG.md) | 0.4.1 | AGPL-3.0-only |
-| `opencpu`, `opencpu-opt`, `opencpu-decode-aarch64`, `opencpu-decode-x86`, `opencpu-lift-aarch64`, `opencpu-lift-x86`, `opencpu-backend-wasm`, `opencpu-backend-cranelift` | 0.0.0 (placeholders) | Apache-2.0 |
+| [`opencpu-interp`](crates/opencpu-interp/CHANGELOG.md) | 0.4.1 | Apache-2.0 |
+| [`opencpu-opt`](crates/opencpu-opt/CHANGELOG.md) | 0.1.0 | Apache-2.0 |
+| [`opencpu-backend-wasm`](crates/opencpu-backend-wasm/CHANGELOG.md) | 0.1.0 | Apache-2.0 |
+| [`opencpu-user`](crates/opencpu-user/CHANGELOG.md) | 0.8.0 | AGPL-3.0-only |
+| [`opencpu-cli`](crates/opencpu-cli/CHANGELOG.md) | 0.5.0 | AGPL-3.0-only |
+| [`opencpu-wasm`](crates/opencpu-wasm/CHANGELOG.md) | 0.5.0 | AGPL-3.0-only |
+| `opencpu`, `opencpu-decode-aarch64`, `opencpu-decode-x86`, `opencpu-lift-aarch64`, `opencpu-lift-x86`, `opencpu-backend-cranelift` | 0.0.0 (placeholders) | Apache-2.0 |
 | `opencpu-runtime`, `opencpu-system` | 0.0.0 (placeholders) | AGPL-3.0-only |
 
-[Unreleased]: https://github.com/atlanticsh/OpenCPU/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/atlanticsh/OpenCPU/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/atlanticsh/OpenCPU/tree/v0.8.0
 [0.7.0]: https://github.com/atlanticsh/OpenCPU/tree/v0.7.0
 [0.6.1]: https://github.com/atlanticsh/OpenCPU/tree/ef20d06
 [0.6.0]: https://github.com/atlanticsh/OpenCPU/tree/b7c8d6c

@@ -8,6 +8,8 @@ is the first of them published to crates.io.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-05
+
 ### Added
 
 - `eval` and `float` are public, so that other tools (the optimizer's
@@ -61,6 +63,7 @@ The first functional version: the reference interpreter for OpenCPU IR.
 - The crate name, reserved on crates.io (no functionality).
 
 [Unreleased]: https://github.com/atlanticsh/OpenCPU/commits/main/crates/opencpu-interp
+[0.4.1]: https://github.com/atlanticsh/OpenCPU/tree/v0.8.0/crates/opencpu-interp
 [0.4.0]: https://github.com/atlanticsh/OpenCPU/tree/7d02ef4/crates/opencpu-interp
 [0.3.0]: https://github.com/atlanticsh/OpenCPU/tree/65e8e1e/crates/opencpu-interp
 [0.2.0]: https://github.com/atlanticsh/OpenCPU/tree/cd4da29/crates/opencpu-interp

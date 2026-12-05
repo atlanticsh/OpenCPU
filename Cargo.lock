@@ -603,7 +603,7 @@ version = "0.0.0"
 
 [[package]]
 name = "opencpu-backend-wasm"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "opencpu-interp",
  "opencpu-ir",
@@ -614,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "opencpu-cli"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "libc",
  "opencpu-interp",
@@ -636,7 +636,7 @@ version = "0.0.0"
 
 [[package]]
 name = "opencpu-interp"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "opencpu-ir",
  "rustc_apfloat",
@@ -666,7 +666,7 @@ version = "0.0.0"
 
 [[package]]
 name = "opencpu-opt"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "opencpu-interp",
  "opencpu-ir",
@@ -683,7 +683,7 @@ version = "0.0.0"
 
 [[package]]
 name = "opencpu-user"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "opencpu-backend-wasm",
  "opencpu-decode-riscv",
@@ -698,7 +698,7 @@ dependencies = [
 
 [[package]]
 name = "opencpu-wasm"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "js-sys",
  "opencpu-backend-wasm",

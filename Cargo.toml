@@ -39,8 +39,8 @@ codegen-units = 1
 opencpu-ir = { path = "crates/opencpu-ir", version = "0.4.0" }
 opencpu-decode-riscv = { path = "crates/opencpu-decode-riscv", version = "0.3.0" }
 opencpu-lift-riscv = { path = "crates/opencpu-lift-riscv", version = "0.5.0" }
-opencpu-interp = { path = "crates/opencpu-interp", version = "0.4.0" }
-opencpu-opt = { path = "crates/opencpu-opt", version = "0.0.0" }
-opencpu-backend-wasm = { path = "crates/opencpu-backend-wasm", version = "0.0.0" }
+opencpu-interp = { path = "crates/opencpu-interp", version = "0.4.1" }
+opencpu-opt = { path = "crates/opencpu-opt", version = "0.1.0" }
+opencpu-backend-wasm = { path = "crates/opencpu-backend-wasm", version = "0.1.0" }
 wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "std", "parallel-compilation"] }
-opencpu-user = { path = "crates/opencpu-user", version = "0.7.1" }
+opencpu-user = { path = "crates/opencpu-user", version = "0.8.0" }

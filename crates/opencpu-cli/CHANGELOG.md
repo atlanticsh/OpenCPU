@@ -9,6 +9,8 @@ crates.io yet (`publish = false`).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-05
+
 ### Added
 
 - `opencpu image -o FILE.img ARCHIVE.tar`: turns a tar archive into an
@@ -100,6 +102,7 @@ The first version.
   executable in user mode; `--strace` prints its system calls to stderr.
 
 [Unreleased]: https://github.com/atlanticsh/OpenCPU/commits/main/crates/opencpu-cli
+[0.5.0]: https://github.com/atlanticsh/OpenCPU/tree/v0.8.0/crates/opencpu-cli
 [0.4.1]: https://github.com/atlanticsh/OpenCPU/tree/528b2a6/crates/opencpu-cli
 [0.4.0]: https://github.com/atlanticsh/OpenCPU/tree/7d02ef4/crates/opencpu-cli
 [0.3.1]: https://github.com/atlanticsh/OpenCPU/tree/5824fb5/crates/opencpu-cli

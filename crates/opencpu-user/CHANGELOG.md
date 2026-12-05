@@ -9,6 +9,8 @@ against the same program's output under qemu-riscv64.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-05
+
 ### Added
 
 - Images (`Image`): a file system tree laid out to be read in pieces, a
@@ -264,7 +266,8 @@ guest process.
 
 - The crate name, reserved on crates.io (no functionality).
 
-[Unreleased]: https://github.com/atlanticsh/OpenCPU/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/atlanticsh/OpenCPU/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/atlanticsh/OpenCPU/tree/v0.8.0/crates/opencpu-user
 [0.7.1]: https://github.com/atlanticsh/OpenCPU/tree/v0.7.0/crates/opencpu-user
 [0.7.0]: https://github.com/atlanticsh/OpenCPU/tree/06795b2/crates/opencpu-user
 [0.6.0]: https://github.com/atlanticsh/OpenCPU/tree/528b2a6/crates/opencpu-user

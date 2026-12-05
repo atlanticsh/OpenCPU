@@ -9,6 +9,8 @@ yet.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-05
+
 ### Added
 
 - `compile`: IR blocks to one WebAssembly module, a function per block,
@@ -29,4 +31,5 @@ yet.
 - The crate name, reserved on crates.io (no functionality).
 
 [Unreleased]: https://github.com/atlanticsh/OpenCPU/commits/main/crates/opencpu-backend-wasm
+[0.1.0]: https://github.com/atlanticsh/OpenCPU/tree/v0.8.0/crates/opencpu-backend-wasm
 [0.0.0]: https://crates.io/crates/opencpu-backend-wasm/0.0.0
