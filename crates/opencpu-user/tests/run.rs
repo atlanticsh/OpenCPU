@@ -898,3 +898,152 @@ fn processes_pipes_and_signals_match_linux_body() {
     // Every child was reaped.
     assert_eq!(process.process_count(), 1);
 }
+
+/// Runs `process` to its end, saving the whole system and going on from
+/// a restored copy every `every` blocks. Returns how it exited and how
+/// many snapshots were taken (some points cannot be saved: an open
+/// socket).
+fn run_through_snapshots(mut process: Process, host: &mut TestHost, every: u64) -> (Exit, usize) {
+    let mut taken = 0;
+    loop {
+        if let StepStatus::Exited(exit) = process.step(host, every).unwrap() {
+            return (exit, taken);
+        }
+        match process.snapshot(host, b"note") {
+            Ok(bytes) => {
+                let (restored, note) = Process::restore(&bytes, host).unwrap();
+                assert_eq!(note, b"note");
+                process = prepare(Ok(restored)).unwrap();
+                taken += 1;
+            }
+            Err(opencpu_user::SnapshotError::Unsupported(_)) => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+#[test]
+fn snapshots_resume_where_they_were_saved() {
+    snapshots_resume_where_they_were_saved_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn snapshots_resume_where_they_were_saved_jit() {
+    with_jit(snapshots_resume_where_they_were_saved_body);
+}
+
+/// The test programs, saved and restored every few hundred blocks, print
+/// what they print when run in the same slices without snapshots, which
+/// is what qemu printed: processes, pipes, threads, signals, timers,
+/// `epoll`, memory mappings and files survive the round trip. (In slices
+/// this small, proctest's SIGPIPE check races as it may on Linux: its
+/// child can write before the parent closes the pipe's read end.)
+fn snapshots_resume_where_they_were_saved_body() {
+    const EVERY: u64 = 400;
+    for name in [
+        "fstest",
+        "memtest",
+        "threadtest",
+        "evtest",
+        "sigtest",
+        "proctest",
+    ] {
+        let elf = read(&format!("tests/programs/{name}.elf"));
+        let start = || {
+            let mut fs = Fs::new();
+            let (cwd, argv0) = match name {
+                // As in the tests above.
+                "fstest" => (fs.lookup(ROOT, b"/tmp", true).unwrap(), name.to_string()),
+                "proctest" => {
+                    fs.write_file(b"/bin/proctest", &elf, 0o755).unwrap();
+                    (ROOT, "/bin/proctest".to_string())
+                }
+                _ => (ROOT, name.to_string()),
+            };
+            load_with_fs(fs, cwd, &elf, &[argv0.as_bytes()], &[], [7; 16]).unwrap()
+        };
+
+        let mut plain = start();
+        let mut plain_host = TestHost::default();
+        let plain_exit = loop {
+            if let StepStatus::Exited(exit) = plain.step(&mut plain_host, EVERY).unwrap() {
+                break exit;
+            }
+        };
+        let mut host = TestHost::default();
+        let (exit, taken) = run_through_snapshots(start(), &mut host, EVERY);
+        assert!(taken > 3, "{name}: only {taken} snapshots");
+        assert_eq!(
+            String::from_utf8_lossy(&host.stdout),
+            String::from_utf8_lossy(&plain_host.stdout),
+            "{name}"
+        );
+        assert_eq!(exit, plain_exit, "{name}");
+        if name != "proctest" {
+            assert_eq!(
+                String::from_utf8_lossy(&host.stdout),
+                String::from_utf8_lossy(&read(&format!("tests/programs/{name}.out"))),
+                "{name}"
+            );
+        }
+        let status = String::from_utf8(read(&format!("tests/programs/{name}.status"))).unwrap();
+        assert_eq!(exit.status().to_string(), status.trim(), "{name}");
+    }
+}
+
+#[test]
+fn snapshot_at_a_prompt() {
+    snapshot_at_a_prompt_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn snapshot_at_a_prompt_jit() {
+    with_jit(snapshot_at_a_prompt_body);
+}
+
+/// The interactive program saved while it waits for a line, and again in
+/// raw mode, then restored on another host: the session goes on as in
+/// `interactive_terminal_program`.
+fn snapshot_at_a_prompt_body() {
+    let mut host = TestHost {
+        tty: true,
+        ..TestHost::default()
+    };
+    let elf = read("tests/programs/interact.elf");
+    let mut process = load(&elf, &[b"interact"], &[], [7; 16]).unwrap();
+    assert_eq!(
+        step_until_blocked(&mut process, &mut host),
+        StepStatus::Blocked
+    );
+    let screen = host.stdout.clone();
+    let saved = process.snapshot(&mut host, &screen).unwrap();
+    drop(process);
+
+    // Another host, a minute later.
+    let mut host = TestHost {
+        tty: true,
+        ticks: 60_000,
+        ..TestHost::default()
+    };
+    let (process, screen) = Process::restore(&saved, &mut host).unwrap();
+    let mut process = prepare(Ok(process)).unwrap();
+    host.stdout = screen;
+    host.input.extend(b"Ana\x7fn\r");
+    assert_eq!(
+        step_until_blocked(&mut process, &mut host),
+        StepStatus::Blocked
+    );
+    let saved = process.snapshot(&mut host, b"").unwrap();
+    let (process, _) = Process::restore(&saved, &mut host).unwrap();
+    let mut process = prepare(Ok(process)).unwrap();
+    host.input.extend(b"abq");
+    assert_eq!(
+        step_until_blocked(&mut process, &mut host),
+        StepStatus::Exited(Exit::Code(0))
+    );
+    let expected = "terminal 100x30\r\nname? Ana\x08 \x08n\r\nhello, Ann!\r\n\
+                    press keys, q to quit\r\nkey 97\r\nkey 98\r\nbye\r\n";
+    assert_eq!(String::from_utf8_lossy(&host.stdout), expected);
+}

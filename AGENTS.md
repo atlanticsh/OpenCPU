@@ -33,7 +33,7 @@ vision. Both are in Portuguese.
 | `crates/opencpu-lift-riscv` | RISC-V → IR lifter; riscv-tests, differential and `llvm-mc` tests |
 | `crates/opencpu-interp` | Reference IR interpreter (`no_std`), `Memory` trait |
 | `crates/opencpu-user` | User mode: ELF loader, syscalls, memory, fs, processes, signals, tty |
-| `crates/opencpu-cli` | `opencpu` binary (`opencpu run [--image TAR] [--cwd DIR] [--stats] [--strace] PROGRAM`) |
+| `crates/opencpu-cli` | `opencpu` binary (`opencpu run [--image TAR] [--cwd DIR] [-p PORT:GUEST] [--stats] [--strace] PROGRAM`, `opencpu run --snapshot FILE`, `opencpu snapshot -o FILE PROGRAM`) |
 | `crates/opencpu-wasm` | `wasm-bindgen` bindings (`GuestProcess`) for the browser |
 | `crates/opencpu-opt` | IR optimizer (forwarding, folding, dead writes and code) |
 | `crates/opencpu-backend-wasm` | IR → WebAssembly modules (the JIT's code generator); differential test under wasmtime |

@@ -11,6 +11,15 @@ against the same program's output under qemu-riscv64.
 
 ### Added
 
+- Snapshots: `Process::snapshot` saves the whole system (every process
+  and thread, memory with the pages processes share, the file system,
+  descriptors, pipes, `epoll`, `eventfd`, `timerfd`, `signalfd`,
+  signals, timers, the terminal) with a note for the host, and
+  `Process::restore` goes on from it, here or on another host; monotonic
+  clocks continue from the time it was saved. A system with an open
+  socket cannot be saved yet (`SnapshotError`).
+- `Process::waiting_for_input`: whether a thread waits for the keyboard.
+
 - The network beyond the guest (qemu's user-mode addresses: the guest is
   10.0.2.15, the host 10.0.2.2, DNS 10.0.2.3): TCP and UDP to addresses
   outside the guest go through new `Host` calls (`tcp_connect`,

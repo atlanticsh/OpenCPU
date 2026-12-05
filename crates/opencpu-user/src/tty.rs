@@ -286,6 +286,43 @@ impl Tty {
     }
 }
 
+// ---- Snapshots ----------------------------------------------------------
+
+use crate::snapshot::{Reader, Result as SnapResult, Writer};
+
+impl Tty {
+    pub(crate) fn save(&self, w: &mut Writer) {
+        for v in [self.iflag, self.oflag, self.cflag, self.lflag] {
+            w.u32(v);
+        }
+        w.u8(self.line);
+        w.buf.extend_from_slice(&self.cc);
+        w.usize(self.ready.len());
+        for line in &self.ready {
+            w.bytes(line);
+        }
+        w.bytes(&self.editing);
+    }
+
+    pub(crate) fn load(r: &mut Reader) -> SnapResult<Tty> {
+        let mut t = Tty {
+            iflag: r.u32()?,
+            oflag: r.u32()?,
+            cflag: r.u32()?,
+            lflag: r.u32()?,
+            line: r.u8()?,
+            cc: r.array::<NCCS>()?,
+            ..Tty::default()
+        };
+        t.ready.clear();
+        for _ in 0..r.len()? {
+            t.ready.push_back(r.bytes()?);
+        }
+        t.editing = r.bytes()?;
+        Ok(t)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

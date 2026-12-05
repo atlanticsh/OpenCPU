@@ -2160,3 +2160,18 @@ impl Process {
         self.names.inbound.remove(&id);
     }
 }
+
+impl Names {
+    /// No socket is open and no connection from outside is held: nothing
+    /// a snapshot would lose.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.inbound.is_empty()
+            && self.closed.borrow().is_empty()
+            && self.paths.values().all(|w| w.strong_count() == 0)
+            && self.abstract_names.values().all(|w| w.strong_count() == 0)
+            && self
+                .ports
+                .values()
+                .all(|l| l.iter().all(|w| w.strong_count() == 0))
+    }
+}

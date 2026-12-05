@@ -66,3 +66,20 @@ pub fn new() -> (End, End) {
         },
     )
 }
+
+/// A new end on an existing buffer, counted as an open end of its kind
+/// (restoring a snapshot).
+pub(crate) fn attach(buffer: &Rc<RefCell<Buffer>>, write: bool) -> End {
+    {
+        let mut b = buffer.borrow_mut();
+        if write {
+            b.writers += 1;
+        } else {
+            b.readers += 1;
+        }
+    }
+    End {
+        buffer: Rc::clone(buffer),
+        write,
+    }
+}
