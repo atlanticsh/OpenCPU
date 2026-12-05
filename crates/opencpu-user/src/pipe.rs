@@ -21,6 +21,9 @@ pub struct Buffer {
     /// edge-triggered `epoll` sees new data even if the pipe was already
     /// readable.
     pub generation: u64,
+    /// Bytes read out so far: where `data` starts in the stream, which
+    /// Unix sockets use to keep passed descriptors with their bytes.
+    pub consumed: u64,
 }
 
 /// One end of a pipe. Dropping it (when its description is closed for
@@ -50,6 +53,7 @@ pub fn new() -> (End, End) {
         readers: 1,
         writers: 1,
         generation: 0,
+        consumed: 0,
     }));
     (
         End {

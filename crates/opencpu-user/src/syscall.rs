@@ -195,7 +195,12 @@ pub(crate) mod nr {
     pub const TIMER_DELETE: u64 = 111;
     pub const CLOCK_GETRES: u64 = 114;
     pub const RT_SIGTIMEDWAIT: u64 = 137;
+    pub const SOCKET: u64 = 198;
     pub const SOCKETPAIR: u64 = 199;
+    pub const BIND: u64 = 200;
+    pub const LISTEN: u64 = 201;
+    pub const ACCEPT: u64 = 202;
+    pub const CONNECT: u64 = 203;
     pub const GETSOCKNAME: u64 = 204;
     pub const GETPEERNAME: u64 = 205;
     pub const SENDTO: u64 = 206;
@@ -203,6 +208,9 @@ pub(crate) mod nr {
     pub const SETSOCKOPT: u64 = 208;
     pub const GETSOCKOPT: u64 = 209;
     pub const SHUTDOWN: u64 = 210;
+    pub const SENDMSG: u64 = 211;
+    pub const RECVMSG: u64 = 212;
+    pub const ACCEPT4: u64 = 242;
     pub const EPOLL_PWAIT2: u64 = 441;
 }
 
@@ -335,14 +343,20 @@ pub(crate) fn dispatch(
             0..=7 => write_if_nonnull(p, a[1], &events::timespec(1)),
             _ => EINVAL,
         },
+        nr::SOCKET => socket::socket(p, a[0], a[1], a[2]),
         nr::SOCKETPAIR => socket::socketpair(p, a[0], a[1], a[3]),
-        nr::SENDTO => return socket::sendto(p, a[0] as i32, a[1], a[2], a[3]).into(),
-        nr::RECVFROM => {
-            return socket::recvfrom(p, a[0] as i32, a[1], a[2], a[3], a[4], a[5]).into();
-        }
+        nr::BIND => socket::bind(p, a[0] as i32, a[1], a[2]),
+        nr::LISTEN => socket::listen(p, a[0] as i32),
+        nr::CONNECT => socket::connect(p, a[0] as i32, a[1], a[2]),
+        nr::ACCEPT => return socket::accept(p, a[0] as i32, a[1], a[2], 0).into(),
+        nr::ACCEPT4 => return socket::accept(p, a[0] as i32, a[1], a[2], a[3]).into(),
+        nr::SENDTO => return socket::sendto(p, a).into(),
+        nr::RECVFROM => return socket::recvfrom(p, a).into(),
+        nr::SENDMSG => return socket::sendmsg(p, a[0] as i32, a[1], a[2]).into(),
+        nr::RECVMSG => return socket::recvmsg(p, a[0] as i32, a[1], a[2]).into(),
         nr::SHUTDOWN => socket::shutdown(p, a[0] as i32, a[1]),
         nr::GETSOCKOPT => socket::getsockopt(p, a[0] as i32, a[1], a[2], a[3], a[4]),
-        nr::SETSOCKOPT => socket::setsockopt(p, a[0] as i32, a[1]),
+        nr::SETSOCKOPT => socket::setsockopt(p, a[0] as i32, a[1], a[2], a[3], a[4]),
         nr::GETSOCKNAME | nr::GETPEERNAME => {
             socket::sockname(p, a[0] as i32, a[1], a[2], number == nr::GETPEERNAME)
         }

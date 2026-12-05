@@ -71,9 +71,16 @@ terminal widget.
   `SIGEV_THREAD_ID`), whose signals carry `SI_TIMER`, the
   `sigev_value` and overruns. Not the CPU-time ones (`ITIMER_VIRTUAL`,
   `ITIMER_PROF`).
-- Sockets: only `socketpair` (connected Unix stream sockets, which event
-  loops use to wake themselves) with `send`/`recv`, `MSG_PEEK`,
-  `MSG_DONTWAIT`, `MSG_NOSIGNAL`, `shutdown` and the basic socket options.
+- Sockets inside the guest: Unix stream and datagram sockets bound to
+  paths (socket files in the file system), to abstract names or unnamed
+  (`socketpair`), and TCP and UDP over loopback (`127.0.0.0/8`, `::1`,
+  IPv4 and IPv6): `socket`, `bind` (ports chosen as Linux does),
+  `listen`, `accept4`, `connect` (`EINPROGRESS` when non-blocking, as
+  over real TCP), `send`/`recv` and the `msg` variants, passing
+  descriptors (`SCM_RIGHTS`), `SO_PEERCRED`, `shutdown`, names, options,
+  and every socket in `poll`/`epoll`. Not yet: a network beyond the
+  machine (`ENETUNREACH`), `SOCK_SEQPACKET`, raw sockets, an enforced
+  backlog.
 - Signals: `rt_sigaction`, masks (`rt_sigprocmask`, `rt_sigsuspend`,
   `rt_sigpending`), handlers on a Linux-layout frame (`siginfo_t`,
   `ucontext_t`) returning through `rt_sigreturn`, so a handler can change
@@ -133,8 +140,9 @@ editing, raw mode, Ctrl-C and waiting for input. `fstest.c` exercises the
 file system (create, append, seek, `pread`, `dup`, links, rename, unlink of
 an open file, directories, errors, `/dev` files…); its output must match a
 real Linux kernel's, recorded under qemu-riscv64 in an empty directory.
-`proctest.c` does the same for processes, pipes and signals, and
-`sigtest.c` for fault handlers, `sigaltstack` and `siginfo`. With the
+`proctest.c` does the same for processes, pipes and signals,
+`sigtest.c` for fault handlers, `sigaltstack` and `siginfo`, and
+`socktest.c` for Unix, TCP and UDP sockets. With the
 `wasmtime` feature (on in a workspace build, through the CLI) each test
 also runs as `*_jit`, compiling every block from its first run.
 

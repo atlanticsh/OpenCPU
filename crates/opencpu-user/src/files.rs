@@ -369,6 +369,8 @@ fn openat(
                 }
                 target = Target::Host(1);
             }
+            // A socket's path is for connect, not open.
+            NodeKind::Socket => return ENXIO,
             _ if flags & O_DIRECTORY != 0 => return ENOTDIR,
             _ => {}
         }
@@ -501,10 +503,11 @@ fn read_fd(
         }
         _ if at.is_some() && !matches!(d.target, Target::Node(_)) => Err(ESPIPE.into()),
         Target::Pipe(ref end) => pipe_read(end, max, d.flags & O_NONBLOCK != 0, false),
-        Target::Socket(ref s) => match &s.borrow().rx {
-            Some(rx) => pipe_read(rx, max, d.flags & O_NONBLOCK != 0, false),
-            None => Ok(Vec::new()),
-        },
+        Target::Socket(ref s) => {
+            let (s, nonblock) = (Rc::clone(s), d.flags & O_NONBLOCK != 0);
+            drop(d);
+            crate::socket::read(&s, max, nonblock)
+        }
         Target::EventFd(ref e) => {
             events::eventfd_read(&mut e.borrow_mut(), max, d.flags & O_NONBLOCK != 0)
         }
@@ -539,6 +542,7 @@ fn read_fd(
                     buf
                 }
                 NodeKind::Device(Device::Tty) => Vec::new(),
+                NodeKind::Socket => return Err(ENXIO.into()),
             };
             if at.is_none() && matches!(p.fs.node(ino).kind, NodeKind::File(_)) {
                 d.offset += data.len() as u64;
@@ -634,14 +638,7 @@ fn write_fd(p: &mut Process, host: &mut dyn Host, fd: i32, data: &[u8], at: Opti
         Target::Socket(ref s) => {
             let (s, nonblock) = (Rc::clone(s), d.flags & O_NONBLOCK != 0);
             drop(d);
-            let s = s.borrow();
-            match &s.tx {
-                Some(tx) => pipe_write(p, tx, data, nonblock, true),
-                None => {
-                    p.signal_self(SigInfo::sender(SIGPIPE, SI_USER, p.pid));
-                    EPIPE
-                }
-            }
+            crate::socket::write(p, &s, data, nonblock)
         }
         Target::EventFd(ref e) => match events::eventfd_write(&mut e.borrow_mut(), data) {
             Some(r) => r,
@@ -674,6 +671,7 @@ fn write_fd(p: &mut Process, host: &mut dyn Host, fd: i32, data: &[u8], at: Opti
                     data.len() as i64
                 }
                 NodeKind::Device(_) => data.len() as i64,
+                NodeKind::Socket => ENXIO,
                 NodeKind::Dir { .. } => EISDIR,
                 NodeKind::Symlink(_) => EBADF,
             }
@@ -705,6 +703,7 @@ pub(crate) fn pipe_read(
         return Ok(b.data.iter().take(n).copied().collect());
     }
     b.generation += 1;
+    b.consumed += n as u64;
     Ok(b.data.drain(..n).collect())
 }
 
@@ -830,12 +829,7 @@ fn ioctl(p: &mut Process, host: &mut dyn Host, fd: i32, request: u64, arg: u64) 
     }
     let queued = match &description.borrow().target {
         Target::Pipe(end) if !end.write => Some(end.buffer.borrow().data.len()),
-        Target::Socket(s) => Some(
-            s.borrow()
-                .rx
-                .as_ref()
-                .map_or(0, |rx| rx.buffer.borrow().data.len()),
-        ),
+        Target::Socket(s) => Some(s.borrow().queued()),
         _ => None,
     };
     if let Some(n) = queued {

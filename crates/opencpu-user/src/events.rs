@@ -216,36 +216,47 @@ pub(crate) fn readiness(
         }
         Target::Socket(s) => {
             let s = s.borrow();
-            let mut changes = 0;
-            let rx = match &s.rx {
-                Some(rx) => {
-                    let b = rx.buffer.borrow();
-                    changes += b.generation;
-                    let m = read_side(&b);
-                    if m & POLLHUP != 0 {
-                        (m & !POLLHUP) | POLLIN | POLLRDHUP
-                    } else {
-                        m
+            r.generation = s.generation;
+            if s.is_listening() {
+                // Readable when a connection waits for accept.
+                r.mask = if s.pending() > 0 { POLLIN } else { 0 };
+            } else if s.kind == crate::socket::Kind::Dgram {
+                r.mask = POLLOUT | if s.datagrams() > 0 { POLLIN } else { 0 };
+            } else if let Some(stream) = &s.stream {
+                let mut changes = s.generation;
+                let rx = match &stream.rx {
+                    Some(rx) => {
+                        let b = rx.end.buffer.borrow();
+                        changes += b.generation;
+                        let m = read_side(&b);
+                        if m & POLLHUP != 0 {
+                            (m & !POLLHUP) | POLLIN | POLLRDHUP
+                        } else {
+                            m
+                        }
                     }
+                    None => POLLIN | POLLRDHUP,
+                };
+                let (tx, peer_gone) = match &stream.tx {
+                    Some(tx) => {
+                        let b = tx.end.buffer.borrow();
+                        changes += b.generation;
+                        (
+                            POLLOUT * u32::from(b.data.len() < pipe::CAPACITY || b.readers == 0),
+                            b.readers == 0,
+                        )
+                    }
+                    None => (0, true),
+                };
+                r.mask = rx | tx;
+                if rx & POLLRDHUP != 0 && peer_gone {
+                    r.mask |= POLLHUP;
                 }
-                None => POLLIN | POLLRDHUP,
-            };
-            let (tx, peer_gone) = match &s.tx {
-                Some(tx) => {
-                    let b = tx.buffer.borrow();
-                    changes += b.generation;
-                    (
-                        POLLOUT * u32::from(b.data.len() < pipe::CAPACITY || b.readers == 0),
-                        b.readers == 0,
-                    )
-                }
-                None => (0, true),
-            };
-            r.mask = rx | tx;
-            if rx & POLLRDHUP != 0 && peer_gone {
-                r.mask |= POLLHUP;
+                r.generation = changes;
+            } else {
+                // Not connected: writes would fail at once.
+                r.mask = POLLOUT;
             }
-            r.generation = changes;
         }
         Target::Host(host_fd) => {
             r.mask = POLLOUT;
