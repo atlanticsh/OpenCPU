@@ -1,6 +1,7 @@
 //! Sockets: Unix stream and datagram sockets (bound to paths, to names in
-//! the abstract namespace, or unnamed pairs), and TCP and UDP over loopback
-//! (`127.0.0.0/8` and `::1`), all inside the guest.
+//! the abstract namespace, or unnamed pairs), TCP and UDP over loopback
+//! (`127.0.0.0/8` and `::1`) inside the guest, and TCP and UDP to other
+//! addresses through the host's network.
 //!
 //! A socket is shared by the open file descriptions that refer to it
 //! (`dup`, `fork`), like a pipe. Names live in [`Names`], one table for
@@ -17,11 +18,19 @@
 //!
 //! Datagrams wait in the receiver's queue with the sender's address.
 //!
-//! Where it differs from Linux: there is no network beyond loopback yet
-//! (connecting elsewhere is `ENETUNREACH`); a listener's backlog is not
+//! The guest sees qemu's user-mode network: its address is 10.0.2.15, the
+//! host machine is 10.0.2.2 and the DNS resolver 10.0.2.3. Traffic to any
+//! address that is not the guest's own goes to the host's network calls
+//! ([`Host::tcp_connect`] and the others), each socket holding a handle of
+//! the host's; a host without a network answers `ENETUNREACH`. Waiting on
+//! such a socket retries, like waiting on a pipe, and the host waits on its
+//! network when every thread waits.
+//!
+//! Where it differs from Linux: a listener's backlog is not
 //! enforced; UDP to a closed port is dropped without an ICMP error; closed
 //! TCP connections leave no `TIME_WAIT`; `SOCK_SEQPACKET` and raw sockets
-//! are not supported.
+//! are not supported; the guest cannot listen on the host's network, and
+//! `FIONREAD` reports nothing buffered on a host connection.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -34,6 +43,7 @@ use crate::errno::*;
 use crate::fd::{Description, O_CLOEXEC, O_NONBLOCK, Shared, Target};
 use crate::files::{PIPE_FULL, pipe_read, pipe_write};
 use crate::fs::{Ino, NodeKind};
+use crate::host::{Host, NetStatus};
 use crate::pipe;
 use crate::process::{Process, UID};
 use crate::signal::{SI_USER, SIGPIPE, SigInfo};
@@ -88,8 +98,8 @@ const EOPNOTSUPP: i64 = -95;
 const EAFNOSUPPORT: i64 = -97;
 const EADDRINUSE: i64 = -98;
 const EADDRNOTAVAIL: i64 = -99;
-const ENETUNREACH: i64 = -101;
 const EISCONN: i64 = -106;
+const EALREADY: i64 = -114;
 const ENOTCONN: i64 = -107;
 const ECONNREFUSED: i64 = -111;
 const EINPROGRESS: i64 = -115;
@@ -102,6 +112,8 @@ const INBOX_MESSAGES: usize = 256;
 const MAX_UDP: usize = 65_507;
 /// Ephemeral ports, Linux's default range.
 const EPHEMERAL: std::ops::RangeInclusive<u16> = 32768..=60999;
+/// The guest's address on the network (qemu's user-mode one).
+const GUEST_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 
 pub(crate) type SocketRef = Rc<RefCell<Socket>>;
 
@@ -160,6 +172,24 @@ pub(crate) struct Stream {
     pub tx: Option<Channel>,
 }
 
+/// A TCP connection or UDP socket of the host's, by its handle.
+#[derive(Debug)]
+struct Remote {
+    handle: u64,
+    /// `connect` has reported the connection open: Linux answers 0 to
+    /// the first `connect` after the connection opened, `EISCONN` after.
+    confirmed: bool,
+    /// Where the handle goes once the socket is gone, for the next
+    /// [`Process::step`] to close it (dropping has no host to call).
+    closed: Rc<RefCell<Vec<u64>>>,
+}
+
+impl Drop for Remote {
+    fn drop(&mut self) {
+        self.closed.borrow_mut().push(self.handle);
+    }
+}
+
 #[derive(Debug)]
 struct Datagram {
     from: Addr,
@@ -190,6 +220,8 @@ pub(crate) struct Socket {
     /// The other socket of an unnamed datagram pair (`socketpair`), its
     /// destination.
     pair: Option<Weak<RefCell<Socket>>>,
+    /// Its connection (TCP) or socket (UDP) on the host's network.
+    remote: Option<Remote>,
 }
 
 impl Socket {
@@ -207,7 +239,13 @@ impl Socket {
             cred,
             peer_cred: None,
             pair: None,
+            remote: None,
         }
+    }
+
+    /// The handle of its connection or socket on the host's network.
+    pub fn remote(&self) -> Option<u64> {
+        self.remote.as_ref().map(|r| r.handle)
     }
 
     pub fn is_listening(&self) -> bool {
@@ -263,6 +301,8 @@ pub(crate) struct Names {
     ports: HashMap<(Kind, u16), Vec<Weak<RefCell<Socket>>>>,
     next_port: u16,
     next_autobind: u32,
+    /// Host handles of sockets that are gone, to close.
+    pub closed: Rc<RefCell<Vec<u64>>>,
 }
 
 impl Names {
@@ -323,9 +363,11 @@ fn canonical(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Whether `ip` is the guest itself: loopback, its own address, or
+/// "any" (which means the machine itself as a destination, as on Linux).
 fn is_local(ip: IpAddr) -> bool {
     let ip = canonical(ip);
-    ip.is_loopback() || ip.is_unspecified()
+    ip.is_loopback() || ip.is_unspecified() || ip == IpAddr::V4(GUEST_IP)
 }
 
 /// `ip` as a socket of `domain` sees it (IPv4 as mapped IPv6 in IPv6).
@@ -515,13 +557,10 @@ fn unix_target(p: &mut Process, addr: &Addr) -> Result<SocketRef, i64> {
     weak.and_then(|w| w.upgrade()).ok_or(ECONNREFUSED)
 }
 
-/// A destination address on this machine, or `ENETUNREACH`: 0.0.0.0 and
-/// :: mean the machine itself, as on Linux.
-fn local_dest(sa: SocketAddr) -> Result<SocketAddr, i64> {
-    if !is_local(sa.ip()) {
-        return Err(ENETUNREACH);
-    }
-    Ok(match sa.ip() {
+/// A destination on this machine as an address sockets are bound to:
+/// 0.0.0.0 and :: mean the machine itself, as on Linux.
+fn local_dest(sa: SocketAddr) -> SocketAddr {
+    match sa.ip() {
         IpAddr::V4(ip) if ip.is_unspecified() => {
             SocketAddr::new(Ipv4Addr::LOCALHOST.into(), sa.port())
         }
@@ -529,7 +568,57 @@ fn local_dest(sa: SocketAddr) -> Result<SocketAddr, i64> {
             SocketAddr::new(Ipv6Addr::LOCALHOST.into(), sa.port())
         }
         _ => sa,
-    })
+    }
+}
+
+/// An address on the host's network as the host takes it (IPv4-mapped
+/// IPv6 addresses as IPv4).
+fn outside(sa: SocketAddr) -> SocketAddr {
+    SocketAddr::new(canonical(sa.ip()), sa.port())
+}
+
+/// A new handle's holder, closed through `p.names` when dropped.
+fn remote(p: &Process, handle: u64) -> Remote {
+    Remote {
+        handle,
+        confirmed: false,
+        closed: Rc::clone(&p.names.closed),
+    }
+}
+
+/// What the host says of a socket's connection, if it has one.
+fn remote_status(host: &mut dyn Host, s: &SocketRef) -> Option<NetStatus> {
+    let handle = s.borrow().remote()?;
+    Some(host.net_poll(handle))
+}
+
+/// Writes to a host connection the way `pipe_write` writes to a pipe: a
+/// blocking write that only partly fits records its progress and returns
+/// `PIPE_FULL` to be retried for the rest.
+fn remote_write(
+    p: &mut Process,
+    host: &mut dyn Host,
+    handle: u64,
+    data: &[u8],
+    nonblock: bool,
+    sigpipe: bool,
+) -> i64 {
+    match host.net_send(handle, data, None) {
+        EAGAIN if nonblock => EAGAIN,
+        EAGAIN => PIPE_FULL,
+        EPIPE => {
+            if sigpipe {
+                p.signal_self(SigInfo::sender(SIGPIPE, SI_USER, p.pid));
+            }
+            EPIPE
+        }
+        n if n < 0 => n,
+        n if !nonblock && (n as usize) < data.len() => {
+            p.write_progress += n as usize;
+            PIPE_FULL
+        }
+        n => n,
+    }
 }
 
 /// Gives an unbound internet socket an ephemeral port on `ip`.
@@ -782,7 +871,12 @@ pub(crate) fn listen(p: &mut Process, fd: i32) -> i64 {
     };
     let (domain, kind, bound, connected) = {
         let b = s.borrow();
-        (b.domain, b.kind, b.local.is_some(), b.stream.is_some())
+        (
+            b.domain,
+            b.kind,
+            b.local.is_some(),
+            b.stream.is_some() || b.remote.is_some(),
+        )
     };
     if kind != Kind::Stream {
         return EOPNOTSUPP;
@@ -810,30 +904,39 @@ pub(crate) fn listen(p: &mut Process, fd: i32) -> i64 {
 }
 
 /// `connect(fd, addr, len)`.
-pub(crate) fn connect(p: &mut Process, fd: i32, addr: u64, len: u64) -> i64 {
-    let (s, nonblock) = match socket_of(p, fd) {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
+pub(crate) fn connect(
+    p: &mut Process,
+    host: &mut dyn Host,
+    fd: i32,
+    addr: u64,
+    len: u64,
+) -> Result<i64, SyscallResult> {
+    let (s, nonblock) = socket_of(p, fd)?;
     let (domain, kind) = {
         let b = s.borrow();
         (b.domain, b.kind)
     };
-    let a = match read_addr(p, addr, len, domain) {
-        Ok(a) => a,
-        Err(e) => return e,
-    };
-    match kind {
+    if kind == Kind::Stream && s.borrow().remote.is_some() {
+        // Again, while (or after) a host connection opens.
+        return connect_pending(host, &s, nonblock);
+    }
+    let a = read_addr(p, addr, len, domain)?;
+    Ok(match kind {
         Kind::Dgram => connect_dgram(p, &s, a),
         Kind::Stream => {
             {
                 let b = s.borrow();
                 if b.stream.is_some() {
-                    return EISCONN;
+                    return Ok(EISCONN);
                 }
                 if b.listen.is_some() {
-                    return EINVAL;
+                    return Ok(EINVAL);
                 }
+            }
+            if let Addr::Inet(sa) = a
+                && !is_local(sa.ip())
+            {
+                return connect_remote(p, host, &s, sa, nonblock);
             }
             match connect_stream(p, &s, a) {
                 // A TCP connection is never complete when a non-blocking
@@ -843,7 +946,68 @@ pub(crate) fn connect(p: &mut Process, fd: i32, addr: u64, len: u64) -> i64 {
                 Err(e) => e,
             }
         }
+    })
+}
+
+/// Opens a TCP connection on the host's network, from the guest's address.
+fn connect_remote(
+    p: &mut Process,
+    host: &mut dyn Host,
+    s: &SocketRef,
+    dest: SocketAddr,
+    nonblock: bool,
+) -> Result<i64, SyscallResult> {
+    if let Err(e) = autobind(p, s, GUEST_IP.into()) {
+        return Ok(e);
     }
+    let handle = match host.tcp_connect(outside(dest)) {
+        Ok(h) => h,
+        Err(e) => return Ok(e),
+    };
+    let mut b = s.borrow_mut();
+    let domain = b.domain;
+    b.remote = Some(remote(p, handle));
+    b.peer = Some(Addr::Inet(SocketAddr::new(
+        in_domain(dest.ip(), domain),
+        dest.port(),
+    )));
+    b.generation += 1;
+    drop(b);
+    if nonblock {
+        return Ok(EINPROGRESS);
+    }
+    connect_pending(host, s, false)
+}
+
+/// `connect` on a socket whose host connection was started: a blocking
+/// one waits for it to open; after a non-blocking one, `EALREADY` while
+/// it opens, then 0 once and `EISCONN` after, as on Linux. A connection
+/// that failed reports its error once and leaves the socket unconnected.
+fn connect_pending(
+    host: &mut dyn Host,
+    s: &SocketRef,
+    nonblock: bool,
+) -> Result<i64, SyscallResult> {
+    let status = remote_status(host, s).expect("a host connection");
+    let mut b = s.borrow_mut();
+    if status.error != 0 {
+        b.remote = None;
+        b.peer = None;
+        b.generation += 1;
+        return Ok(status.error);
+    }
+    let r = b.remote.as_mut().expect("checked above");
+    if status.connected {
+        return Ok(if std::mem::replace(&mut r.confirmed, true) {
+            EISCONN
+        } else {
+            0
+        });
+    }
+    if nonblock {
+        return Ok(EALREADY);
+    }
+    Err(SyscallResult::Block(BlockReason::Retry))
 }
 
 fn connect_dgram(p: &mut Process, s: &SocketRef, a: Addr) -> i64 {
@@ -863,11 +1027,17 @@ fn connect_dgram(p: &mut Process, s: &SocketRef, a: Addr) -> i64 {
             Err(e) => e,
         },
         Addr::Inet(sa) => {
-            let dest = match local_dest(sa) {
-                Ok(d) => d,
-                Err(e) => return e,
+            let dest = if is_local(sa.ip()) {
+                local_dest(sa)
+            } else {
+                sa
             };
-            if let Err(e) = autobind(p, s, dest.ip()) {
+            let from = if is_local(dest.ip()) {
+                dest.ip()
+            } else {
+                GUEST_IP.into()
+            };
+            if let Err(e) = autobind(p, s, from) {
                 return e;
             }
             s.borrow_mut().peer = Some(Addr::Inet(SocketAddr::new(
@@ -894,7 +1064,7 @@ fn connect_stream(p: &mut Process, s: &SocketRef, a: Addr) -> Result<(), i64> {
             (t, local, a.clone())
         }
         Addr::Inet(sa) => {
-            let dest = local_dest(*sa)?;
+            let dest = local_dest(*sa);
             let listener = p
                 .names
                 .on_port(Kind::Stream, dest.port())
@@ -998,8 +1168,10 @@ struct Received {
 }
 
 /// Sends `data` (and descriptors) on `s`, to `dest` or its peer.
+#[allow(clippy::too_many_arguments)]
 fn send(
     p: &mut Process,
+    host: &mut dyn Host,
     s: &SocketRef,
     nonblock: bool,
     data: &[u8],
@@ -1016,13 +1188,14 @@ fn send(
         return Ok(EINVAL);
     }
     match kind {
-        Kind::Stream => send_stream(p, s, nonblock, data, fds, flags),
-        Kind::Dgram => send_dgram(p, s, nonblock, data, dest, fds),
+        Kind::Stream => send_stream(p, host, s, nonblock, data, fds, flags),
+        Kind::Dgram => send_dgram(p, host, s, nonblock, data, dest, fds),
     }
 }
 
 fn send_stream(
     p: &mut Process,
+    host: &mut dyn Host,
     s: &SocketRef,
     nonblock: bool,
     data: &[u8],
@@ -1030,6 +1203,22 @@ fn send_stream(
     flags: u64,
 ) -> Result<i64, SyscallResult> {
     let sigpipe = flags & MSG_NOSIGNAL == 0;
+    let remote_handle = s.borrow().remote();
+    if let Some(handle) = remote_handle {
+        let done = p.write_progress.min(data.len());
+        s.borrow_mut().generation += 1;
+        return match remote_write(p, host, handle, &data[done..], nonblock, sigpipe) {
+            PIPE_FULL => Err(SyscallResult::Block(BlockReason::Retry)),
+            n if n < 0 => {
+                p.write_progress = 0;
+                Ok(if done > 0 { done as i64 } else { n })
+            }
+            n => {
+                p.write_progress = 0;
+                Ok(done as i64 + n)
+            }
+        };
+    }
     let b = s.borrow();
     let pipe_err = |p: &mut Process| {
         if sigpipe {
@@ -1085,6 +1274,7 @@ fn send_stream(
 
 fn send_dgram(
     p: &mut Process,
+    host: &mut dyn Host,
     s: &SocketRef,
     nonblock: bool,
     data: &[u8],
@@ -1108,10 +1298,10 @@ fn send_dgram(
             if data.len() > MAX_UDP {
                 return Ok(EMSGSIZE);
             }
-            let dest = match local_dest(sa) {
-                Ok(d) => d,
-                Err(e) => return Ok(e),
-            };
+            if !is_local(sa.ip()) {
+                return send_remote(p, host, s, nonblock, data, sa);
+            }
+            let dest = local_dest(sa);
             let from = match autobind(p, s, dest.ip()) {
                 Ok(a) => a,
                 Err(e) => return Ok(e),
@@ -1151,6 +1341,36 @@ fn send_dgram(
             };
             deliver_unix(s, &t, nonblock, data, fds)
         }
+    }
+}
+
+/// Sends a datagram on the host's network, from the guest's address
+/// through the socket's host UDP socket (opened on first use).
+fn send_remote(
+    p: &mut Process,
+    host: &mut dyn Host,
+    s: &SocketRef,
+    nonblock: bool,
+    data: &[u8],
+    dest: SocketAddr,
+) -> Result<i64, SyscallResult> {
+    if let Err(e) = autobind(p, s, GUEST_IP.into()) {
+        return Ok(e);
+    }
+    let existing = s.borrow().remote();
+    let handle = match existing {
+        Some(h) => h,
+        None => match host.udp_open() {
+            Ok(h) => {
+                s.borrow_mut().remote = Some(remote(p, h));
+                h
+            }
+            Err(e) => return Ok(e),
+        },
+    };
+    match host.net_send(handle, data, Some(outside(dest))) {
+        EAGAIN if !nonblock => Err(SyscallResult::Block(BlockReason::Retry)),
+        n => Ok(n),
     }
 }
 
@@ -1195,11 +1415,46 @@ fn deliver_unix(
 }
 
 /// Receives up to `max` bytes from `s`.
-fn recv(s: &SocketRef, nonblock: bool, max: usize, flags: u64) -> Result<Received, SyscallResult> {
+fn recv(
+    host: &mut dyn Host,
+    s: &SocketRef,
+    nonblock: bool,
+    max: usize,
+    flags: u64,
+) -> Result<Received, SyscallResult> {
     let nonblock = nonblock || flags & MSG_DONTWAIT != 0;
     let peek = flags & MSG_PEEK != 0;
     let kind = s.borrow().kind;
+    let wait = || {
+        Err(if nonblock {
+            EAGAIN.into()
+        } else {
+            SyscallResult::Block(BlockReason::Retry)
+        })
+    };
     match kind {
+        Kind::Stream if s.borrow().remote.is_some() => {
+            let handle = s.borrow().remote().expect("checked above");
+            let mut data = vec![0; max];
+            let (n, _) = host.net_recv(handle, &mut data, peek);
+            // Each try counts as a change, so that edge-triggered `epoll`
+            // reports data that arrives after a read found none.
+            s.borrow_mut().generation += 1;
+            match n {
+                EAGAIN => wait(),
+                n if n < 0 => Err(n.into()),
+                n => {
+                    data.truncate(n as usize);
+                    Ok(Received {
+                        full: data.len(),
+                        data,
+                        from: None,
+                        fds: Vec::new(),
+                        truncated: false,
+                    })
+                }
+            }
+        }
         Kind::Stream => {
             let b = s.borrow();
             let Some(stream) = &b.stream else {
@@ -1255,13 +1510,19 @@ fn recv(s: &SocketRef, nonblock: bool, max: usize, flags: u64) -> Result<Receive
             })
         }
         Kind::Dgram => {
+            let (empty, remote_handle) = {
+                let b = s.borrow();
+                (b.inbox.is_empty(), b.remote())
+            };
+            if empty && let Some(handle) = remote_handle {
+                return recv_remote(host, s, handle, max, peek).or_else(|e| match e {
+                    EAGAIN => wait(),
+                    e => Err(e.into()),
+                });
+            }
             let mut b = s.borrow_mut();
             let Some(front) = b.inbox.front() else {
-                return Err(if nonblock {
-                    EAGAIN.into()
-                } else {
-                    SyscallResult::Block(BlockReason::Retry)
-                });
+                return wait();
             };
             let full = front.data.len();
             let n = max.min(full);
@@ -1284,20 +1545,80 @@ fn recv(s: &SocketRef, nonblock: bool, max: usize, flags: u64) -> Result<Receive
     }
 }
 
+/// Receives a datagram from the host's network. A connected socket takes
+/// datagrams from its peer only: others are dropped.
+fn recv_remote(
+    host: &mut dyn Host,
+    s: &SocketRef,
+    handle: u64,
+    max: usize,
+    peek: bool,
+) -> Result<Received, i64> {
+    let (domain, peer) = {
+        let mut b = s.borrow_mut();
+        b.generation += 1;
+        (b.domain, b.peer.clone())
+    };
+    let mut buf = vec![0; MAX_UDP + 1];
+    loop {
+        let (n, from) = host.net_recv(handle, &mut buf, peek);
+        if n < 0 {
+            return Err(n);
+        }
+        let from = from.map_or(Addr::Unnamed, |a| {
+            Addr::Inet(SocketAddr::new(in_domain(a.ip(), domain), a.port()))
+        });
+        if let Some(Addr::Inet(_)) = peer
+            && Some(&from) != peer.as_ref()
+        {
+            if peek {
+                // Drop it so the peek can see past it.
+                host.net_recv(handle, &mut buf, false);
+            }
+            continue;
+        }
+        let full = n as usize;
+        let data = buf[..full.min(max)].to_vec();
+        return Ok(Received {
+            truncated: data.len() < full,
+            data,
+            full,
+            from: Some(from),
+            fds: Vec::new(),
+        });
+    }
+}
+
 /// `read` on a socket.
-pub(crate) fn read(s: &SocketRef, max: usize, nonblock: bool) -> Result<Vec<u8>, SyscallResult> {
-    Ok(recv(s, nonblock, max, 0)?.data)
+pub(crate) fn read(
+    host: &mut dyn Host,
+    s: &SocketRef,
+    max: usize,
+    nonblock: bool,
+) -> Result<Vec<u8>, SyscallResult> {
+    Ok(recv(host, s, nonblock, max, 0)?.data)
 }
 
 /// `write` on a socket. For a stream, the caller has already left out
 /// what an earlier, blocked attempt wrote (`write_progress`), as for a
 /// pipe.
-pub(crate) fn write(p: &mut Process, s: &SocketRef, data: &[u8], nonblock: bool) -> i64 {
+pub(crate) fn write(
+    p: &mut Process,
+    host: &mut dyn Host,
+    s: &SocketRef,
+    data: &[u8],
+    nonblock: bool,
+) -> i64 {
     if s.borrow().kind == Kind::Dgram {
-        return match send_dgram(p, s, nonblock, data, None, Vec::new()) {
+        return match send_dgram(p, host, s, nonblock, data, None, Vec::new()) {
             Ok(n) => n,
             Err(_) => PIPE_FULL,
         };
+    }
+    let remote_handle = s.borrow().remote();
+    if let Some(handle) = remote_handle {
+        s.borrow_mut().generation += 1;
+        return remote_write(p, host, handle, data, nonblock, true);
     }
     let b = s.borrow();
     let tx = match &b.stream {
@@ -1316,7 +1637,11 @@ pub(crate) fn write(p: &mut Process, s: &SocketRef, data: &[u8], nonblock: bool)
 }
 
 /// `sendto(fd, buf, len, flags, addr, addrlen)`.
-pub(crate) fn sendto(p: &mut Process, a: [u64; 6]) -> Result<i64, SyscallResult> {
+pub(crate) fn sendto(
+    p: &mut Process,
+    host: &mut dyn Host,
+    a: [u64; 6],
+) -> Result<i64, SyscallResult> {
     let (s, nonblock) = socket_of(p, a[0] as i32)?;
     let data = read_guest(p, a[1], a[2])?;
     let dest = if a[4] != 0 && s.borrow().kind == Kind::Dgram {
@@ -1324,14 +1649,18 @@ pub(crate) fn sendto(p: &mut Process, a: [u64; 6]) -> Result<i64, SyscallResult>
     } else {
         None
     };
-    send(p, &s, nonblock, &data, dest, Vec::new(), a[3])
+    send(p, host, &s, nonblock, &data, dest, Vec::new(), a[3])
 }
 
 /// `recvfrom(fd, buf, len, flags, addr, addrlen)`.
-pub(crate) fn recvfrom(p: &mut Process, a: [u64; 6]) -> Result<i64, SyscallResult> {
+pub(crate) fn recvfrom(
+    p: &mut Process,
+    host: &mut dyn Host,
+    a: [u64; 6],
+) -> Result<i64, SyscallResult> {
     let (s, nonblock) = socket_of(p, a[0] as i32)?;
     let flags = a[3];
-    let r = recv(&s, nonblock, (a[2] as usize).min(1 << 20), flags)?;
+    let r = recv(host, &s, nonblock, (a[2] as usize).min(1 << 20), flags)?;
     let domain = s.borrow().domain;
     if let Some(from) = &r.from {
         write_addr(p, a[4], a[5], &addr_bytes(from, domain))?;
@@ -1383,6 +1712,7 @@ fn read_msghdr(p: &mut Process, msg: u64) -> Result<MsgHdr, i64> {
 /// `sendmsg(fd, msg, flags)`, with `SCM_RIGHTS` on Unix sockets.
 pub(crate) fn sendmsg(
     p: &mut Process,
+    host: &mut dyn Host,
     fd: i32,
     msg: u64,
     flags: u64,
@@ -1428,12 +1758,13 @@ pub(crate) fn sendmsg(
             at += len.next_multiple_of(8);
         }
     }
-    send(p, &s, nonblock, &data, dest, fds, flags)
+    send(p, host, &s, nonblock, &data, dest, fds, flags)
 }
 
 /// `recvmsg(fd, msg, flags)`, giving received descriptors to this process.
 pub(crate) fn recvmsg(
     p: &mut Process,
+    host: &mut dyn Host,
     fd: i32,
     msg: u64,
     flags: u64,
@@ -1441,7 +1772,7 @@ pub(crate) fn recvmsg(
     let (s, nonblock) = socket_of(p, fd)?;
     let m = read_msghdr(p, msg)?;
     let room: u64 = m.iov.iter().map(|(_, len)| len).sum();
-    let r = recv(&s, nonblock, (room as usize).min(1 << 20), flags)?;
+    let r = recv(host, &s, nonblock, (room as usize).min(1 << 20), flags)?;
     let mut done = 0;
     for (base, len) in &m.iov {
         if done >= r.data.len() {
@@ -1523,13 +1854,22 @@ pub(crate) fn recvmsg(
 }
 
 /// `shutdown(fd, how)`: `SHUT_RD`, `SHUT_WR` or `SHUT_RDWR`.
-pub(crate) fn shutdown(p: &mut Process, fd: i32, how: u64) -> i64 {
+pub(crate) fn shutdown(p: &mut Process, host: &mut dyn Host, fd: i32, how: u64) -> i64 {
     let s = match socket_of(p, fd) {
         Ok((s, _)) => s,
         Err(e) => return e,
     };
     let mut b = s.borrow_mut();
     b.generation += 1;
+    if b.kind == Kind::Stream
+        && let Some(handle) = b.remote()
+    {
+        if how > 2 {
+            return EINVAL;
+        }
+        host.net_shutdown(handle, how as i32);
+        return 0;
+    }
     let Some(stream) = &mut b.stream else {
         return ENOTCONN;
     };
@@ -1557,7 +1897,7 @@ pub(crate) fn sockname(p: &mut Process, fd: i32, addr: u64, addrlen: u64, peer: 
         let b = s.borrow();
         let a = if peer {
             let connected = match b.kind {
-                Kind::Stream => b.stream.is_some(),
+                Kind::Stream => b.stream.is_some() || b.remote.is_some(),
                 Kind::Dgram => b.peer.is_some() || pair_peer(&s).is_some(),
             };
             if !connected {
@@ -1578,6 +1918,7 @@ pub(crate) fn sockname(p: &mut Process, fd: i32, addr: u64, addrlen: u64, peer: 
 /// `getsockopt(fd, level, name, value, len)`.
 pub(crate) fn getsockopt(
     p: &mut Process,
+    host: &mut dyn Host,
     fd: i32,
     level: u64,
     name: u64,
@@ -1588,6 +1929,20 @@ pub(crate) fn getsockopt(
         Ok(s) => s,
         Err(e) => return e,
     };
+    // A host connection that failed: its error, reported once (it then
+    // leaves the socket unconnected, as on Linux).
+    let mut error = 0;
+    if (level, name) == (SOL_SOCKET, SO_ERROR)
+        && s.borrow().kind == Kind::Stream
+        && let Some(status) = remote_status(host, &s)
+        && status.error != 0
+    {
+        let mut b = s.borrow_mut();
+        b.remote = None;
+        b.peer = None;
+        b.generation += 1;
+        error = -status.error as u32;
+    }
     let v: Vec<u8> = {
         let b = s.borrow();
         let int = |v: u32| v.to_le_bytes().to_vec();
@@ -1596,7 +1951,7 @@ pub(crate) fn getsockopt(
                 Kind::Stream => SOCK_STREAM as u32,
                 Kind::Dgram => SOCK_DGRAM as u32,
             }),
-            (SOL_SOCKET, SO_ERROR) => int(0),
+            (SOL_SOCKET, SO_ERROR) => int(error),
             (SOL_SOCKET, SO_ACCEPTCONN) => int(u32::from(b.listen.is_some())),
             (SOL_SOCKET, SO_DOMAIN) => int(u32::from(match b.domain {
                 Domain::Unix => AF_UNIX,

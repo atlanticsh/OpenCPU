@@ -407,6 +407,11 @@ impl Process {
             crate::files::pump_tty(self, host);
         }
         self.fire_timers(host);
+        // Host connections of sockets that are gone.
+        let closed = std::mem::take(&mut *self.names.closed.borrow_mut());
+        for handle in closed {
+            host.net_close(handle);
+        }
         // Input may have arrived: keyboard readers get another try.
         self.for_each_thread(|state| {
             if *state == State::Blocked(BlockReason::HostInput) {

@@ -3,7 +3,7 @@
 # come from running them under qemu-riscv64.
 #
 # args.s and illegal.s: static RV64IC executables without libc (clang, ld.lld).
-# hello.c, interact.c, fstest.c, proctest.c, memtest.c, threadtest.c, evtest.c, sigtest.c and socktest.c: static, linked against musl. Set MUSL to an unpacked Alpine
+# hello.c, interact.c, fstest.c, proctest.c, memtest.c, threadtest.c, evtest.c, sigtest.c, socktest.c and nettest.c: static, linked against musl. Set MUSL to an unpacked Alpine
 # riscv64 musl-dev package and COMPILER_RT to libclang_rt.builtins-riscv64.a
 # from Alpine's compiler-rt package; without them the C programs are kept as
 # they are. interact.elf needs a terminal, so it has no recorded output.
@@ -24,7 +24,7 @@ done
 
 if [ -n "${MUSL:-}" ] && [ -n "${COMPILER_RT:-}" ]; then
     lib="$MUSL/usr/lib"
-    for c in hello interact fstest proctest memtest threadtest evtest sigtest socktest; do
+    for c in hello interact fstest proctest memtest threadtest evtest sigtest socktest nettest; do
         clang --target=riscv64-linux-musl -march=rv64gc -mabi=lp64d -O2 \
             -nostdlib -static -fuse-ld=lld -isystem "$MUSL/usr/include" \
             "$lib/crt1.o" "$lib/crti.o" "$c.c" "$lib/libc.a" "$COMPILER_RT" "$lib/crtn.o" \
@@ -79,3 +79,17 @@ status=0
 "$QEMU" ./sigtest.elf > sigtest.out 2> sigtest.err || status=$?
 echo "$status" > sigtest.status
 rm -f sigtest.err
+
+# nettest talks to an echo server on this machine's loopback (10.0.2.2 in
+# OpenCPU's tests); the ports change from run to run, the output does not.
+fifo=$(mktemp -u)
+mkfifo "$fifo"
+python3 echo-server.py > "$fifo" &
+server=$!
+read -r port closed < "$fifo"
+rm "$fifo"
+status=0
+"$QEMU" ./nettest.elf 127.0.0.1 "$port" "$closed" > nettest.out 2> nettest.err || status=$?
+echo "$status" > nettest.status
+kill "$server"
+rm -f nettest.err

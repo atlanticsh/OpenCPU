@@ -506,7 +506,7 @@ fn read_fd(
         Target::Socket(ref s) => {
             let (s, nonblock) = (Rc::clone(s), d.flags & O_NONBLOCK != 0);
             drop(d);
-            crate::socket::read(&s, max, nonblock)
+            crate::socket::read(host, &s, max, nonblock)
         }
         Target::EventFd(ref e) => {
             events::eventfd_read(&mut e.borrow_mut(), max, d.flags & O_NONBLOCK != 0)
@@ -638,7 +638,7 @@ fn write_fd(p: &mut Process, host: &mut dyn Host, fd: i32, data: &[u8], at: Opti
         Target::Socket(ref s) => {
             let (s, nonblock) = (Rc::clone(s), d.flags & O_NONBLOCK != 0);
             drop(d);
-            crate::socket::write(p, &s, data, nonblock)
+            crate::socket::write(p, host, &s, data, nonblock)
         }
         Target::EventFd(ref e) => match events::eventfd_write(&mut e.borrow_mut(), data) {
             Some(r) => r,

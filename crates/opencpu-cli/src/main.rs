@@ -7,11 +7,12 @@
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{IsTerminal, Read, Write};
+use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use opencpu_interp::InterpError;
-use opencpu_user::{Exit, Fs, Host, Process, ROOT, StepStatus, WOULD_BLOCK};
+use opencpu_user::{Exit, Fs, Host, HostNet, NetStatus, Process, ROOT, StepStatus, WOULD_BLOCK};
 
 const USAGE: &str = "\
 Usage: opencpu run [OPTIONS] PROGRAM [ARGS...]
@@ -19,8 +20,12 @@ Usage: opencpu run [OPTIONS] PROGRAM [ARGS...]
 Runs a RISC-V 64-bit Linux executable (RV64GC) through the OpenCPU
 translator: blocks are interpreted, and hot ones compiled to WebAssembly
 and run by wasmtime. The program sees an in-memory file system with
-/dev, /tmp, /home and /proc, plus the contents of --image if given. A
-dynamically linked program needs its loader and libraries in the image.
+/dev, /tmp, /home, /etc and /proc, plus the contents of --image if given.
+A dynamically linked program needs its loader and libraries in the image.
+
+The program reaches the network through this machine's: 10.0.2.2 is this
+machine (its loopback), and DNS queries to 10.0.2.3 go to the resolver in
+/etc/resolv.conf, as in qemu's user-mode network.
 
 Options:
   --image FILE.tar  fill the file system from a tar archive; PROGRAM may then
@@ -110,28 +115,75 @@ fn stdin_ready(timeout_ms: i32) -> bool {
     true
 }
 
-/// Runs the guest; while every process waits, sleeps until there is input
-/// or a guest timer expires.
+/// Waits up to `timeout_ms` (-1: forever) for input on stdin (if `stdin`)
+/// or for the network's sockets: data to read, or room to write where a
+/// write found none.
+#[cfg(unix)]
+fn wait_input(stdin: bool, net: &[(i32, bool)], timeout_ms: i32) {
+    let mut fds: Vec<libc::pollfd> = net
+        .iter()
+        .map(|&(fd, write)| libc::pollfd {
+            fd,
+            events: libc::POLLIN | if write { libc::POLLOUT } else { 0 },
+            revents: 0,
+        })
+        .collect();
+    if stdin {
+        fds.push(libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+    }
+    if fds.is_empty() {
+        if timeout_ms > 0 {
+            std::thread::sleep(Duration::from_millis(timeout_ms as u64));
+        }
+        return;
+    }
+    // SAFETY: polls `fds.len()` valid pollfds.
+    unsafe {
+        libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms);
+    }
+}
+
+#[cfg(not(unix))]
+fn wait_input(_stdin: bool, _net: &[(i32, bool)], timeout_ms: i32) {
+    // No way to wait on sockets here: look again soon.
+    let ms = if timeout_ms < 0 {
+        10
+    } else {
+        timeout_ms.min(10)
+    };
+    std::thread::sleep(Duration::from_millis(ms as u64));
+}
+
+/// Runs the guest; while every process waits, sleeps until there is input,
+/// network traffic or a guest timer expires.
 fn run(process: &mut Process, host: &mut LocalHost) -> Result<Exit, InterpError> {
     loop {
         match process.step(host, 100_000)? {
             StepStatus::Exited(exit) => return Ok(exit),
             StepStatus::Running => {}
             StepStatus::Blocked => {
-                let timeout = match process.timer_deadline() {
+                #[cfg(unix)]
+                let net = host.net.fds();
+                #[cfg(not(unix))]
+                let net: Vec<(i32, bool)> = Vec::new();
+                let mut timeout = match process.timer_deadline() {
                     Some(deadline) => {
                         let now = host.start.elapsed().as_nanos() as i128;
                         ((deadline - now).max(0) / 1_000_000 + 1).min(i128::from(i32::MAX)) as i32
                     }
-                    None if host.interactive => -1,
+                    None if host.interactive || !net.is_empty() => -1,
                     // Waiting on each other with no timer: let the guest spin.
                     None => 0,
                 };
-                if host.interactive {
-                    stdin_ready(timeout);
-                } else if timeout > 0 {
-                    std::thread::sleep(Duration::from_millis(timeout as u64));
+                if host.net.connecting() {
+                    // A helper thread opens connections: look again soon.
+                    timeout = if timeout < 0 { 10 } else { timeout.min(10) };
                 }
+                wait_input(host.interactive, &net, timeout);
             }
         }
     }
@@ -148,6 +200,7 @@ struct LocalHost {
     start: Instant,
     random: RandomState,
     random_counter: u64,
+    net: HostNet,
 }
 
 impl Host for LocalHost {
@@ -215,6 +268,34 @@ impl Host for LocalHost {
             let bytes = h.finish().to_le_bytes();
             chunk.copy_from_slice(&bytes[..chunk.len()]);
         }
+    }
+
+    fn tcp_connect(&mut self, addr: SocketAddr) -> Result<u64, i64> {
+        self.net.tcp_connect(addr)
+    }
+
+    fn udp_open(&mut self) -> Result<u64, i64> {
+        self.net.udp_open()
+    }
+
+    fn net_send(&mut self, handle: u64, data: &[u8], to: Option<SocketAddr>) -> i64 {
+        self.net.net_send(handle, data, to)
+    }
+
+    fn net_recv(&mut self, handle: u64, buf: &mut [u8], peek: bool) -> (i64, Option<SocketAddr>) {
+        self.net.net_recv(handle, buf, peek)
+    }
+
+    fn net_poll(&mut self, handle: u64) -> NetStatus {
+        self.net.net_poll(handle)
+    }
+
+    fn net_shutdown(&mut self, handle: u64, how: i32) {
+        self.net.net_shutdown(handle, how);
+    }
+
+    fn net_close(&mut self, handle: u64) {
+        self.net.net_close(handle);
     }
 
     fn trace_syscall(&mut self, nr: u64, args: [u64; 6], result: i64) {
@@ -495,6 +576,7 @@ fn main() -> ExitCode {
         start: Instant::now(),
         random: RandomState::new(),
         random_counter: 0,
+        net: HostNet::new(),
     };
     let mut seed = [0u8; 16];
     host.random(&mut seed);

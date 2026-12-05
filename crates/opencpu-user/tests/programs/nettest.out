@@ -1,0 +1,52 @@
+connect: 0
+connect again: -1 Socket is connected
+getpeername: 0
+peer port matches: 1, family 2, local port set: 1
+TCP_NODELAY: 0
+send: 5
+recv peek: 2
+peeked: he
+read: 5
+echo: hello
+recv nothing: -1 Resource temporarily unavailable
+shutdown: 0
+read at eof: 0
+connect closed: -1 Connection refused
+connect closed nonblock: -1 Operation in progress
+poll: 1
+revents: out 1 err 1 hup 1
+SO_ERROR: 0
+error: Connection refused
+connect nonblock: -1 Operation in progress
+poll: 1
+revents: out 1 err 0
+SO_ERROR: 0
+error: 0
+connect done: 0
+connect again: -1 Socket is connected
+read empty: -1 Resource temporarily unavailable
+epoll_ctl: 0
+write: 3
+epoll_wait: 1
+event: in 1 data 7
+got: one
+read drained: -1 Resource temporarily unavailable
+write: 3
+epoll_wait: 1
+event: in 1 data 7
+got: two
+read drained: -1 Resource temporarily unavailable
+megabyte: sent 1048576 received 1048576 same 1
+blocking pieces: 1
+sendto: 4
+recvfrom: 4
+datagram: ping from port matches: 1, family 2, len 16
+local port set: 1
+poll: 1
+recv truncated: 8
+start: abc
+recv nothing: -1 Resource temporarily unavailable
+connect: 0
+send: 4
+recv: 4
+datagram: pong

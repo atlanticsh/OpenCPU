@@ -38,13 +38,19 @@ qemu-riscv64. `build.sh` rebuilds them.
   `SCM_RIGHTS`, `SO_PEERCRED`, TCP over loopback (ephemeral ports,
   `EADDRINUSE`, a write larger than the buffers, `shutdown`,
   `ECONNREFUSED`), non-blocking connect and `epoll`, UDP, and IPv6.
+- `nettest.c`: the network beyond the guest, against an echo server on
+  the host (`echo-server.py` under qemu, at 127.0.0.1; a Rust one in
+  `tests/run.rs`, reached at 10.0.2.2): blocking and non-blocking TCP
+  connections, refused ones (`SO_ERROR`), peeking, `shutdown`,
+  edge-triggered `epoll`, a megabyte echoed with both directions full,
+  and UDP (truncation, connected sockets).
 - `evtest.c`: event I/O and timers: `eventfd`, `timerfd`, `signalfd`,
   `epoll` (level, edge, one-shot, nested), `poll`, `select`, `O_NONBLOCK`,
   `socketpair`, `setitimer`, POSIX timers, `sigtimedwait`.
 
 ## Third-party code in `hello.elf`
 
-`hello.elf`, `interact.elf`, `fstest.elf`, `proctest.elf`, `memtest.elf`, `threadtest.elf`, `evtest.elf`, `sigtest.elf` and `socktest.elf` are statically linked with:
+`hello.elf`, `interact.elf`, `fstest.elf`, `proctest.elf`, `memtest.elf`, `threadtest.elf`, `evtest.elf`, `sigtest.elf`, `socktest.elf` and `nettest.elf` are statically linked with:
 
 - **musl libc** 1.2.6 (Alpine package `musl-dev` 1.2.6-r3), MIT license:
   Copyright © 2005-2020 Rich Felker, et al. See

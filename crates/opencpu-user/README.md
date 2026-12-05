@@ -78,9 +78,18 @@ terminal widget.
   `listen`, `accept4`, `connect` (`EINPROGRESS` when non-blocking, as
   over real TCP), `send`/`recv` and the `msg` variants, passing
   descriptors (`SCM_RIGHTS`), `SO_PEERCRED`, `shutdown`, names, options,
-  and every socket in `poll`/`epoll`. Not yet: a network beyond the
-  machine (`ENETUNREACH`), `SOCK_SEQPACKET`, raw sockets, an enforced
-  backlog.
+  and every socket in `poll`/`epoll`. Not yet: `SOCK_SEQPACKET`, raw
+  sockets, an enforced backlog.
+- The network beyond the guest, seen as qemu's user-mode one: the guest
+  is 10.0.2.15, the host machine 10.0.2.2 and the DNS resolver 10.0.2.3
+  (`/etc/resolv.conf` and `/etc/hosts` come with every file system). TCP
+  connections (blocking or not, `SO_ERROR`, `EALREADY`/`EISCONN`) and UDP
+  datagrams to other addresses go through the host's network calls
+  (`Host::tcp_connect`, `udp_open`, `net_send`, `net_recv`, `net_poll`,
+  `net_shutdown`, `net_close`), which never block; a host without a
+  network answers `ENETUNREACH`. With the `host-net` feature, `HostNet`
+  implements them on this machine's sockets (`std::net`), sending DNS
+  queries to its resolver. Not yet: listening on the host's network.
 - Signals: `rt_sigaction`, masks (`rt_sigprocmask`, `rt_sigsuspend`,
   `rt_sigpending`), handlers on a Linux-layout frame (`siginfo_t`,
   `ucontext_t`) returning through `rt_sigreturn`, so a handler can change
@@ -141,8 +150,9 @@ file system (create, append, seek, `pread`, `dup`, links, rename, unlink of
 an open file, directories, errors, `/dev` files…); its output must match a
 real Linux kernel's, recorded under qemu-riscv64 in an empty directory.
 `proctest.c` does the same for processes, pipes and signals,
-`sigtest.c` for fault handlers, `sigaltstack` and `siginfo`, and
-`socktest.c` for Unix, TCP and UDP sockets. With the
+`sigtest.c` for fault handlers, `sigaltstack` and `siginfo`,
+`socktest.c` for Unix, TCP and UDP sockets, and `nettest.c` for TCP and
+UDP to an echo server on the host (with the `host-net` feature). With the
 `wasmtime` feature (on in a workspace build, through the CLI) each test
 also runs as `*_jit`, compiling every block from its first run.
 
