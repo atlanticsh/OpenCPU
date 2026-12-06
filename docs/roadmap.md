@@ -1,188 +1,190 @@
-# Roadmap do modo usuário
+# User-mode roadmap
 
-Do estado atual até o **modelo leve** (`opencpu-user`) rodar as principais
-linguagens por completo: interpretador, gerenciador de pacotes, testes e
-servidores de desenvolvimento. É o detalhamento das fases 1, 2a e 3 do
-[roteiro em visao.md](visao.md#roteiro), só do lado do modo usuário. O modelo
-completo (modo sistema) tem roadmap próprio.
+This roadmap covers the work from the current state until the **lightweight
+model** (`opencpu-user`) can run major languages with their interpreters,
+package managers, tests and development servers. It details the user-mode
+work in phases 1, 2a and 3 of the [project roadmap](vision.md#roadmap). The
+full model (system mode) has its own roadmap.
 
-Regra que vale para tudo abaixo: **arquitetura geral, entrega vertical**. Cada
-etapa termina com um programa real funcionando e um teste que compara a saída
-com a de um Linux de verdade (qemu-riscv64), como já fazemos.
+Keep the **architecture general and deliver working features end to end**.
+Each step ends with a real program working and a test that compares its
+output with real Linux under qemu-riscv64, as we do today.
 
-## Onde estamos (2026-12-05)
+## Current state (2026-12-05)
 
-| Área | Estado |
+| Area | State |
 |---|---|
-| CPU | RV64GC completo (I, M, A, F, D, C, Zicsr, Zifencei). Decoder validado contra o `llvm-mc`; riscv-tests oficiais passando |
-| Execução | Interpretador da IR com otimizador, e **JIT para Wasm**: blocos quentes viram módulos WebAssembly (wasmtime no CLI, o motor do navegador na web). Código inteiro a 2,8× do qemu (`cpu`: 220 M instruções/s), ponto flutuante e memória a 6-9× (helpers) |
-| Snapshots | O sistema inteiro salvo e restaurado (`opencpu snapshot`, `run --snapshot`, `GuestProcess.fromSnapshot`): Python com módulos importados volta em dezenas de milissegundos |
-| Binários | ELF estático, static-pie e **dinâmico** (`ld-musl` + `.so`) |
-| Processos | `fork`/`vfork`, `execve` (ELF e `#!`), `wait4`, grupos e sessões, escalonador round-robin |
-| Threads | `clone` com `CLONE_THREAD`, `futex` completo (wait/wake/requeue/wake-op, bitset, timeout), TLS, `pthread_join`, sinais por thread, `exit_group`; uma thread por vez, sem paralelismo |
-| Sinais | Handlers, máscaras, `sigsuspend`, `SA_RESTART`/`EINTR`, `SIGCHLD`, `SIGPIPE`, Ctrl-C no grupo em primeiro plano; handlers para falhas (`SIGSEGV`/`SIGILL`/`SIGTRAP` com `si_addr` e `si_code`), `sigaltstack` e `SA_ONSTACK`, `siginfo` completo (`si_pid`, `si_status`, `si_value`), sinais de tempo real enfileirados, `sigqueue` |
-| Memória | Áreas (VMAs) com permissões e páginas criadas no primeiro acesso, `mprotect`, `mremap`, `MAP_SHARED` com escrita no arquivo, `madvise`, `/proc/self/maps`, copy-on-write no `fork`, TLB de software |
-| Arquivos | Sistema de arquivos em memória, de um tar ou de uma imagem lida sob demanda (`opencpu image`), com as mudanças salvas à parte (`Fs::save_files`); pipes, `ppoll`, `/dev`, `/proc` mínimo, terminal com disciplina de linha |
-| E/S por eventos | `epoll` (level, edge, one-shot), `poll`/`select`, `eventfd`, `timerfd`, `signalfd`, `sigtimedwait`, `setitimer` e timers POSIX, `O_NONBLOCK` em tudo |
-| Rede | Sockets Unix (stream e datagrama, por caminho, abstratos e `socketpair`, passagem de fds) e TCP/UDP em loopback (IPv4 e IPv6), em `poll`/`epoll`; rede externa no CLI (TCP e UDP pela rede da máquina, DNS em 10.0.2.3, a máquina em 10.0.2.2, como no qemu) e no navegador (proxy Wisp num WebSocket, DNS por HTTPS); servidores do guest abertos numa aba (`port/N/`, via Service Worker) e publicados pelo CLI (`-p`) |
-| Programas reais | BusyBox (applets e `sh` interativo), C com musl e pthreads, **Python 3.14 do Alpine** (sqlite, zlib, ctypes, subprocess, `threading`, `asyncio`), **Ruby 4.0** (threads, fibers, JSON, YAML, OpenSSL) e **Go 1.27** (`go`, `gofmt`, `go doc` e programas com goroutines, timers, `panic` de ponteiro nulo e preempção). `go build` compila e roda o programa dentro do guest em 17,5 min |
-| Navegador | Wasm + Web Worker + terminal React: o shell do BusyBox com sistema de arquivos vindo de uma imagem lida por range requests e os arquivos do usuário guardados em OPFS (`vi`, pipes, Ctrl-C, redimensionamento), Python de um snapshot sobre a imagem dele, e programas C interativos |
+| CPU | Full RV64GC (I, M, A, F, D, C, Zicsr, Zifencei). The decoder was checked against `llvm-mc` and the official riscv-tests pass |
+| Execution | IR interpreter with an optimizer and a **Wasm JIT** that turns hot blocks into WebAssembly modules (wasmtime in the CLI, the browser's engine on the web). Integer code takes 2.8× qemu's time (`cpu`: 220 million instructions/s), and floating-point and memory workloads take 6–9× (helpers) |
+| Snapshots | Save and restore the whole system (`opencpu snapshot`, `run --snapshot`, `GuestProcess.fromSnapshot`). Python with modules already imported resumes in tens of milliseconds |
+| Binaries | Static, static PIE and **dynamic** ELF (`ld-musl` + `.so`) |
+| Processes | `fork`/`vfork`, `execve` (ELF and `#!`), `wait4`, groups and sessions, and round-robin scheduling |
+| Threads | `clone` with `CLONE_THREAD`, full `futex` (wait/wake/requeue/wake-op, bitset, timeout), TLS, `pthread_join`, per-thread signals and `exit_group`. Threads run one at a time |
+| Signals | Handlers, masks, `sigsuspend`, `SA_RESTART`/`EINTR`, `SIGCHLD`, `SIGPIPE`, Ctrl-C for the foreground group, fault handlers (`SIGSEGV`/`SIGILL`/`SIGTRAP` with `si_addr` and `si_code`), `sigaltstack` and `SA_ONSTACK`, full `siginfo` (`si_pid`, `si_status`, `si_value`), queued real-time signals and `sigqueue` |
+| Memory | Areas (VMAs) with permissions and pages allocated on first access, `mprotect`, `mremap`, file writeback for `MAP_SHARED`, `madvise`, `/proc/self/maps`, copy-on-write on `fork`, and a software TLB |
+| Files | In-memory file system loaded from tar or an on-demand image (`opencpu image`), with changes saved separately (`Fs::save_files`). Pipes, `ppoll`, `/dev`, minimal `/proc`, and a terminal line discipline |
+| Event-driven I/O | `epoll` (level, edge, one-shot), `poll`/`select`, `eventfd`, `timerfd`, `signalfd`, `sigtimedwait`, `setitimer` and POSIX timers, with `O_NONBLOCK` throughout |
+| Networking | Unix sockets (stream and datagram, pathname and abstract addresses, `socketpair`, fd passing) and loopback TCP/UDP (IPv4 and IPv6), supported by `poll`/`epoll`. External networking in the CLI uses the host's TCP and UDP, with DNS at 10.0.2.3 and the host at 10.0.2.2 as in qemu. The browser uses a Wisp proxy over WebSocket and DNS over HTTPS. Guest servers open in a tab (`port/N/`, through a Service Worker) or are published by the CLI (`-p`) |
+| Real programs | BusyBox (applets and interactive `sh`), C with musl and pthreads, **Alpine Python 3.14** (sqlite, zlib, ctypes, subprocess, `threading`, `asyncio`), **Ruby 4.0** (threads, fibers, JSON, YAML, OpenSSL) and **Go 1.27** (`go`, `gofmt`, `go doc` and programs with goroutines, timers, nil pointer `panic` and preemption). `go build` compiles and runs the program inside the guest in 17.5 min |
+| Browser | Wasm, a Web Worker and a React terminal. The BusyBox shell reads its file system image through range requests and keeps user files in OPFS (`vi`, pipes, Ctrl-C and resizing). Python runs from a snapshot on top of its image, and interactive C programs run too |
 
-Falta para "completo", em uma frase: **rede,
-fidelidade fina de Linux, integração com o navegador e velocidade (JIT)**.
+Reaching full support requires further work on **networking, Linux fidelity,
+browser integration and JIT performance**.
 
-## Decisões que moldam o roadmap
+## Decisions that shape the roadmap
 
-1. **Node.js roda no V8 do navegador**, não emulado. Emular o binário `node`
-   seria um interpretador emulando um motor JIT, o pior caso de desempenho. O
-   JavaScript roda direto no V8; as APIs do Node (`fs`, `child_process`,
-   `process`, `net`) são uma camada em JS ligada ao **mesmo** sistema de
-   arquivos e à **mesma** tabela de processos do `opencpu-user`. Um `sh`
-   emulado que roda `node` cai nessa camada, e um `child_process.spawn("python3")`
-   cai no emulador. Limitação: addons nativos (`.node`) só em versão Wasm, como
-   no WebContainers.
-2. **Mesma regra para outras linguagens com JIT próprio** (Java, .NET): rodar
-   em modo interpretado (`-Xint`) serve para compatibilidade, mas o produto
-   só fica bom com o nosso JIT ou com uma alternativa nativa do navegador
-   (ex.: Java via CheerpJ-like, fora de escopo por enquanto).
-3. **Threads do guest sem paralelismo real no início.** As threads de um
-   processo são tarefas do nosso escalonador, num único Web Worker. É simples,
-   determinístico e não exige `SharedArrayBuffer`. Paralelismo real (um
-   Worker por thread, memória compartilhada) vem depois do JIT, se medir que
-   compensa.
-4. **Imagens do Alpine (musl) em riscv64.** Pacotes reais, sem recompilar. A
-   troca para AArch64/x86-64 é outra frente (ver visao.md, questões em aberto).
+1. **Node.js runs directly in the browser's V8.** Emulating the `node`
+   binary would put a JIT engine inside an interpreter, the worst case for
+   performance. A JS layer implements the Node APIs (`fs`, `child_process`,
+   `process`, `net`) on top of the **same** file system and process table
+   as `opencpu-user`. An emulated `sh` that runs `node` enters that layer,
+   while `child_process.spawn("python3")` enters the emulator. Native
+   addons (`.node`) require Wasm versions, as in WebContainers.
+2. **The same rule applies to other languages with their own JIT** (Java,
+   .NET). Interpreted mode (`-Xint`) can provide compatibility, while
+   practical performance requires our JIT or a browser-native alternative
+   (such as a CheerpJ-like approach for Java, outside the current scope).
+3. **Guest threads initially run one at a time.** The threads of a process
+   are tasks in our scheduler on a single Web Worker. This is simple,
+   deterministic and works without `SharedArrayBuffer`. Parallel execution
+   (one Worker per thread with shared memory) comes after the JIT if
+   measurements show a benefit.
+4. **Images use riscv64 Alpine (musl).** Run real packages as distributed.
+   Switching to AArch64 or x86-64 is separate work. See the
+   [open questions in the project vision](vision.md#open-questions).
 
-## As frentes de trabalho
+## Workstreams
 
-Cada frente tem entregas pequenas (U = modo usuário, B = navegador, N = Node,
-P = desempenho, I = imagens). Tamanho: **P** (dias), **M** (1-2 semanas),
-**G** (semanas). Não são datas: servem para ordenar.
+Each workstream has small deliverables (U = user mode, B = browser, N = Node,
+P = performance, I = images). Sizes are **S** (days), **M** (1–2 weeks) and
+**L** (weeks). They help order the work.
 
-### U — Compatibilidade de Linux
+### U — Linux compatibility
 
-| # | Entrega | Destrava | Tam. |
+| # | Deliverable | Enables | Size |
 |---|---|---|---|
-| U1 | ✅ Linkagem dinâmica, `/proc` mínimo, `sysinfo`, `sched_getaffinity` | Python e quase todo pacote do Alpine | — |
-| U2 | ✅ **Memória sob demanda (VMAs)**: `mmap` só reserva; a página nasce no primeiro acesso. Permissões por página (`PROT_NONE`, só leitura, execução), `mprotect` real, `mremap`, `MAP_SHARED` gravando no arquivo, `madvise(DONTNEED)`, `/proc/self/maps` | Go e Java (reservam GBs de endereço), guard pages, programas que detectam W^X | M |
-| U3 | ✅ **Threads**: `clone` com `CLONE_VM`/`CLONE_THREAD`/`CLONE_SETTLS`/`CLONE_CHILD_CLEARTID`, espaço de endereçamento compartilhado entre tarefas, `futex` (wait/wake/requeue, bitset, timeout), `set_tid_address`, `exit` de thread, `tgkill`, sinais por thread, `exit_group` matando todas | Ruby, Go, Java, Rust, Python com `threading`, OpenSSL/sqlite com threads, `make -j` | G |
-| U4 | ✅ **E/S por eventos e timers**: `epoll`, `eventfd`, `timerfd`, `signalfd`, `select`/`pselect6`, `poll` em todo tipo de fd, `alarm`/`setitimer`/`timer_create`, `O_NONBLOCK` coerente em tudo | Event loops (asyncio, libuv, Go netpoller, Ruby, PHP-FPM), `timeout`, `watch` | M |
-| U5 | ✅ **Sinais completos**: handlers para falhas (`SIGSEGV` com `si_addr` e `SEGV_MAPERR`/`SEGV_ACCERR`, `SIGILL`, `SIGTRAP`; falha bloqueada ou ignorada mata), `sigaltstack` real com `SA_ONSTACK` (estouro de pilha tratado nela), `siginfo` de `kill`/`tkill`/`sigqueue`/`SIGCHLD`/timers, sinais de tempo real enfileirados, preempção de uma thread em laço por `SIGURG`. No RISC-V divisão por zero não gera `SIGFPE` | Go (nil pointer vira panic), JVM, programas que tratam falhas | M |
-| U6 | **Job control e PTYs**: `SIGTSTP`/`SIGCONT`/`SIGTTIN`, estados parado/continuado no `wait4` (`WUNTRACED`), `fg`/`bg`/`jobs`; `/dev/ptmx` e `/dev/pts` para programas que abrem terminais (`script`, `tmux`, `vim :terminal`, `expect`) | Shell interativo completo, editores | M |
-| U7 | ✅ **Rede local**: `socket` AF_UNIX (stream, dgram, `socketpair`, nomes por caminho e abstratos, passagem de fds com `SCM_RIGHTS`, `SO_PEERCRED`) e AF_INET/AF_INET6 em loopback (`bind` com portas efêmeras, `listen`/`accept4`/`connect`, `sendmsg`/`recvmsg`, opções), dentro do sistema. **Medido:** o `socktest.c` sai idêntico ao qemu; o Python sobe um `http.server` numa thread e o `urllib` o consulta em 127.0.0.1 (44 s, quase todos importando os módulos de HTTP). Ainda não: `SOCK_SEQPACKET`, backlog aplicado | Servidores e clientes no mesmo sandbox, bancos (sqlite já vai; Postgres/Redis precisam), testes de apps web | G |
-| U8 | **Rede externa**: 🟡 parte 1 ✅ no CLI: chamadas de rede no trait `Host` (`tcp_connect`, `udp_open`, `net_send`, `net_recv`, `net_poll`, `net_shutdown`, `net_close`, que nunca bloqueiam) e o `HostNet` sobre `std::net`, com os endereços da rede de usuário do qemu (guest 10.0.2.15, máquina 10.0.2.2, DNS 10.0.2.3 repassado ao resolvedor da máquina; `/etc/resolv.conf` e `/etc/hosts` em todo sistema de arquivos). **Medido:** o `nettest.c` (TCP bloqueante e não bloqueante, recusa com `SO_ERROR`, `epoll` edge, 1 MB de eco com os dois sentidos cheios, UDP) sai idêntico ao qemu, nos testes e no CLI (0,2 s); esperando 2 s pela rede, o CLI usa 0,08 s de CPU. Na internet de verdade, pelo CLI: `busybox nslookup` e `busybox wget` de example.com (0,06 s cada); o Python do Alpine resolve nomes, baixa por HTTP e abre HTTPS com o OpenSSL do guest (inclusive pypi.org) em 3,6 s, fora os 31 s de iniciar e importar o `ssl`. Parte 2 ✅ localmente: o `WispNet` leva as mesmas chamadas por um proxy [Wisp](https://github.com/MercuryWorkshop/wisp-protocol) (v2 com confirmação de abertura e UDP, mais a extensão 0xF0 do OpenCPU para meio-fechamento), num WebSocket que o host abre; `proxy/` tem o servidor (Cloudflare Worker com `connect()`, e um servidor Bun para desenvolvimento), com DNS por HTTPS, lista de portas e origens. Conexões de fora entram no guest (`Process::inbound_connect`): o CLI publica portas (`-p 8080:8000`) e o playground abre servidores do guest numa aba (`port/8000/`, por um Service Worker que leva o HTTP ao worker do guest). **Medido:** o `nettest.c` pelo Wisp (proxy dentro do teste) sai idêntico ao qemu; no navegador, `nslookup` e `wget` de example.com pelo proxy Bun, e uma página servida pelo `nc -l` do guest aberta numa aba; pelo CLI, `python3 -m http.server` do Alpine publicado com `-p` responde ao `curl` da máquina em 20-54 ms por requisição (fica pronto em 45 s, o tempo de iniciar o Python). Falta: deploy e validação do Worker na Cloudflare (o `connect()` não alcança IPs da própria Cloudflare, o que pode afetar registros como o do npm), respostas em streaming e WebSocket para servidores do guest (HMR do Vite), navegação para caminhos absolutos fora do escopo do Service Worker | `pip install`, `gem install`, `go get`, `cargo fetch`, abrir o app de desenvolvimento numa aba | G |
-| U9 | **Fidelidade de arquivos**: permissões e donos (root e usuário), `flock`/`fcntl` locks, `/etc/passwd`/`group`, `inotify` (para hot reload), `statfs`, `fallocate`, `copy_file_range`/`sendfile`, `/proc` ampliado (`self/stat`, `self/status`, `mounts`, `loadavg`, `uptime`) | Gerenciadores de pacotes (`apk`, `pip`, `npm` com locks), ferramentas de build, watchers | M |
-| U10 | **Recursos e contabilidade**: `getrusage`/`times`/`clock_gettime(CPUTIME)` com valores reais, rlimits aplicados, `prctl` básico, `getcpu`, limites de memória por processo | `time`, benchmarks, programas que se autoajustam | P |
+| U1 | ✅ Dynamic linking, minimal `/proc`, `sysinfo`, `sched_getaffinity` | Python and nearly every Alpine package | — |
+| U2 | ✅ **On-demand memory (VMAs)**. `mmap` reserves address space and pages are allocated on first access. Per-page permissions (`PROT_NONE`, read-only, executable), working `mprotect`, `mremap`, `MAP_SHARED` file writeback, `madvise(DONTNEED)`, `/proc/self/maps` | Go and Java (which reserve GBs of address space), guard pages, programs that detect W^X | M |
+| U3 | ✅ **Threads**. `clone` with `CLONE_VM`/`CLONE_THREAD`/`CLONE_SETTLS`/`CLONE_CHILD_CLEARTID`, address space shared across tasks, `futex` (wait/wake/requeue, bitset, timeout), `set_tid_address`, thread `exit`, `tgkill`, per-thread signals, and `exit_group` terminating every thread | Ruby, Go, Java, Rust, Python with `threading`, threaded OpenSSL/sqlite, `make -j` | L |
+| U4 | ✅ **Event-driven I/O and timers**. `epoll`, `eventfd`, `timerfd`, `signalfd`, `select`/`pselect6`, `poll` for all fd types, `alarm`/`setitimer`/`timer_create`, and consistent `O_NONBLOCK` throughout | Event loops (asyncio, libuv, Go netpoller, Ruby, PHP-FPM), `timeout`, `watch` | M |
+| U5 | ✅ **Full signal support**. Fault handlers (`SIGSEGV` with `si_addr` and `SEGV_MAPERR`/`SEGV_ACCERR`, `SIGILL`, `SIGTRAP`). A blocked or ignored fault terminates execution. Working `sigaltstack` with `SA_ONSTACK` handles stack overflow on the alternate stack. `siginfo` for `kill`/`tkill`/`sigqueue`/`SIGCHLD`/timers, queued real-time signals, and preemption of a looping thread with `SIGURG`. RISC-V division by zero does not raise `SIGFPE` | Go (nil pointers trigger a panic), the JVM, programs that handle faults | M |
+| U6 | **Job control and PTYs**. `SIGTSTP`/`SIGCONT`/`SIGTTIN`, stopped and continued states in `wait4` (`WUNTRACED`), `fg`/`bg`/`jobs`, and `/dev/ptmx` and `/dev/pts` for programs that open terminals (`script`, `tmux`, `vim :terminal`, `expect`) | Full interactive shells and editors | M |
+| U7 | ✅ **Local networking**. AF_UNIX `socket` (stream, dgram, `socketpair`, pathname and abstract addresses, fd passing with `SCM_RIGHTS`, `SO_PEERCRED`) and AF_INET/AF_INET6 over loopback (`bind` with ephemeral ports, `listen`/`accept4`/`connect`, `sendmsg`/`recvmsg`, socket options) inside the system. **Measured.** `socktest.c` produces identical output to qemu. Python starts an `http.server` in a thread and queries it with `urllib` at 127.0.0.1 (44 s, almost all spent importing HTTP modules). Pending work includes `SOCK_SEQPACKET` and enforcing the backlog | Servers and clients in the same sandbox, databases (sqlite already works, Postgres and Redis need this), web app tests | L |
+| U8 | **External networking**. 🟡 Part 1 ✅ in the CLI. Nonblocking network calls in the `Host` trait (`tcp_connect`, `udp_open`, `net_send`, `net_recv`, `net_poll`, `net_shutdown`, `net_close`) and `HostNet` on top of `std::net`, using qemu's user-network addresses (guest 10.0.2.15, host 10.0.2.2, DNS 10.0.2.3 forwarded to the host resolver, with `/etc/resolv.conf` and `/etc/hosts` in every file system). **Measured.** `nettest.c` (blocking and nonblocking TCP, refusal with `SO_ERROR`, edge-triggered `epoll`, 1 MB echo with both directions saturated, UDP) produces identical output to qemu in tests and in the CLI (0.2 s). The CLI uses 0.08 s of CPU while waiting 2 s for the network. Over the public internet, CLI `busybox nslookup` and `busybox wget` for example.com take 0.06 s each. Alpine Python resolves names, downloads over HTTP and opens HTTPS with the guest's OpenSSL (including pypi.org) in 3.6 s, plus 31 s to start and import `ssl`. Part 2 ✅ locally. `WispNet` forwards the same calls over a WebSocket opened by the host using a [Wisp](https://github.com/MercuryWorkshop/wisp-protocol) proxy (v2 with open acknowledgments and UDP, plus OpenCPU's 0xF0 extension for half-closing). `proxy/` contains a server (a Cloudflare Worker using `connect()` and a Bun development server) with DNS over HTTPS and port and origin allowlists. External connections enter the guest through `Process::inbound_connect`. The CLI publishes ports (`-p 8080:8000`), and the playground opens guest servers in a tab (`port/8000/`, through a Service Worker that forwards HTTP to the guest worker). **Measured.** `nettest.c` over Wisp (with an in-test proxy) produces identical output to qemu. In the browser, `nslookup` and `wget` for example.com work through the Bun proxy, and a page served by the guest's `nc -l` opens in a tab. In the CLI, Alpine's `python3 -m http.server` published with `-p` answers the host's `curl` in 20–54 ms per request (ready after 45 s of Python startup). Remaining work includes deploying and validating the Cloudflare Worker (`connect()` cannot reach Cloudflare's own IPs, which may affect registries such as npm), streaming responses and WebSockets for guest servers (Vite HMR), and navigation to absolute paths outside the Service Worker's scope | `pip install`, `gem install`, `go get`, `cargo fetch`, opening a development app in a tab | L |
+| U9 | **File system fidelity**. Permissions and ownership (root and user), `flock`/`fcntl` locks, `/etc/passwd`/`group`, `inotify` (for hot reload), `statfs`, `fallocate`, `copy_file_range`/`sendfile`, expanded `/proc` (`self/stat`, `self/status`, `mounts`, `loadavg`, `uptime`) | Package managers (`apk`, `pip`, `npm` with locks), build tools, file watchers | M |
+| U10 | **Resources and accounting**. Real values for `getrusage`/`times`/`clock_gettime(CPUTIME)`, enforced rlimits, basic `prctl`, `getcpu`, per-process memory limits | `time`, benchmarks, programs that tune themselves | S |
 
-### P — Desempenho
+### P — Performance
 
-Sem isso o produto não é viável: Python leva ~8 s só para abrir.
+Performance is critical to the product because Python takes about 8 s just
+to start.
 
-| # | Entrega | Ganho esperado | Tam. |
+| # | Deliverable | Expected gain | Size |
 |---|---|---|---|
-| P1 | ✅ Memória rápida: TLB de software na frente de uma tabela de páginas com hash rápido, loads e stores sem passar pelo caminho genérico; hash rápido no cache de blocos. **Medido:** 6-21% nos programas que só calculam (o custo agora está no interpretador, não na memória) e 2,4× no teste do Python (de 142 s para 60 s, por não copiar arquivos inteiros a cada `mmap`) | 1,5-2× no interpretador | P |
-| P2 | ✅ Encadeamento de blocos e cache de tradução por página, invalidação fina (`munmap`, `mprotect`, `mremap` por página; `fence.i` só nas páginas de código escritas). **Medido:** sem ganho no interpretador (o custo está nas operações), é a base do JIT | Menos despachos; base para o JIT | M |
-| P3 | ✅ Otimizações da IR (`opencpu-opt`): encaminhamento de registradores, propagação de constantes, escritas de registrador mortas (mantendo falhas precisas), código morto. **Medido:** 1,3× no interpretador (`cpu` 53→40 s, `fp` 14,3→11,2 s); o laço de hash passa de 39 para 26 operações | 1,5-3× | M |
-| P4 | ✅ **JIT para Wasm** (`opencpu-backend-wasm`): blocos executados 50 vezes são compilados em lotes, um módulo por lote, com registradores em locais e tail calls entre blocos. **Medido:** `cpu` 53→4,4 s (2,8× do qemu), `sha256sum` 152×→7× do qemu, `fp` 9× do qemu; no navegador `cpu` roda em 6,4 s. Próximos: TLB inline no código gerado, regiões maiores (traces) | 10-30×: meta de ficar a 2-5× do qemu | G |
-| P5 | Cranelift para o CLI nativo | Paridade com qemu fora do navegador | M |
-| P6 | ✅ **Snapshot e restauração**: `Process::snapshot` grava o sistema inteiro (todos os processos e threads, memória com as páginas compartilhadas entre processos, sistema de arquivos, descritores, pipes, `epoll`/`eventfd`/`timerfd`/`signalfd`, sinais, timers, terminal) num formato próprio, e `Process::restore` o retoma, com os relógios monotônicos continuando de onde pararam; o cache de tradução e o código do JIT são refeitos. `opencpu snapshot` roda o programa num terminal virtual até ele pedir teclado (digitando antes o que `--type` disser) e grava, com ambiente limpo; `opencpu run --snapshot` e `GuestProcess.fromSnapshot` retomam. **Medido:** Python 3.14 do Alpine com `json`, `ssl` e `sqlite3` importados: snapshot de 53,8 MB (19 MB com gzip, 15 MB com zstd; a imagem tar sozinha tem 13,6 MB com gzip), restaurado em 42 ms no CLI e 15-50 ms no navegador; do lançamento do CLI à primeira resposta, 0,101 s, contra 15,8 s partindo do zero e 2,7 s do qemu-riscv64 (27× mais rápido que o qemu; `bench/python.py`). Sobre uma imagem (B6), o snapshot guarda só o que mudou: 4,0 MB. Ainda não: sockets abertos (o snapshot recusa), blocos quentes compilados logo ao restaurar (a primeira digitação no REPL ainda passa pelo interpretador) | Python pronto em milissegundos, sem pagar os 100 M instruções de inicialização | M |
-| P7 | ✅ JIT entre processos: blocos identificados por endereço e bytes do código, contagem de execuções e código compilado compartilhados por todos os processos; acima de 100 mil blocos compilados o JIT recomeça e libera a memória. Com `fallocate` e `flock`, o `go build` completa. **Medido:** `go build` de um programa com goroutines **17,5 min** (antes não terminava em 1 h e passava de 2 GB; 1,3 GB agora; qemu: 1,5 min com 12 núcleos, 5,4 min de CPU); 20 execuções de `gofmt` 3,8 s → 2,0 s | Ferramentas de build (`go build`, `make`, `gcc`), shells que rodam muitos programas | M |
+| P1 | ✅ Fast memory. A software TLB fronts a fast-hashed page table, loads and stores bypass the generic path, and the block cache uses fast hashing. **Measured.** Compute-only programs ran 6–21% faster, leaving the interpreter as the bottleneck. The Python test ran 2.4× faster (142 s → 60 s) by avoiding whole-file copies on every `mmap` | 1.5–2× in the interpreter | S |
+| P2 | ✅ Block chaining and per-page translation caching, with fine-grained invalidation (`munmap`, `mprotect`, `mremap` per page, and `fence.i` limited to code pages that were written to). **Measured.** Interpreter performance stayed flat because operations dominate the cost. This work provides the foundation for the JIT | Fewer dispatches and a foundation for the JIT | M |
+| P3 | ✅ IR optimizations (`opencpu-opt`). Register forwarding, constant propagation, dead register writes (preserving precise faults) and dead code. **Measured.** 1.3× faster in the interpreter (`cpu` 53→40 s, `fp` 14.3→11.2 s). The hash loop went from 39 to 26 operations | 1.5–3× | M |
+| P4 | ✅ **Wasm JIT** (`opencpu-backend-wasm`). Blocks executed 50 times are compiled in batches, with one module per batch, registers in locals and tail calls between blocks. **Measured.** `cpu` 53→4.4 s (2.8× qemu's time), `sha256sum` 152×→7× qemu's time, `fp` 9× qemu's time. In the browser, `cpu` runs in 6.4 s. Next steps are inlining the TLB in generated code and compiling larger regions (traces) | 10–30× speedup, targeting 2–5× qemu's time | L |
+| P5 | Cranelift for the native CLI | Parity with qemu outside the browser | M |
+| P6 | ✅ **Snapshot and restore**. `Process::snapshot` saves the entire system (all processes and threads, memory including pages shared between processes, file system, descriptors, pipes, `epoll`/`eventfd`/`timerfd`/`signalfd`, signals, timers and terminal) in a custom format. `Process::restore` resumes it with monotonic clocks continuing where they left off. The translation cache and JIT code are rebuilt. `opencpu snapshot` runs the program in a virtual terminal with a clean environment until it asks for keyboard input. It first types any input supplied by `--type`, then saves the snapshot. `opencpu run --snapshot` and `GuestProcess.fromSnapshot` resume it. **Measured.** Alpine Python 3.14 with `json`, `ssl` and `sqlite3` imported produces a 53.8 MB snapshot (19 MB with gzip, 15 MB with zstd, compared with 13.6 MB for the gzip-compressed tar image alone). It restores in 42 ms in the CLI and 15–50 ms in the browser. From CLI launch to the first response, it takes 0.101 s, compared with 15.8 s from scratch and 2.7 s in qemu-riscv64 (27× faster than qemu, `bench/python.py`). On top of an image (B6), the snapshot records only changes and is 4.0 MB. Snapshots currently reject open sockets. Compiling hot blocks immediately on restore is still pending, so the first input at the REPL still goes through the interpreter | Python ready in milliseconds, avoiding 100 million startup instructions | M |
+| P7 | ✅ Cross-process JIT. Blocks are keyed by address and code bytes, and all processes share execution counts and compiled code. When the number of compiled blocks exceeds 100,000, the JIT resets and releases memory. With `fallocate` and `flock`, `go build` completes. **Measured.** `go build` for a program with goroutines completes in **17.5 min** (previously it exceeded 2 GB and still had not completed after 1 h, compared with 1.3 GB now. qemu takes 1.5 min on 12 cores, or 5.4 min of CPU time). Twenty `gofmt` runs went from 3.8 s to 2.0 s | Build tools (`go build`, `make`, `gcc`) and shells that run many programs | M |
 
-### B — Navegador
+### B — Browser
 
-| # | Entrega | Tam. |
+| # | Deliverable | Size |
 |---|---|---|
-| B5 | ✅ `busybox sh` no terminal React: imagem tar baixada, sistema de arquivos montado no worker, Ctrl-C, redimensionamento, timers | P |
-| B6 | ✅ **Imagens lidas sob demanda e arquivos persistentes**: formato próprio (`opencpu image`, `Image`): cabeçalho, índice zstd com a árvore inteira e o conteúdo dos arquivos em chunks zstd de 256 KiB, identificado por SHA-256. Montar lê só o índice; um arquivo (`NodeKind::Stored`) é lido quando um programa o abre, executa ou mapeia, pelo novo `Host::image_read` (a chamada de sistema espera enquanto o chunk chega, sem bloquear o host). No navegador, range requests com pedaços vizinhos juntos e guardados no Cache Storage pelo id da imagem. Por cima, as mudanças do usuário: `Fs::save_files` guarda só o que mudou em relação à imagem e o playground grava em OPFS (o shell volta com os arquivos depois de recarregar; um botão apaga). Snapshots sobre uma imagem citam os arquivos dela por número, listam no começo os que a restauração precisa e saem comprimidos. **Medido:** imagem do Python 12,3 MB (o tar com gzip: 13,5 MB; índice de 12 KB); o Python lê 7,4 MB dela para responder a primeira linha; snapshot no prompt 4,0 MB (era 53,8 MB); no navegador, o primeiro acesso baixa 4 MB do snapshot + 6 MB da imagem e restaura em 0,4-0,5 s, os seguintes leem do cache e abrem em ~0,3 s (descomprimir o snapshot no Wasm leva 130 ms); o shell abre em 40 ms com a imagem de 0,66 MB. No CLI (`bench/python.py`), do snapshot sobre a imagem à primeira resposta: 0,223 s (qemu iniciando o Python: 2,78 s; antes, com o snapshot de 48,8 MB guardando tudo: 0,101 s; a diferença é descomprimir). Ainda não: páginas de arquivos mapeados sob demanda (a restauração lê as bibliotecas mapeadas inteiras), descompressão nativa do navegador, overlay incremental (hoje a árvore é regravada inteira a cada salvamento, poucos KB) | M |
-| B7 | SDK JS (`@opencpu/...`): API para montar arquivos, rodar comandos, ler saída, expor portas; base do produto (Wemux). Nasce com contas: token de sessão criado pelo servidor do cliente com a chave secreta, ou chave publicável presa a origens; o modo de rede escolhido no SDK (ponte pelo `fetch()`, proxy da Atlantic, proxy próprio). Ver [Rede e contas](visao.md#rede-e-contas-decidido-em-2026-12-05) | M |
-| B8 | Várias abas/terminais sobre a mesma máquina; editor de arquivos ligado ao sistema de arquivos | P |
-| B9 | **Ponte de rede pelo `fetch()`** (rede grátis no navegador, sem proxy): DNS falso que guarda o nome, TLS terminado no Wasm com CA por sessão instalada na imagem, pedidos HTTP refeitos com `fetch()`. Alcança só HTTP(S) com CORS. Critério: `pip install requests`, `apk add` e `npm install` no navegador sem proxy, medindo o que passa | M |
-| B10 | Autenticação no proxy: tokens de sessão Ed25519 no subprotocolo do WebSocket, cotas e contagem por conta; o mesmo proxy self-hosted com o emissor do cliente | P |
+| B5 | ✅ `busybox sh` in the React terminal, using a downloaded tar image and a file system mounted in the worker, with Ctrl-C, resizing and timers | S |
+| B6 | ✅ **On-demand images and persistent files**. The custom format (`opencpu image`, `Image`) has a header, a zstd-compressed index of the entire tree, and file contents in 256 KiB zstd-compressed chunks. Each image is identified by SHA-256. Mounting reads only the index. A file (`NodeKind::Stored`) is read through the new `Host::image_read` when a program opens, executes or maps it. The syscall waits for the chunk while the host keeps running. In the browser, range requests group adjacent chunks, which Cache Storage keeps by image ID. User changes form an overlay. `Fs::save_files` saves only changes from the image, and the playground writes them to OPFS. Files are available when the shell reloads, and a button clears them. Snapshots layered over an image reference its files by number, list upfront the files required to restore, and are compressed. **Measured.** The Python image is 12.3 MB (gzip tar is 13.5 MB, index is 12 KB). Python reads 7.4 MB before responding to the first line. A snapshot at the prompt is 4.0 MB (down from 53.8 MB). In the browser, the first visit downloads a 4 MB snapshot plus 6 MB of the image and restores in 0.4–0.5 s. Subsequent visits read from cache and open in about 0.3 s (decompressing the snapshot in Wasm takes 130 ms). The shell opens in 40 ms with the 0.66 MB image. In the CLI (`bench/python.py`), going from an image-backed snapshot to the first reply takes 0.223 s (qemu starting Python takes 2.78 s, and the previous 48.8 MB all-inclusive snapshot took 0.101 s, with decompression accounting for the difference). Remaining work includes on-demand pages for mapped files (restoration currently reads whole mapped libraries), native browser decompression, and incremental overlays (each save currently rewrites the entire tree, a few KB) | M |
+| B7 | JS SDK (`@opencpu/...`) with an API for mounting files, running commands, reading output and exposing ports. It is the foundation for Wemux and launches with accounts. A customer server creates a session token using its secret key, or a publishable key is bound to registered origins. The SDK selects the networking mode (`fetch()` bridge, Atlantic proxy or self-hosted proxy). See [Networking and accounts](vision.md#networking-and-accounts-decided-on-2026-12-05) | M |
+| B8 | Multiple tabs or terminals on the same machine, and a file editor connected to the file system | S |
+| B9 | **Network bridge over `fetch()`** (free browser networking without a proxy). Synthetic DNS records the hostname, TLS terminates in Wasm with a per-session CA installed in the image, and HTTP requests are reissued through `fetch()`. Supports HTTP(S) endpoints with CORS. Completion criterion is to run `pip install requests`, `apk add` and `npm install` in the browser without a proxy, and measure which operations succeed | M |
+| B10 | Proxy authentication with Ed25519 session tokens in the WebSocket subprotocol, per-account quotas and metering, and support for a customer token issuer in the self-hosted proxy | S |
 
-### N — Node.js no V8
+### N — Node.js on V8
 
-| # | Entrega | Tam. |
+| # | Deliverable | Size |
 |---|---|---|
-| N1 | Runtime JS com módulos (`require`/ESM), `process`, `fs` (síncrono e assíncrono) e `path` sobre o sistema de arquivos do `opencpu-user` | M |
-| N2 | `child_process` ligado à tabela de processos (Node chama `sh`, `python3`; o `sh` emulado chama `node`), stdio por pipes compartilhados | M |
-| N3 | `net`/`http` sobre os sockets do U7, portas expostas pelo U8 | M |
-| N4 | `npm install` (registro via proxy do U8), `npx`, Vite/Next em modo dev | G |
+| N1 | JS runtime with modules (`require`/ESM), `process`, `fs` (synchronous and asynchronous) and `path` on top of the `opencpu-user` file system | M |
+| N2 | `child_process` connected to the process table (Node calls `sh` or `python3`, and emulated `sh` calls `node`), with stdio over shared pipes | M |
+| N3 | `net`/`http` over U7 sockets, with ports exposed by U8 | M |
+| N4 | `npm install` (registry access through the U8 proxy), `npx`, Vite and Next in dev mode | L |
 
-### I — Imagens e linguagens
+### I — Images and languages
 
-Cada imagem é um rootfs do Alpine riscv64 com a linguagem e as ferramentas
-dela, congelado depois de aquecido (P6). O critério de pronto de cada uma
-vira teste automatizado comparando com o qemu.
+Each image is an Alpine riscv64 rootfs with the language and its tools, frozen
+after warm-up (P6). The completion criteria become automated tests that
+compare results with qemu.
 
-| Linguagem | Como roda | Depende de | Critério de pronto |
+| Language | How it runs | Dependencies | Completion criterion |
 |---|---|---|---|
-| Shell, coreutils, Lua, Perl, SQLite, jq | Binários Alpine | U1 ✅ | Scripts reais e o testsuite do BusyBox |
-| **Python** | CPython do Alpine | U1 ✅, U4, U9; U8 para `pip install`; U3 para `threading` | REPL, `pip install` de pacote puro e de wheel nativa (`numpy`), subconjunto do testsuite do CPython |
-| **C/C++** | `tcc` (rápido) e `gcc`/`clang` do Alpine | U1 ✅, U2 (o `cc1`/`clang` usam muita memória) | Compilar e rodar um projeto com `make`; `clang` depois do JIT |
-| **PHP** | `php-cli` do Alpine | U1 ✅, U4; U7/U8 para `php -S` | `composer install` e um app servido no navegador |
-| **Ruby** | MRI do Alpine | U3 (cria threads), U4 | `irb`, `bundle install`, `rails new` em modo leve |
-| **Go** | Toolchain Go do Alpine | U2, U3, U4, U5 | `go run`, `go build` e `go test` de um módulo; servidor HTTP exposto |
-| **Rust** | `rustc`/`cargo` do Alpine | U2, U3, U9; P4 (o LLVM é pesado demais interpretado) | `cargo build` de um projeto pequeno com dependências locais |
-| **Java** | OpenJDK em `-Xint` | U2, U3, U5; P4 | `javac` + `java` de um projeto Maven offline |
-| **Node.js** | V8 do navegador (N1-N4) | U7, U8 para a rede | `npm install` + `npm run dev` com Vite, igual ao WebContainers |
+| Shell, coreutils, Lua, Perl, SQLite, jq | Alpine binaries | U1 ✅ | Real scripts and the BusyBox test suite |
+| **Python** | Alpine CPython | U1 ✅, U4, U9, plus U8 for `pip install` and U3 for `threading` | REPL, `pip install` for a pure Python package and a native wheel (`numpy`), a subset of the CPython test suite |
+| **C/C++** | `tcc` (fast) and Alpine `gcc`/`clang` | U1 ✅, U2 (`cc1` and `clang` use a lot of memory) | Compile and run a project with `make`, with `clang` after the JIT |
+| **PHP** | Alpine `php-cli` | U1 ✅, U4, plus U7/U8 for `php -S` | `composer install` and an app served in the browser |
+| **Ruby** | Alpine MRI | U3 (creates threads), U4 | `irb`, `bundle install`, `rails new` in the lightweight model |
+| **Go** | Alpine Go toolchain | U2, U3, U4, U5 | `go run`, `go build` and `go test` for a module, and an exposed HTTP server |
+| **Rust** | Alpine `rustc`/`cargo` | U2, U3, U9, P4 (LLVM is too expensive to interpret) | `cargo build` for a small project with local dependencies |
+| **Java** | OpenJDK in `-Xint` mode | U2, U3, U5, P4 | `javac` + `java` for an offline Maven project |
+| **Node.js** | Browser V8 (N1–N4) | U7, U8 for networking | `npm install` + `npm run dev` with Vite, as in WebContainers |
 
-## Ordem proposta
+## Proposed order
 
 ```mermaid
 flowchart LR
-    U1[U1 dinâmico ✅] --> B5[B5 sh no navegador]
-    U1 --> P1[P1 memória rápida]
-    P1 --> U2[U2 memória sob demanda]
+    U1[U1 dynamic linking ✅] --> B5[B5 sh in the browser]
+    U1 --> P1[P1 fast memory]
+    P1 --> U2[U2 on-demand memory]
     U2 --> U3[U3 threads]
     U3 --> U4[U4 epoll/timers]
-    U4 --> U5[U5 sinais completos ✅]
-    U4 --> U7[U7 sockets locais]
-    U7 --> U8[U8 rede externa]
-    B5 --> B6[B6 FS persistente]
-    P1 --> P2[P2 cache/encadeamento] --> P3[P3 otimizações] --> P4[P4 JIT Wasm]
+    U4 --> U5[U5 full signals ✅]
+    U4 --> U7[U7 local sockets]
+    U7 --> U8[U8 external networking]
+    B5 --> B6[B6 persistent file system]
+    P1 --> P2[P2 cache/chaining] --> P3[P3 optimizations] --> P4[P4 Wasm JIT]
     P4 --> P6[P6 snapshots]
-    U8 --> N1[N1-N4 Node no V8]
+    U8 --> N1[N1–N4 Node on V8]
     B6 --> B7[B7 SDK]
 ```
 
-Em marcos, cada um com uma demonstração:
+Each milestone has a demonstration.
 
-1. **Marco 1: Python e shell no navegador.** B5, P1, U9 parcial. Demo: abrir a
-   página e ter `sh` e `python3` interativos, com arquivos.
-2. ✅ **Marco 2: linguagens com threads.** U2, U3, U4, U5. Ruby e Go rodam com saída idêntica ao qemu (programa Go com goroutines: 11 s com JIT, 164 s interpretado). Demo: Ruby e Go
-   rodando (lentos), Python com `threading` e `asyncio`.
-3. **Marco 3: velocidade.** P2, P3, P4. Demo: Python abrindo em menos de 1 s
-   sem snapshot; tabela de benchmarks a 2-5× do qemu.
-4. **Marco 4: rede.** U7, U8. Demo: `pip install requests`, `go get`,
-   `php -S` aberto numa aba.
-5. **Marco 5: produto.** P6, B6, B7, N1-N4, U6, U10. Demo: playground com
-   Python, Node, Go, Ruby, PHP e C, abrindo em milissegundos a partir de
-   imagens congeladas, embutível por terceiros.
+1. **Milestone 1 — Python and a shell in the browser.** B5, P1, partial U9.
+   Open the page and use interactive `sh` and `python3` with files.
+2. ✅ **Milestone 2 — Languages with threads.** U2, U3, U4, U5. Ruby and Go
+   produce identical output to qemu (a Go program with goroutines takes
+   11 s with the JIT and 164 s in the interpreter). Run Ruby and Go at
+   reduced speeds and use Python with `threading` and `asyncio`.
+3. **Milestone 3 — Speed.** P2, P3, P4. Start Python in under 1 s without a
+   snapshot and show a benchmark table with times 2–5× qemu's.
+4. **Milestone 4 — Networking.** U7, U8. Run `pip install requests` and
+   `go get`, then open `php -S` in a tab.
+5. **Milestone 5 — Product.** P6, B6, B7, N1–N4, U6, U10. Show an embeddable
+   playground with Python, Node, Go, Ruby, PHP and C that opens in
+   milliseconds from frozen images.
 
-O JIT pode começar em paralelo a qualquer momento depois do P1: ele não
-depende das frentes U, e as frentes U não dependem dele (só ficam mais
-lentas de testar).
+JIT work can start in parallel at any point after P1. It is independent of
+the U workstream, whose tests run more slowly without it.
 
-## Como validamos
+## Validation
 
-- **Contra Linux real**: todo teste novo roda o mesmo binário no qemu-riscv64
-  e compara stdout, stderr e status, como hoje (`tests/run.rs`,
-  `tests/busybox.rs`, `tests/python.rs`).
-- **Suítes externas**, em subconjuntos crescentes: `libc-test` (musl), testes
-  de syscalls do LTP, testsuite do BusyBox, testsuite do CPython, `go test`
-  da biblioteca padrão.
-- **Benchmarks** (`bench/`): cada marco de desempenho atualiza a tabela contra
-  nativo e qemu.
-- **Pacotes grandes fora do repositório**: como BusyBox e Python, baixados por
-  scripts (`tests/*/fetch.sh`) e ativados por variável de ambiente, por
-  licença e tamanho.
+- **Compare against real Linux.** Run the same binary under qemu-riscv64
+  for each new test and compare stdout, stderr and exit status, as in
+  `tests/run.rs`, `tests/busybox.rs` and `tests/python.rs`.
+- **Run growing subsets of external suites.** Include `libc-test` (musl),
+  LTP syscall tests, the BusyBox and CPython test suites, and `go test`
+  for the Go standard library.
+- **Benchmark each performance milestone.** Update the comparison against
+  native execution and qemu in `bench/`.
+- **Keep large packages outside the repository.** Download packages such
+  as BusyBox and Python with scripts (`tests/*/fetch.sh`) and enable them
+  through environment variables, for licensing and size reasons.
 
-## Riscos específicos
+## Specific risks
 
-| Risco | Mitigação |
+| Risk | Mitigation |
 |---|---|
-| Memória do Wasm32 (4 GiB no total) | U2 (só aloca o que é tocado), imagens enxutas, Memory64 quando os navegadores estabilizarem |
-| Threads sem paralelismo deixam Go/Java lentos | Aceitável para playground; Workers com memória compartilhada depois do JIT |
-| Rede no navegador depende de proxy (sem sockets diretos) | Proxy próprio como parte do produto; cache de pacotes (PyPI, npm) |
-| Linguagens com JIT próprio (JVM) dentro do emulador | `-Xint` para compatibilidade; avaliar alternativa por linguagem |
-| Escopo enorme | Um marco por vez, cada um com demonstração e testes |
+| Wasm32 memory (4 GiB total) | U2 (allocate pages on use), lean images, and Memory64 when browser support stabilizes |
+| Sequential guest threads make Go and Java slow | Acceptable for playgrounds. Add Workers with shared memory after the JIT |
+| Browser networking depends on a proxy due to the lack of direct sockets | A product-managed proxy and package caching (PyPI, npm) |
+| Languages with their own JIT (JVM) inside the emulator | Use `-Xint` for compatibility and evaluate alternatives for each language |
+| Large scope | One milestone at a time, each with a demonstration and tests |

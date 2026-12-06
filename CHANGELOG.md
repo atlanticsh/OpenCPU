@@ -25,6 +25,12 @@ and from 0.7.0 on each one is tagged `vX.Y.Z` in git.
   the browser the JIT takes 2.6-21× qemu's native time; Python from a
   snapshot answers in 257 ms against qemu's 580 ms to start it.
 
+### Changed
+
+- Translated the project vision, CPU requirements and user-mode roadmap
+  from Portuguese to English. Renamed the first two documents to
+  `docs/vision.md` and `docs/cpu-requirements.md`.
+
 ## [0.8.0] - 2026-12-05
 
 ### Added
@@ -186,9 +192,9 @@ lifter → IR → interpreter.
 ### Added
 
 - The project: the Cargo workspace, the crate names reserved on crates.io,
-  the vision (`docs/visao.md`, in Portuguese) with two execution models,
-  user mode and system mode, and what a CPU requires from the IR
-  (`docs/requisitos-cpu.md`).
+  the vision (`docs/vision.md`, originally in Portuguese) with two execution
+  models, user mode and system mode, and what a CPU requires from the IR
+  (`docs/cpu-requirements.md`).
 
 ## Crate versions
 

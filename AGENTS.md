@@ -20,9 +20,8 @@ The guest ISA today is RV64GC. AArch64 and x86 decoders/lifters are
 placeholders. Node.js is not emulated: it will run on the browser's V8 with a
 JS layer over the user-mode file system and process table.
 
-Read [docs/roadmap.md](docs/roadmap.md) for what is done and what comes next
-(fronts U, P, B, N, I), and [docs/visao.md](docs/visao.md) for the product
-vision. Both are in Portuguese.
+Read the [user-mode roadmap](docs/roadmap.md) for status and planned work
+(U, P, B, N, I) and the [project vision](docs/vision.md) for product direction.
 
 ## Layout
 
@@ -41,7 +40,7 @@ vision. Both are in Portuguese.
 | `examples/hello` | Browser demo: Vite + React + xterm.js, guest in a Web Worker (Bun) |
 | `proxy/` | Wisp proxy for the browser's network: Cloudflare Worker and a Bun dev server (AGPL-3.0) |
 | `bench/` | Benchmarks against native and `qemu-riscv64` |
-| `docs/` | Vision, CPU requirements of the IR, roadmap (Portuguese) |
+| `docs/` | Vision, CPU requirements of the IR, user-mode roadmap |
 | `linkedin/` | Local marketing drafts, gitignored: never commit or edit |
 
 ## Commands
@@ -98,8 +97,7 @@ Ask before downloading anything new, and say what, from where and how big.
 - `opencpu-interp` is `no_std` + `alloc`; it favors clarity, since it is the
   reference the JIT backends will be tested against. Speed comes from the JIT
   (roadmap P2-P4), not from making the interpreter clever.
-- Code, comments, README files and commit messages are in **English**. Files
-  in `docs/` are in **Portuguese**.
+- Write code, comments, documentation and commit messages in **English**.
 - Doc comments explain *why* and the Linux behavior being matched; system
   calls note where they deliberately differ from Linux.
 - Unknown system calls return `-ENOSYS`; unsupported flags return `-EINVAL`

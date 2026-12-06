@@ -61,10 +61,11 @@ WebAssembly and, in a Web Worker with an xterm.js terminal, boots Alpine's
 BusyBox shell from a tar image or runs RISC-V C programs
 (`cd examples/hello && bun install && bun run dev`).
 
-See also:
+## Documentation
 
-- [docs/visao.md](docs/visao.md): project vision, layers, products and roadmap (Portuguese)
-- [docs/requisitos-cpu.md](docs/requisitos-cpu.md): what a CPU requires from the IR (Portuguese)
+- [Project vision](docs/vision.md)
+- [CPU requirements for the IR](docs/cpu-requirements.md)
+- [User-mode roadmap](docs/roadmap.md)
 
 ## License
 
