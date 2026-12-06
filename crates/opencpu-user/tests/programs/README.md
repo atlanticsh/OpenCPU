@@ -50,14 +50,38 @@ qemu-riscv64. `build.sh` rebuilds them.
 - `evtest.c`: event I/O and timers: `eventfd`, `timerfd`, `signalfd`,
   `epoll` (level, edge, one-shot, nested), `poll`, `select`, `O_NONBLOCK`,
   `socketpair`, `setitimer`, POSIX timers, `sigtimedwait`.
+- `restest.c`: resources and accounting, as an ordinary user: resource
+  limits and what they enforce (`RLIMIT_NOFILE`, `RLIMIT_FSIZE` with
+  `SIGXFSZ`, `RLIMIT_NPROC`, `prlimit` on a child), CPU time (`getrusage`
+  for the process, a thread and children, `times`, `wait4`, the CPU-time
+  clocks), nice values, `prctl` (names, parent-death signal, subreapers),
+  `getcpu`, affinity and scheduling policies.
+- `permtest.c`: users and permissions, as an ordinary user in an empty
+  directory: the `set*id` calls, permission bits on `open`, `access`,
+  `execve` and directories, `chmod`/`chown`/`utimensat` rules, the
+  set-user-ID bit dropped by a write, set-group-ID directories, and
+  `/proc` (`self/stat`, `self/status`, `self/cmdline`, another process's
+  `stat` asleep and as a zombie, `mounts`, `uptime`, `loadavg`).
+- `iotest.c`: in an empty directory, `sendfile`, `copy_file_range`,
+  `splice`, `tee`, `preadv`/`pwritev` and the `v2` calls, `inotify`,
+  `fcntl` record locks between processes (and open file description
+  locks), and `statfs`.
+- `jobtest.c`: job control and pseudo-terminals: stopping and continuing,
+  `wait4` and `waitid` reports, `SIGCHLD` codes, handled and ignored stop
+  signals, `SIGCONT` discarding a pending stop, `/dev/ptmx` and
+  `/dev/pts`, sessions and controlling terminals, Ctrl-C and Ctrl-Z typed
+  on the master, `SIGTTIN`/`SIGTTOU` for background groups, `SIGHUP` when
+  the session leader exits, and hang-ups.
 
 ## Third-party code in `hello.elf`
 
-`hello.elf`, `interact.elf`, `fstest.elf`, `proctest.elf`, `memtest.elf`, `threadtest.elf`, `evtest.elf`, `sigtest.elf`, `socktest.elf` and `nettest.elf` are statically linked with:
+`hello.elf`, `interact.elf`, `fstest.elf`, `proctest.elf`, `memtest.elf`, `threadtest.elf`, `evtest.elf`, `sigtest.elf`, `socktest.elf`, `nettest.elf`, `restest.elf`, `permtest.elf`, `iotest.elf` and `jobtest.elf` are statically linked with:
 
-- **musl libc** 1.2.6 (Alpine package `musl-dev` 1.2.6-r3), MIT license:
+- **musl libc** 1.2.6 (Alpine package `musl-dev` 1.2.6-r3; 1.2.6-r7 for
+  `restest`, `permtest`, `iotest` and `jobtest`), MIT license:
   Copyright © 2005-2020 Rich Felker, et al. See
   <https://git.musl-libc.org/cgit/musl/tree/COPYRIGHT>.
 - **LLVM compiler-rt builtins** 22.1.3 (Alpine package `compiler-rt`
-  22.1.3-r0), Apache License 2.0 with LLVM Exceptions. See
+  22.1.3-r0; 23.1.6-r0 for the same four), Apache License 2.0 with LLVM
+  Exceptions. See
   <https://github.com/llvm/llvm-project/blob/main/compiler-rt/LICENSE.TXT>.

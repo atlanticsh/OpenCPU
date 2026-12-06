@@ -1,0 +1,67 @@
+child: stopped by Stopped (signal)
+reported once: 0
+without WUNTRACED, WNOHANG: 0
+child: continued
+child: exited 3
+SIGCHLD codes: STOPPED CONTINUED EXITED
+SIGTSTP's default: stopped by Stopped
+then exited 4
+waitid WSTOPPED|WNOWAIT: ok, signo 17, code 5, status 22, pid ok yes
+again, without WNOWAIT: ok, code 5
+again, WNOHANG: ok, pid 0
+waitid WEXITED after SIGKILL: ok, code 2, status 9
+waitid without event flags: Invalid argument
+waitid with no children: No child process
+waitid P_PIDFD on a bad fd: Bad file descriptor
+SIGTSTP with a handler: exited 5
+ignored SIGTSTP, WNOHANG: 0
+SIGSTOP anyway: stopped by Stopped (signal)
+SIGKILL while stopped: killed by Killed
+SIGTSTP pending, then SIGCONT: exited 0 (0: discarded)
+open a locked slave: I/O error
+posix_openpt: ok
+grantpt: ok, unlockpt: ok
+ptsname matches TIOCGPTN: yes
+open the slave: ok
+isatty: master 1, slave 1
+ttyname(slave) is its name: yes
+slave: char device yes, major 136, minor is its number yes, mine yes, mode 620
+master: char device yes, 5:2
+TIOCGPTN on the slave: Not a tty
+tcgetpgrp of a terminal that is not ours: Not a tty
+slave reads: "abc\n"
+master sees the echo: "abc\r\n"
+master reads the slave's output: "out\r\n"
+poll slave with half a line: 0
+poll slave with the line: 1
+slave reads: "yz\n"
+echo with an erase: "x\x08 \x08yz\r\n"
+raw slave reads: "q\r"
+raw output: "a\nb"
+window size through the master: 33x77
+FIONREAD: 8
+after tcflush: 0
+echo: "pending\r\n"
+leader: setsid ok, TIOCSCTTY ok
+leader: foreground group is us: yes, session id ours
+leader: /dev/tty: ok
+leader: got Interrupt
+leader: got Window changed
+leader: background read: stopped by Stopped (tty input)
+leader: background read, SIGTTIN ignored: I/O error
+leader: background write: ok
+leader: background write with TOSTOP: stopped by Stopped (tty output)
+leader: background write with TOSTOP, SIGTTOU ignored: ok
+leader: background tcsetpgrp: stopped by Stopped (tty output)
+leader: background tcsetpgrp, SIGTTOU ignored: ok
+leader: still in the foreground: yes
+leader: foreground job after Ctrl-Z: stopped by Stopped
+after the leader exits, its foreground job got: Hangup
+we reap the job: yes
+the terminal showed: "^Cbg\r\nbg\r\n^Z"
+master read after the slave closed: I/O error
+master poll: HUP
+slave read after the master closed: ""
+and again: ""
+slave write: I/O error
+slave poll: IN OUT HUP

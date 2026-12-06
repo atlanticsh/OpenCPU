@@ -29,6 +29,9 @@ pub(crate) enum Target {
     TimerFd(Rc<RefCell<TimerFd>>),
     SignalFd(Rc<RefCell<SignalFd>>),
     Epoll(Rc<RefCell<Epoll>>),
+    /// One side of a pseudo-terminal.
+    Pty(Rc<crate::pty::End>),
+    Inotify(Rc<RefCell<crate::inotify::Inotify>>),
 }
 
 // Status flags (asm-generic `fcntl.h`).
@@ -36,6 +39,7 @@ pub(crate) const O_ACCMODE: u32 = 0o3;
 pub(crate) const O_WRONLY: u32 = 0o1;
 pub(crate) const O_CREAT: u32 = 0o100;
 pub(crate) const O_EXCL: u32 = 0o200;
+pub(crate) const O_NOCTTY: u32 = 0o400;
 pub(crate) const O_TRUNC: u32 = 0o1000;
 pub(crate) const O_APPEND: u32 = 0o2000;
 pub(crate) const O_NONBLOCK: u32 = 0o4000;
@@ -55,6 +59,9 @@ pub(crate) struct Description {
     pub flags: u32,
     /// For directories: how many entries `getdents64` has returned.
     pub dir_pos: usize,
+    /// The directory and name it was opened by, for `inotify`'s events
+    /// on the directory.
+    pub name: Option<(Ino, Vec<u8>)>,
 }
 
 impl Description {
@@ -64,6 +71,7 @@ impl Description {
             offset: 0,
             flags,
             dir_pos: 0,
+            name: None,
         }
     }
 
@@ -78,7 +86,7 @@ impl Description {
 
 pub(crate) type Shared = Rc<RefCell<Description>>;
 
-/// Most descriptors a process may have open (`RLIMIT_NOFILE`).
+/// The default `RLIMIT_NOFILE`.
 pub(crate) const MAX_FDS: usize = 1024;
 
 #[derive(Clone)]
@@ -88,9 +96,20 @@ struct Slot {
 }
 
 /// A process's file descriptor table.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct FdTable {
     slots: Vec<Option<Slot>>,
+    /// Descriptors must be below this (`RLIMIT_NOFILE`).
+    pub limit: usize,
+}
+
+impl Default for FdTable {
+    fn default() -> FdTable {
+        FdTable {
+            slots: Vec::new(),
+            limit: MAX_FDS,
+        }
+    }
 }
 
 impl FdTable {
@@ -136,7 +155,7 @@ impl FdTable {
 
     /// Puts `description` at the lowest free descriptor ≥ `min`.
     pub fn alloc(&mut self, description: Shared, cloexec: bool, min: usize) -> Option<i32> {
-        let fd = (min..MAX_FDS).find(|&i| self.slots.get(i).is_none_or(Option::is_none))?;
+        let fd = (min..self.limit).find(|&i| self.slots.get(i).is_none_or(Option::is_none))?;
         self.install(fd, description, cloexec);
         Some(fd as i32)
     }
@@ -144,7 +163,7 @@ impl FdTable {
     /// Puts `description` at `fd`, closing what was there (`dup2`, `dup3`).
     pub fn put(&mut self, fd: i32, description: Shared, cloexec: bool) -> bool {
         match usize::try_from(fd) {
-            Ok(i) if i < MAX_FDS => {
+            Ok(i) if i < self.limit => {
                 self.install(i, description, cloexec);
                 true
             }
@@ -255,6 +274,8 @@ impl Descriptions {
                 })?;
             }
             Target::Socket(_) => return Err(SnapshotError::Unsupported("an open socket")),
+            Target::Pty(_) => return Err(SnapshotError::Unsupported("a pseudo-terminal")),
+            Target::Inotify(_) => return Err(SnapshotError::Unsupported("an inotify instance")),
             Target::EventFd(e) => {
                 w.u8(3);
                 w.shared(Kind::EventFd, e, |w, e| {
@@ -312,6 +333,7 @@ pub(crate) fn load_descriptions(r: &mut Reader) -> SnapResult<Vec<Shared>> {
             offset,
             flags,
             dir_pos,
+            name: None,
         })));
     }
     for watch in pending {

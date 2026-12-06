@@ -44,7 +44,32 @@ terminal widget.
 - A terminal line discipline, like the kernel's: canonical mode with line
   editing (Backspace, Ctrl-U, Ctrl-W, Ctrl-D), echo, raw mode through
   `termios` ioctls, `\n` → `\r\n` output, the window size, and Ctrl-C /
-  Ctrl-\ as `SIGINT` / `SIGQUIT`. Hosts only pass raw keystrokes and bytes.
+  Ctrl-\ / Ctrl-Z as `SIGINT` / `SIGQUIT` / `SIGTSTP`. Hosts only pass raw
+  keystrokes and bytes.
+- Pseudo-terminals: `/dev/ptmx` and `/dev/pts/N` with the same line
+  discipline between master and slave, locking, names (`ptsname`,
+  `ttyname`), window size and `SIGWINCH`, and hang-ups when either side
+  closes.
+- Job control: stop signals stop a process's threads until `SIGCONT`;
+  parents see stops and continues through `SIGCHLD`, `wait4`
+  (`WUNTRACED`, `WCONTINUED`) and `waitid`. Sessions own a controlling
+  terminal (the host's, or a pseudo-terminal); background groups that
+  read it get `SIGTTIN`, and those that write with `TOSTOP` or change its
+  settings `SIGTTOU`. A session leader's exit hangs up its terminal, and
+  orphaned groups with stopped members get `SIGHUP` and `SIGCONT`.
+- Users and permissions: processes have real, effective, saved and file
+  system user and group ids and supplementary groups (`setuid`,
+  `setresuid`, `setfsuid`, `setgroups`…, set-user-ID programs), and the
+  file calls check permission bits as Linux does for them, root included:
+  directory search, read, write and execute, sticky directories, the
+  rules of `chmod`, `chown` and `utimensat`, `access` with the real ids.
+  The first process runs as uid and gid 1000 (`user`).
+- Resources: CPU time (the host's time running each thread) in
+  `getrusage`, `times` and the CPU-time clocks; resource limits inherited
+  and enforced (`RLIMIT_NOFILE`, `RLIMIT_FSIZE` with `SIGXFSZ`,
+  `RLIMIT_NPROC`, `RLIMIT_AS`, `RLIMIT_STACK`, `RLIMIT_CPU`); nice values,
+  scheduling policies, `prctl` (names, parent-death signal, subreapers,
+  `no_new_privs`), `getcpu` and CPU affinity.
 - An in-memory file system: directories, files, symbolic and hard links,
   `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/tty`, loaded from a tar
   archive (ustar, GNU and pax) or mounted from an image (`Image`: an
@@ -57,7 +82,9 @@ terminal widget.
   `p`/`v` variants, `lseek`, `getdents64`, `stat`/`statx`, `mkdirat`,
   `unlinkat`, `renameat2`, `linkat`, `symlinkat`, `readlinkat`, `chdir`,
   `getcwd`, `fchmodat`, `utimensat`, `ftruncate`, `fallocate`, `flock`,
-  file-backed `mmap`…
+  `fcntl` record locks (POSIX and open file description), `sendfile`,
+  `copy_file_range`, `splice`, `tee`, `preadv2`/`pwritev2`, `statfs`,
+  `inotify`, file-backed `mmap`…
 - Processes: `fork`/`vfork` (`clone`), `execve` (ELF executables and `#!`
   scripts), `exit`, `wait4`, `kill`, process groups and sessions, with the
   terminal's foreground group getting Ctrl-C. A round-robin scheduler runs
@@ -137,8 +164,10 @@ terminal widget.
   program names (`PT_INTERP`, musl's `ld-musl-riscv64.so.1`) is mapped
   from the file system and loads the shared libraries itself through
   `openat` and file-backed `mmap`. PIEs and the loader go at fixed bases.
-- A minimal `/proc`: `cpuinfo`, `meminfo`, `version`, `self/maps`, and `readlink` of
-  `/proc/self/exe` and `/proc/self/fd/N`; `sysinfo`,
+- `/proc`: a directory per process and `self` (`stat`, `status`,
+  `cmdline`, `comm`, `maps`, `statm`, `mounts`), the system's `cpuinfo`,
+  `meminfo`, `version`, `mounts`, `uptime`, `loadavg` and `stat`, and
+  `readlink` of `/proc/self/exe` and `/proc/self/fd/N`; `sysinfo`,
   `sched_getaffinity`.
 - Threads: `clone` with `CLONE_THREAD` (shared memory, descriptors and
   handlers; per-thread registers, TLS, signal mask and pending signals),
@@ -153,9 +182,9 @@ terminal widget.
 - Unhandled faults end the process with the signal Linux would send
   (`SIGSEGV`, `SIGILL`, `SIGBUS`, `SIGTRAP`).
 
-Not yet: job control stops (`SIGTSTP`); a process signal goes to one of
-its threads when sent, not to whichever unblocks it first; no permission
-checks (one user owns every file).
+Not yet: a process signal goes to one of its threads when sent, not to
+whichever unblocks it first; snapshots refuse open pseudo-terminals and
+`inotify` instances.
 
 ## Testing
 

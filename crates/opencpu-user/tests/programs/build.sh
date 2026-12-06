@@ -3,7 +3,9 @@
 # come from running them under qemu-riscv64.
 #
 # args.s and illegal.s: static RV64IC executables without libc (clang, ld.lld).
-# hello.c, interact.c, fstest.c, proctest.c, memtest.c, threadtest.c, evtest.c, sigtest.c, socktest.c and nettest.c: static, linked against musl. Set MUSL to an unpacked Alpine
+# hello.c, interact.c, fstest.c, proctest.c, memtest.c, threadtest.c, evtest.c,
+# sigtest.c, socktest.c, nettest.c, restest.c, permtest.c, iotest.c and
+# jobtest.c: static, linked against musl. Set MUSL to an unpacked Alpine
 # riscv64 musl-dev package and COMPILER_RT to libclang_rt.builtins-riscv64.a
 # from Alpine's compiler-rt package; without them the C programs are kept as
 # they are. interact.elf needs a terminal, so it has no recorded output.
@@ -24,7 +26,8 @@ done
 
 if [ -n "${MUSL:-}" ] && [ -n "${COMPILER_RT:-}" ]; then
     lib="$MUSL/usr/lib"
-    for c in hello interact fstest proctest memtest threadtest evtest sigtest socktest nettest; do
+    for c in hello interact fstest proctest memtest threadtest evtest sigtest socktest nettest \
+        restest permtest iotest jobtest; do
         clang --target=riscv64-linux-musl -march=rv64gc -mabi=lp64d -O2 \
             -nostdlib -static -fuse-ld=lld -isystem "$MUSL/usr/include" \
             "$lib/crt1.o" "$lib/crti.o" "$c.c" "$lib/libc.a" "$COMPILER_RT" "$lib/crtn.o" \
@@ -93,3 +96,24 @@ status=0
 echo "$status" > nettest.status
 kill "$server"
 rm -f nettest.err
+
+# restest, permtest and iotest run as an ordinary user (root passes the
+# permission checks they expect to fail); permtest and iotest work in an
+# empty directory.
+status=0
+"$QEMU" ./restest.elf > restest.out 2> restest.err || status=$?
+echo "$status" > restest.status
+rm -f restest.err
+for name in permtest iotest; do
+    work=$(mktemp -d)
+    status=0
+    (cd "$work" && "$QEMU" "$OLDPWD/$name.elf" one "two words") > "$name.out" 2> "$name.err" || status=$?
+    echo "$status" > "$name.status"
+    rm -rf "$work"
+    rm -f "$name.err"
+done
+# jobtest makes its own terminals; its input is not one.
+status=0
+"$QEMU" ./jobtest.elf < /dev/null > jobtest.out 2> jobtest.err || status=$?
+echo "$status" > jobtest.status
+rm -f jobtest.err

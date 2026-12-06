@@ -27,6 +27,9 @@ and from 0.7.0 on each one is tagged `vX.Y.Z` in git.
 
 ### Changed
 
+- Roadmap: U6 (job control and pseudo-terminals), U9 (file system
+  fidelity) and U10 (resources and accounting) are done, checked by four
+  new test programs recorded under qemu-riscv64.
 - Translated the project vision, CPU requirements and user-mode roadmap
   from Portuguese to English. Renamed the first two documents to
   `docs/vision.md` and `docs/cpu-requirements.md`.

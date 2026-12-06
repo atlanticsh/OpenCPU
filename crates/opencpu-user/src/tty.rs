@@ -10,7 +10,9 @@
 //! - in raw mode, hands every byte to `read` as soon as it arrives;
 //! - echoes what is typed (`ECHO`), maps Enter's `\r` to `\n` (`ICRNL`) and
 //!   output `\n` to `\r\n` (`ONLCR`);
-//! - turns Ctrl-C and Ctrl-\ into `SIGINT` and `SIGQUIT` (`ISIG`).
+//! - turns Ctrl-C, Ctrl-\ and Ctrl-Z into `SIGINT`, `SIGQUIT` and
+//!   `SIGTSTP` (`ISIG`), echoing them as `^C`, `^\` and `^Z`;
+//! - with `TOSTOP`, lets the system stop background writers.
 //!
 //! Programs change these settings with the `TCGETS`/`TCSETS` ioctls, which
 //! use the kernel's `struct termios` layout (36 bytes on RISC-V).
@@ -39,6 +41,7 @@ const ECHO: u32 = 0o10;
 const ECHOE: u32 = 0o20;
 const ECHOK: u32 = 0o40;
 const ECHONL: u32 = 0o100;
+const TOSTOP: u32 = 0o400;
 const ECHOCTL: u32 = 0o1000;
 const ECHOKE: u32 = 0o4000;
 const IEXTEN: u32 = 0o100000;
@@ -50,6 +53,7 @@ const VERASE: usize = 2;
 const VKILL: usize = 3;
 const VEOF: usize = 4;
 const VMIN: usize = 6;
+const VSUSP: usize = 10;
 const VEOL: usize = 11;
 const VWERASE: usize = 14;
 const VEOL2: usize = 16;
@@ -88,7 +92,7 @@ impl Default for Tty {
         cc[VMIN] = 1;
         cc[8] = 0x11; // VSTART ^Q
         cc[9] = 0x13; // VSTOP ^S
-        cc[10] = 0x1a; // VSUSP ^Z
+        cc[VSUSP] = 0x1a; // ^Z
         cc[12] = 0x12; // VREPRINT ^R
         cc[13] = 0x0f; // VDISCARD ^O
         cc[VWERASE] = 0x17; // ^W
@@ -151,6 +155,11 @@ impl Tty {
         self.lflag & ICANON != 0
     }
 
+    /// `TOSTOP`: background processes writing get `SIGTTOU`.
+    pub(crate) fn tostop(&self) -> bool {
+        self.lflag & TOSTOP != 0
+    }
+
     /// Reads pending input into `buf`. `None` means nothing is ready and the
     /// reader must wait for more keystrokes; `Some(0)` is end-of-file (or an
     /// empty non-blocking read in raw mode with `VMIN` = 0).
@@ -189,17 +198,20 @@ impl Tty {
                 c = b'\r';
             }
 
-            if self.lflag & ISIG != 0 && (c == self.cc[VINTR] || c == self.cc[VQUIT]) {
+            let isig = [self.cc[VINTR], self.cc[VQUIT], self.cc[VSUSP]];
+            if self.lflag & ISIG != 0 && c != 0 && isig.contains(&c) {
+                // Echoed as `^C`, with no newline: the shell prints its own.
                 if echoing {
                     self.echo_char(c, echo);
-                    echo.extend_from_slice(b"\r\n");
                 }
                 self.flush_input();
                 raw_batch.clear();
                 signal = Some(if c == self.cc[VINTR] {
                     Signal::Int
-                } else {
+                } else if c == self.cc[VQUIT] {
                     Signal::Quit
+                } else {
+                    Signal::Other(crate::signal::SIGTSTP)
                 });
                 continue;
             }
@@ -379,7 +391,7 @@ mod tests {
         let mut tty = Tty::default();
         let (echo, signal) = feed(&mut tty, b"rm -rf\x03");
         assert_eq!(signal, Some(Signal::Int));
-        assert!(echo.ends_with(b"^C\r\n"));
+        assert!(echo.ends_with(b"^C"));
         assert_eq!(tty.available(), 0);
         assert_eq!(read_all(&mut tty), None);
     }

@@ -18,6 +18,7 @@ use crate::errno::{EINVAL, ENOMEM, EPERM};
 use crate::memory::GuestMemory;
 use crate::process::{Pid, UID};
 
+pub const SIGHUP: u8 = 1;
 pub const SIGILL: u8 = 4;
 pub const SIGTRAP: u8 = 5;
 pub const SIGBUS: u8 = 7;
@@ -33,6 +34,8 @@ pub const SIGTSTP: u8 = 20;
 pub const SIGTTIN: u8 = 21;
 pub const SIGTTOU: u8 = 22;
 pub const SIGURG: u8 = 23;
+pub const SIGXCPU: u8 = 24;
+pub const SIGXFSZ: u8 = 25;
 pub const SIGWINCH: u8 = 28;
 pub const SIGSYS: u8 = 31;
 /// The first real-time signal (the kernel's; C libraries reserve a few).
@@ -43,6 +46,7 @@ pub const NSIG: u8 = 64;
 pub const SIG_DFL: u64 = 0;
 pub const SIG_IGN: u64 = 1;
 
+pub const SA_NOCLDSTOP: u64 = 1;
 pub const SA_ONSTACK: u64 = 0x0800_0000;
 pub const SA_RESTART: u64 = 0x1000_0000;
 pub const SA_NODEFER: u64 = 0x4000_0000;
@@ -61,6 +65,8 @@ pub const BUS_ADRALN: i32 = 1;
 pub const FPE_INTDIV: i32 = 1;
 pub const CLD_EXITED: i32 = 1;
 pub const CLD_KILLED: i32 = 2;
+pub const CLD_STOPPED: i32 = 5;
+pub const CLD_CONTINUED: i32 = 6;
 
 /// The bit of signal `sig` in a mask.
 pub const fn bit(sig: u8) -> u64 {
@@ -151,12 +157,13 @@ impl SigInfo {
         info
     }
 
-    /// `SIGCHLD` for child `pid`: `CLD_EXITED` with its exit code, or
-    /// `CLD_KILLED` with the signal. CPU times are reported as 0.
-    pub fn child(code: i32, pid: Pid, status: i32) -> SigInfo {
+    /// `SIGCHLD` for child `pid` of real user `uid`: `CLD_EXITED` with
+    /// its exit code, `CLD_KILLED` with the signal, `CLD_STOPPED` with the
+    /// stop signal, `CLD_CONTINUED`. CPU times are reported as 0.
+    pub fn child(code: i32, pid: Pid, status: i32, uid: u32) -> SigInfo {
         let mut info = SigInfo::new(SIGCHLD, code);
         info.put32(16, pid);
-        info.put32(20, UID as u32);
+        info.put32(20, uid);
         info.put32(24, status as u32);
         info
     }
@@ -244,13 +251,14 @@ impl SigInfo {
 pub enum Default {
     Terminate,
     Ignore,
+    /// Job control: the process stops until `SIGCONT`.
+    Stop,
 }
 
 pub fn default_action(sig: u8) -> Default {
     match sig {
         SIGCHLD | SIGCONT | SIGURG | SIGWINCH => Default::Ignore,
-        // No job control stops: treated as ignored.
-        SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU => Default::Ignore,
+        SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU => Default::Stop,
         _ => Default::Terminate,
     }
 }
@@ -259,6 +267,7 @@ pub fn default_action(sig: u8) -> Default {
 pub enum Delivery {
     Ignore,
     Terminate,
+    Stop,
     Handle(Sigaction),
 }
 
@@ -464,8 +473,11 @@ impl Signals {
     /// Takes `sig` off the pending set and decides what to do with it.
     pub fn take(&mut self, sig: u8) -> (Delivery, SigInfo) {
         let info = self.dequeue(sig).unwrap_or_else(|| SigInfo::kernel(sig));
-        if bit(sig) & UNBLOCKABLE != 0 {
+        if sig == SIGKILL {
             return (Delivery::Terminate, info);
+        }
+        if sig == SIGSTOP {
+            return (Delivery::Stop, info);
         }
         let idx = usize::from(sig - 1);
         let action = self.actions[idx];
@@ -474,6 +486,7 @@ impl Signals {
             SIG_DFL => match default_action(sig) {
                 Default::Ignore => Delivery::Ignore,
                 Default::Terminate => Delivery::Terminate,
+                Default::Stop => Delivery::Stop,
             },
             _ => {
                 if action.flags & SA_RESETHAND != 0 {
@@ -735,10 +748,10 @@ mod tests {
         s.send(SigInfo::fault(SIGSEGV, SEGV_MAPERR, 0));
         assert_eq!(s.next_deliverable(), Some(SIGSEGV));
         // SIGCHLD is ignored by default: dropped unless blocked.
-        s.send(SigInfo::child(CLD_EXITED, 9, 0));
+        s.send(SigInfo::child(CLD_EXITED, 9, 0, 1000));
         assert_eq!(s.pending & bit(SIGCHLD), 0);
         s.mask = bit(SIGCHLD);
-        s.send(SigInfo::child(CLD_EXITED, 9, 0));
+        s.send(SigInfo::child(CLD_EXITED, 9, 0, 1000));
         assert_eq!(s.next_in(bit(SIGCHLD)), Some(SIGCHLD));
     }
 

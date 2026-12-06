@@ -6,8 +6,11 @@
 //! memory. Device files (`/dev/null`, `/dev/tty`…) have no contents: reads
 //! and writes on them are handled by the system calls.
 //!
-//! There are no permission checks: the guest runs as a single user who owns
-//! everything.
+//! Permission bits are checked as Linux checks them, for the user the
+//! running system call acts as ([`Fs::who`], set by the process around each
+//! call; the host's own calls act as root): searching a directory needs its
+//! `x` bit, and [`Fs::permitted`] answers the rest for the system calls.
+//! New inodes belong to that user.
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -38,6 +41,10 @@ pub enum Device {
     Random,
     /// `/dev/tty`: the process's terminal.
     Tty,
+    /// `/dev/ptmx`: opening it makes a new pseudo-terminal.
+    Ptmx,
+    /// `/dev/pts/N`: the terminal side of pseudo-terminal `N`.
+    PtySlave(u32),
 }
 
 impl Device {
@@ -48,6 +55,8 @@ impl Device {
             Device::Zero => (1, 5),
             Device::Random => (1, 9),
             Device::Tty => (5, 0),
+            Device::Ptmx => (5, 2),
+            Device::PtySlave(n) => (136 + (n >> 20), n & 0xf_ffff),
         }
     }
 }
@@ -88,6 +97,36 @@ pub struct Node {
     pub atime: Timespec,
     pub mtime: Timespec,
     pub ctime: Timespec,
+}
+
+// Bits of `st_mode` beyond the permissions.
+pub const S_ISUID: u32 = 0o4000;
+pub const S_ISGID: u32 = 0o2000;
+pub const S_ISVTX: u32 = 0o1000;
+
+// Access a permission check asks for.
+pub const MAY_EXEC: u32 = 1;
+pub const MAY_WRITE: u32 = 2;
+pub const MAY_READ: u32 = 4;
+
+/// Who a file system operation acts for: the file system user and group
+/// ids of a process (`fsuid`, `fsgid`) and its supplementary groups.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Who {
+    pub uid: u32,
+    pub gid: u32,
+    pub groups: Vec<u32>,
+}
+
+impl Who {
+    /// The superuser, who passes every check but the execute bits.
+    pub fn root() -> Who {
+        Who::default()
+    }
+
+    pub fn in_group(&self, gid: u32) -> bool {
+        self.gid == gid || self.groups.contains(&gid)
+    }
 }
 
 // File type bits of `st_mode`.
@@ -136,6 +175,23 @@ impl Node {
     pub fn is_dir(&self) -> bool {
         matches!(self.kind, NodeKind::Dir { .. })
     }
+
+    /// Whether `who` may access this inode as `mask` asks ([`MAY_READ`],
+    /// [`MAY_WRITE`], [`MAY_EXEC`]), by its owner, group and other bits.
+    /// Root may do anything but execute a file no one may execute.
+    pub fn permitted(&self, who: &Who, mask: u32) -> bool {
+        if who.uid == 0 {
+            return mask & MAY_EXEC == 0 || self.is_dir() || self.perm & 0o111 != 0;
+        }
+        let bits = if who.uid == self.uid {
+            self.perm >> 6
+        } else if who.in_group(self.gid) {
+            self.perm >> 3
+        } else {
+            self.perm
+        } & 7;
+        bits & mask == mask
+    }
 }
 
 /// Symbolic links followed in one lookup before giving up with `ELOOP`.
@@ -157,6 +213,9 @@ pub struct Fs {
     pub(crate) image: Option<crate::image::Store>,
     /// Bumped by every change (see [`generation`](Self::generation)).
     pub(crate) generation: u64,
+    /// Who the operations act for: permission checks and the owner of
+    /// new inodes. Root unless a system call is running.
+    pub who: Who,
 }
 
 impl Default for Fs {
@@ -186,14 +245,16 @@ impl Fs {
             now: Timespec::default(),
             image: None,
             generation: 0,
+            who: Who::root(),
         }
     }
 
     /// The minimal tree every process gets: `/dev` with `null`, `zero`,
-    /// `random`, `urandom` and `tty`, a world-writable `/tmp`, `/home`,
-    /// `/etc/resolv.conf` and `/etc/hosts` for the network, and
-    /// `/proc` with `cpuinfo`, `meminfo`, `version` and `self/maps`
-    /// (`/proc/self/exe` and `/proc/self/fd/N` are answered by `readlink`).
+    /// `random`, `urandom`, `tty`, `ptmx` and `pts`, a world-writable
+    /// `/tmp`, `/root`, `/home/user` (the user's, uid 1000),
+    /// `/etc/passwd` and `/etc/group` with those two users,
+    /// `/etc/resolv.conf` and `/etc/hosts` for the network, and `/proc`
+    /// (filled by the process: see `procfs`).
     pub fn new() -> Fs {
         let mut fs = Fs::empty();
         let dev = fs.mkdir(ROOT, b"dev", 0o755).expect("fresh tree");
@@ -203,35 +264,36 @@ impl Fs {
             (b"random", Device::Random),
             (b"urandom", Device::Random),
             (b"tty", Device::Tty),
+            (b"ptmx", Device::Ptmx),
         ] {
             fs.create(dev, name, NodeKind::Device(device), 0o666)
                 .expect("fresh tree");
         }
+        fs.mkdir(dev, b"pts", 0o755).expect("fresh tree");
         fs.mkdir(ROOT, b"tmp", 0o1777).expect("fresh tree");
-        fs.mkdir(ROOT, b"home", 0o755).expect("fresh tree");
+        fs.mkdir(ROOT, b"root", 0o700).expect("fresh tree");
+        let home = fs.mkdir(ROOT, b"home", 0o755).expect("fresh tree");
+        let user = fs.mkdir(home, b"user", 0o755).expect("fresh tree");
+        let node = fs.node_mut(user);
+        node.uid = crate::process::UID as u32;
+        node.gid = crate::process::UID as u32;
         // The network's names: qemu's user-mode DNS address (which the host
         // answers through its own resolver) and this machine's names.
         let etc = fs.mkdir(ROOT, b"etc", 0o755).expect("fresh tree");
         for (name, text) in [
             (&b"resolv.conf"[..], &b"nameserver 10.0.2.3\n"[..]),
             (b"hosts", b"127.0.0.1\tlocalhost\n::1\t\tlocalhost\n"),
+            (
+                b"passwd",
+                b"root:x:0:0:root:/root:/bin/sh\nuser:x:1000:1000:user:/home/user:/bin/sh\n",
+            ),
+            (b"group", b"root:x:0:root\nuser:x:1000:user\n"),
         ] {
             fs.create(etc, name, NodeKind::File(Rc::new(text.to_vec())), 0o644)
                 .expect("fresh tree");
         }
         let proc = fs.mkdir(ROOT, b"proc", 0o555).expect("fresh tree");
-        for (name, text) in [
-            (&b"cpuinfo"[..], &b"processor\t: 0\nhart\t\t: 0\nisa\t\t: rv64imafdc_zicsr_zifencei\nmmu\t\t: sv39\nuarch\t\t: opencpu\n\n"[..]),
-            (b"meminfo", b"MemTotal:        2097152 kB\nMemFree:         1048576 kB\nMemAvailable:    1048576 kB\nBuffers:               0 kB\nCached:                0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n"),
-            (b"version", b"Linux version 6.6.0 (opencpu) #1 OpenCPU\n"),
-        ] {
-            fs.create(proc, name, NodeKind::File(Rc::new(text.to_vec())), 0o444)
-                .expect("fresh tree");
-        }
-        let me = fs.mkdir(proc, b"self", 0o555).expect("fresh tree");
-        // Opening it gives the opener's map (see `files::openat`).
-        fs.create(me, b"maps", NodeKind::File(Rc::default()), 0o444)
-            .expect("fresh tree");
+        crate::procfs::populate(&mut fs, proc);
         fs
     }
 
@@ -247,6 +309,14 @@ impl Fs {
     pub(crate) fn node_mut(&mut self, ino: Ino) -> &mut Node {
         self.generation += 1;
         self.nodes[ino].as_mut().expect("live inode")
+    }
+
+    /// Drops inode `ino`, which has no name left and which nothing may
+    /// refer to again (a `/proc` placeholder of a reaped process).
+    pub(crate) fn forget(&mut self, ino: Ino) {
+        if self.nodes[ino].as_ref().is_some_and(|n| n.nlink == 0) {
+            self.nodes[ino] = None;
+        }
     }
 
     /// Replaces what `ino` holds without counting it as a change (a file
@@ -300,11 +370,19 @@ impl Fs {
             return Err(EEXIST);
         }
         let is_dir = matches!(kind, NodeKind::Dir { .. });
+        // A set-group-ID directory gives new inodes its group, and new
+        // directories its set-group-ID bit.
+        let parent = self.node(dir);
+        let (gid, perm) = if parent.perm & S_ISGID != 0 {
+            (parent.gid, perm | if is_dir { S_ISGID } else { 0 })
+        } else {
+            (self.who.gid, perm)
+        };
         let node = Node {
             kind,
             perm: perm & 0o7777,
-            uid: 0,
-            gid: 0,
+            uid: self.who.uid,
+            gid,
             nlink: if is_dir { 2 } else { 1 },
             atime: self.now,
             mtime: self.now,
@@ -327,8 +405,8 @@ impl Fs {
         let node = Node {
             kind,
             perm: perm & 0o7777,
-            uid: 0,
-            gid: 0,
+            uid: self.who.uid,
+            gid: self.who.gid,
             nlink: 0,
             atime: self.now,
             mtime: self.now,
@@ -488,6 +566,9 @@ impl Fs {
             if !self.node(dir).is_dir() {
                 return Err(ENOTDIR);
             }
+            if !self.node(dir).permitted(&self.who, MAY_EXEC) {
+                return Err(EACCES);
+            }
             let next = match *part {
                 b"." => dir,
                 b".." => self.parent(dir),
@@ -533,6 +614,9 @@ impl Fs {
         if !self.node(dir).is_dir() {
             return Err(ENOTDIR);
         }
+        if !self.node(dir).permitted(&self.who, MAY_EXEC) {
+            return Err(EACCES);
+        }
         if name.is_empty() {
             return Err(EEXIST); // the root
         }
@@ -566,6 +650,38 @@ impl Fs {
             }
         }
         b"(deleted)".to_vec()
+    }
+
+    /// A directory holding `ino` and its name there (for a file with
+    /// several names, any one), if it has one.
+    pub fn name_of(&self, ino: Ino) -> Option<(Ino, Vec<u8>)> {
+        if ino == ROOT {
+            return None;
+        }
+        if self.node(ino).is_dir() {
+            let parent = self.parent(ino);
+            let (name, _) = self
+                .entries(parent)
+                .ok()?
+                .iter()
+                .find(|&(_, &i)| i == ino)?;
+            return Some((parent, name.clone()));
+        }
+        let mut dirs = vec![ROOT];
+        while let Some(dir) = dirs.pop() {
+            let Ok(entries) = self.entries(dir) else {
+                continue;
+            };
+            for (name, &child) in entries.iter() {
+                if child == ino {
+                    return Some((dir, name.clone()));
+                }
+                if self.node(child).is_dir() {
+                    dirs.push(child);
+                }
+            }
+        }
+        None
     }
 
     /// The absolute path of directory `dir`.
@@ -679,8 +795,12 @@ impl Fs {
     /// are saved by number, so this holds what changed plus the tree's
     /// names, about a hundred bytes per file.
     pub fn save_files(&self) -> Vec<u8> {
-        let mut w = crate::snapshot::begin(self, crate::snapshot::FILES);
-        self.save_nodes(&mut w, true)
+        // What processes put in `/proc` is theirs: a new system makes it
+        // again.
+        let mut tree = self.clone();
+        crate::procfs::clear(&mut tree);
+        let mut w = crate::snapshot::begin(&tree, crate::snapshot::FILES);
+        tree.save_nodes(&mut w, true)
             .expect("a tree alone always saves");
         w.buf
     }
@@ -756,7 +876,14 @@ impl Fs {
                         Device::Zero => 1,
                         Device::Random => 2,
                         Device::Tty => 3,
+                        Device::Ptmx => 4,
+                        // Only the name: a restored system has no
+                        // terminal behind it, and drops it (see `pty`).
+                        Device::PtySlave(_) => 5,
                     });
+                    if let Device::PtySlave(n) = d {
+                        w.u32(*n);
+                    }
                 }
                 NodeKind::Socket => w.u8(5),
             }
@@ -798,6 +925,8 @@ impl Fs {
                     1 => Device::Zero,
                     2 => Device::Random,
                     3 => Device::Tty,
+                    4 => Device::Ptmx,
+                    5 => Device::PtySlave(r.u32()?),
                     _ => return Err(bad()),
                 }),
                 5 => NodeKind::Socket,
@@ -829,6 +958,7 @@ impl Fs {
             // image is loaded.
             image: None,
             generation: 0,
+            who: Who::root(),
         })
     }
 }

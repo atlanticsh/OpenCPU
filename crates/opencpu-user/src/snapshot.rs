@@ -34,7 +34,7 @@ use std::rc::Rc;
 
 /// The format's first bytes, and its version.
 const MAGIC: &[u8; 8] = b"OCPUSNAP";
-pub(crate) const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 3;
 
 /// Why a snapshot could not be made or restored.
 #[derive(Clone, Debug, PartialEq, Eq)]

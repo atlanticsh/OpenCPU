@@ -1,0 +1,100 @@
+sendfile 5: 5
+sendfile 4 from offset 10: 4, offset now 14
+file position after: 5
+sendfile past the end: 0
+dst: "01234abcd"
+sendfile into a pipe: 8
+pipe got "01234567"
+sendfile from a pipe: Bad file descriptor
+copy_file_range 6: 6, offsets 8 6
+copy_file_range with flags: Invalid argument
+copy_file_range at the end: 0
+copy_file_range to a pipe: Invalid argument
+copy: "234567"
+splice file -> pipe: 7
+splice pipe -> file at 3: 7
+splice file -> file: Invalid argument
+splice with an offset on the pipe: Invalid seek
+spliced: 10 bytes, "0123456" from byte 3
+splice from an empty pipe, non-blocking: Bad file descriptor
+tee: 6
+tee copy: "tee me", original still there: "tee me"
+tee with a file: Invalid argument
+pwritev at 4: 11, position 0
+preadv at 4: 11 "hell" "o world"
+preadv2 at -1 (the position): 4 "ab"
+position after preadv2: 4
+pwritev2 with RWF_APPEND: 5
+preadv2 with unknown flags: Not supported
+preadv at a negative offset: Invalid argument
+vec: "ab"
+inotify_init1: ok
+watch dir: ok
+empty read:   read: Resource temporarily unavailable
+poll when empty: 0
+poll after a create: 1, revents 0x1
+FIONREAD: 64
+create, write twice, close:
+  dir: CREATE "a"
+  dir: OPEN "a"
+  dir: MODIFY "a"
+  dir: CLOSE_WRITE "a"
+watch file: ok, a second watch on it: same wd yes
+chmod, open, read, close:
+  dir: ATTRIB "a"
+  file: ATTRIB
+  dir: OPEN "a"
+  file: OPEN
+  dir: ACCESS "a"
+  file: ACCESS
+  dir: CLOSE_NOWRITE "a"
+  file: CLOSE_NOWRITE
+rename, mkdir, move into it:
+  dir: MOVED_FROM "a" cookie
+  dir: MOVED_TO "b" cookie
+  file: MOVE_SELF
+  dir: CREATE ISDIR "sub"
+  dir: MOVED_FROM "b" cookie (new)
+  file: MOVE_SELF
+unlink, rmdir:
+  file: ATTRIB
+  file: DELETE_SELF
+  file: IGNORED
+  dir: DELETE ISDIR "sub"
+read into 20 bytes: Invalid argument
+  dir: CREATE "long-name-for-a-file"
+  dir: OPEN "long-name-for-a-file"
+  dir: CLOSE_WRITE "long-name-for-a-file"
+rm_watch: ok
+  dir: IGNORED
+rm_watch again: Invalid argument
+watch a missing path: No such file or directory
+IN_ONLYDIR on a file: Not a directory
+empty mask: Invalid argument
+one-shot watch, two creates:
+  dir: CREATE "x"
+  dir: IGNORED
+parent write-locks 0-9: ok
+parent read-locks 20-24: ok
+parent's own locks never conflict: ok
+child F_GETLK at 3: type write, 0+15, by parent: yes
+child F_GETLK read at 22: free
+child read-locks 20-21: ok
+child write-locks 16-18: ok
+child write-locks 14-17: Resource temporarily unavailable
+child write-locks 22: Resource temporarily unavailable
+parent closes another descriptor of the file
+child waits for the whole file: ok
+child done: 0
+OFD lock on a: ok
+OFD lock on b, overlapping: Resource temporarily unavailable
+OFD F_GETLK from b: write, pid -1
+OFD lock needs l_pid 0: ok
+process read lock over the OFD lock: Resource temporarily unavailable
+write lock on a read-only descriptor: Bad file descriptor
+bad type: Invalid argument
+statfs .: ok, tmpfs yes
+statfs /proc: ok, proc yes
+statfs missing: No such file or directory
+fstatfs bad fd: Bad file descriptor
+name length: 255, block size set: yes

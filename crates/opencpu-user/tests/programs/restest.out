@@ -1,0 +1,68 @@
+set NOFILE 16/32: ok
+NOFILE now 16/32
+open stops after fd 15: No file descriptors available
+pipe at the limit: No file descriptors available
+dup at the limit: No file descriptors available
+dup2 to 16: Bad file descriptor
+F_DUPFD from 16: Invalid argument
+dup2 to 15: ok
+soft above hard: Invalid argument
+raise the hard limit: Operation not permitted
+soft up to hard: ok
+unknown resource: Invalid argument
+set FSIZE 10000: ok
+write 8000: 8000
+write 4000 more: 2000
+write past the limit: -1 (File too large), SIGXFSZ 1
+pwrite below the limit: 100
+ftruncate past it: File too large, SIGXFSZ 2
+ftruncate below it: ok
+fork over NPROC: Resource temporarily unavailable
+child sees NOFILE 20/32
+prlimit of the child: ok, 20/32
+prlimit sets the child's: ok
+child's now 10/32
+prlimit of a reaped child: No such process
+process CPU clock advanced 30 ms: yes
+thread CPU clock advanced too: yes
+RUSAGE_SELF counts it: yes
+maxrss is set: yes
+thread: RUSAGE_THREAD utime >= 20 ms: yes
+process clock includes the thread: yes
+clock_getcpuclockid of the child: ok
+its clock reads: yes
+wait4 rusage >= 50 ms: yes
+RUSAGE_CHILDREN grew by >= 50 ms: yes
+times: cutime+cstime grew by >= 3 ticks: yes
+times: utime+stime >= 5 ticks: yes, return value positive: yes
+clock_getcpuclockid of a reaped child: No such process
+RUSAGE_BOTH: Invalid argument
+nice starts at 0
+set 5: ok
+now 5
+set 4 (higher priority): Permission denied
+set 30 (clamped): ok, now 19
+child inherits 19
+getpriority of a reaped child: -1 No such process
+bad which: Invalid argument
+PR_SET_NAME: ok
+PR_GET_NAME: restest-worker-
+dumpable: 1
+set dumpable 2: Invalid argument
+pdeathsig starts at 0
+bad pdeathsig: Invalid argument
+unknown option: Invalid argument
+no_new_privs: 0
+subreaper: ok
+is a subreaper: 1
+grandchild had pdeathsig 10, got SIGUSR1, adopted by us: yes
+we reap it: yes, status 0
+getcpu: ok, node 0
+affinity to CPU 0: ok
+affinity is CPU 0 only: yes
+affinity to no CPU that exists: Invalid argument
+scheduler: 0
+SCHED_FIFO range: 1-99
+SCHED_FIFO as a user: Operation not permitted
+SCHED_BATCH: ok, now 3
+back to SCHED_OTHER: ok

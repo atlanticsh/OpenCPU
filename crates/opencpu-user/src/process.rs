@@ -35,6 +35,7 @@ use crate::jit::{self, Jit, JitEngine};
 use crate::memory::{Backing, GuestMemory, PAGE_SIZE, Prot};
 use crate::signal::{self, Delivery, SigInfo, Sigaction, Signals, UNBLOCKABLE};
 use crate::syscall::{self, BlockReason, SyscallResult};
+use crate::task::{RLIMIT_CPU, RLIMIT_NOFILE, RLIMIT_NPROC, Report, Task};
 use crate::timers::Timers;
 use crate::tty::Tty;
 
@@ -200,13 +201,13 @@ pub(crate) struct FutexWait {
 }
 
 /// A thread that is not running at the moment.
-struct Thread {
+pub(crate) struct Thread {
     regs: RegFile,
     pc: u64,
-    tid: Pid,
+    pub(crate) tid: Pid,
     /// Its process.
-    pid: Pid,
-    sig: Signals,
+    pub(crate) pid: Pid,
+    pub(crate) sig: Signals,
     state: State,
     sleep_until: Option<i128>,
     suspend_mask: Option<u64>,
@@ -214,25 +215,28 @@ struct Thread {
     clear_tid: u64,
     futex: Option<FutexWait>,
     wake_hint: Option<i128>,
+    pub(crate) cpu: i128,
+    pub(crate) comm: [u8; 16],
 }
 
 /// What the threads of a process share, for a process none of whose
 /// threads is running.
-struct Shared {
-    mem: GuestMemory,
+pub(crate) struct Shared {
+    pub(crate) mem: GuestMemory,
     brk_start: u64,
     brk: u64,
-    fds: FdTable,
-    cwd: Ino,
-    umask: u32,
+    pub(crate) fds: FdTable,
+    pub(crate) cwd: Ino,
+    pub(crate) umask: u32,
     cache: Translations,
-    pid: Pid,
-    exe: Vec<u8>,
-    ppid: Pid,
-    pgid: Pid,
-    sid: Pid,
-    zombie: Option<Exit>,
+    pub(crate) pid: Pid,
+    pub(crate) exe: Vec<u8>,
+    pub(crate) ppid: Pid,
+    pub(crate) pgid: Pid,
+    pub(crate) sid: Pid,
+    pub(crate) zombie: Option<Exit>,
     timers: Timers,
+    pub(crate) task: Task,
 }
 
 /// A guest process loaded from a Linux RV64 executable, with every
@@ -261,6 +265,10 @@ pub struct Process {
     /// When a timer a blocked wait depends on expires (a `timerfd` in a
     /// `poll`), for [`timer_deadline`](Self::timer_deadline).
     pub(crate) wake_hint: Option<i128>,
+    /// CPU time used (nanoseconds), the current slice not included.
+    pub(crate) cpu: i128,
+    /// Its name (`PR_SET_NAME`, `/proc/PID/comm`), NUL-padded.
+    pub(crate) comm: [u8; 16],
 
     // Its process, shared by the process's threads.
     pub(crate) mem: GuestMemory,
@@ -276,13 +284,27 @@ pub struct Process {
     pub(crate) ppid: Pid,
     pub(crate) pgid: Pid,
     pub(crate) sid: Pid,
-    zombie: Option<Exit>,
+    pub(crate) zombie: Option<Exit>,
     pub(crate) timers: Timers,
+    /// Credentials, limits, CPU time, job-control state.
+    pub(crate) task: Task,
 
     // Shared by everything.
     pub(crate) tty: Tty,
     /// The terminal's foreground process group: it gets Ctrl-C.
     pub(crate) tty_pgrp: Pid,
+    /// The session the host's terminal is the controlling terminal of.
+    pub(crate) tty_sid: Option<Pid>,
+    /// Pseudo-terminals, by number.
+    pub(crate) ptys: crate::pty::Ptys,
+    /// `inotify` instances, to tell them about changes.
+    pub(crate) inotify: crate::inotify::Instances,
+    /// `fcntl` record locks.
+    pub(crate) locks: crate::locks::Locks,
+    /// The files of `/proc` and what each shows.
+    pub(crate) procfs: crate::procfs::ProcFs,
+    /// When the running thread's slice started (monotonic nanoseconds).
+    slice_start: Option<i128>,
     pub(crate) fs: Fs,
     /// `flock` locks, by file: the open file descriptions holding them and
     /// whether exclusively.
@@ -290,11 +312,11 @@ pub struct Process {
     /// The names sockets are bound to (paths, abstract names, ports).
     pub(crate) names: crate::socket::Names,
     /// The other threads, by thread id.
-    threads: BTreeMap<Pid, Thread>,
+    pub(crate) threads: BTreeMap<Pid, Thread>,
     /// The other processes (zombies included), by process id.
-    procs: BTreeMap<Pid, Shared>,
-    next_pid: Pid,
-    init: Pid,
+    pub(crate) procs: BTreeMap<Pid, Shared>,
+    pub(crate) next_pid: Pid,
+    pub(crate) init: Pid,
     system_exit: Option<Exit>,
     interp: Interpreter,
     blocks_executed: u64,
@@ -338,7 +360,9 @@ impl Process {
         random: [u8; 16],
     ) -> Result<Process, LoadError> {
         let exe = absolute(&fs, cwd, argv.first().copied().unwrap_or(b""));
-        let image = load_image(&fs, cwd, elf, &exe, argv, envp, random)?;
+        let mut task = Task::new(0);
+        let image = load_image(&fs, cwd, elf, &exe, argv, envp, random, task.stack_size())?;
+        task.cmdline = cmdline(argv);
         let pid = FIRST_PID;
         Ok(Process {
             regs: image.regs,
@@ -352,6 +376,8 @@ impl Process {
             clear_tid: 0,
             futex: None,
             wake_hint: None,
+            cpu: 0,
+            comm: comm_of(&exe),
             mem: image.mem,
             brk_start: image.end,
             brk: image.end,
@@ -366,8 +392,15 @@ impl Process {
             sid: pid,
             zombie: None,
             timers: Timers::default(),
+            task,
             tty: Tty::default(),
             tty_pgrp: pid,
+            tty_sid: Some(pid),
+            ptys: Default::default(),
+            inotify: Default::default(),
+            locks: Default::default(),
+            procfs: Default::default(),
+            slice_start: None,
             fs,
             flocks: Default::default(),
             names: Default::default(),
@@ -443,9 +476,7 @@ impl Process {
             if let Some(exit) = self.system_exit {
                 return Ok(StepStatus::Exited(exit));
             }
-            let candidates = self.count_threads(|t| {
-                matches!(t, State::Running | State::Blocked(BlockReason::Retry))
-            }) + self.signalled_waiters();
+            let candidates = self.count_candidates() + self.signalled_waiters();
             if candidates == 0 || idle > candidates {
                 // Nobody can make progress until input arrives or a timer
                 // expires.
@@ -664,21 +695,42 @@ impl Process {
         usize::from(f(&self.state)) + self.threads.values().filter(|t| f(&t.state)).count()
     }
 
+    /// Whether process `pid` is stopped (job control).
+    pub(crate) fn is_stopped(&self, pid: Pid) -> bool {
+        self.task_of(pid).is_some_and(|t| t.stopped)
+    }
+
+    /// Threads that could run now: running or retrying a call, in a
+    /// process that is not stopped.
+    fn count_candidates(&self) -> usize {
+        let ready =
+            |state: &State| matches!(state, State::Running | State::Blocked(BlockReason::Retry));
+        usize::from(ready(&self.state) && !self.task.stopped)
+            + self
+                .threads
+                .values()
+                .filter(|t| ready(&t.state) && !self.is_stopped(t.pid))
+                .count()
+    }
+
     /// Keyboard waiters with a signal to handle: they can run.
     fn signalled_waiters(&self) -> usize {
         let has = |state: &State, sig: &Signals| {
             *state == State::Blocked(BlockReason::HostInput) && sig.next_deliverable().is_some()
         };
-        usize::from(has(&self.state, &self.sig))
+        usize::from(has(&self.state, &self.sig) && !self.task.stopped)
             + self
                 .threads
                 .values()
-                .filter(|t| has(&t.state, &t.sig))
+                .filter(|t| has(&t.state, &t.sig) && !self.is_stopped(t.pid))
                 .count()
     }
 
     /// Whether the running thread can run now.
     fn runnable(&self) -> bool {
+        if self.task.stopped {
+            return false;
+        }
         match self.state {
             State::Running | State::Blocked(BlockReason::Retry) => true,
             State::Blocked(BlockReason::HostInput) => self.sig.next_deliverable().is_some(),
@@ -690,7 +742,22 @@ impl Process {
     /// progress (ran a block that did not just block again).
     fn run_slice(&mut self, host: &mut dyn Host, budget: &mut u64) -> Result<bool, InterpError> {
         self.fire_timers(host);
-        self.update_counters(host);
+        let start = self.update_counters(host);
+        self.slice_start = Some(start);
+        let r = self.run_slice_inner(host, budget);
+        let used = crate::events::monotonic(host) - start;
+        self.slice_start = None;
+        self.cpu += used;
+        self.task.cpu += used;
+        self.check_cpu_limit();
+        r
+    }
+
+    fn run_slice_inner(
+        &mut self,
+        host: &mut dyn Host,
+        budget: &mut u64,
+    ) -> Result<bool, InterpError> {
         let mut progressed = false;
         self.yield_now = false;
         let mut left = SLICE.min(*budget);
@@ -698,6 +765,9 @@ impl Process {
             if self.sig.next_deliverable().is_some() {
                 self.deliver_signals();
                 progressed = true;
+            }
+            if self.task.stopped {
+                break;
             }
             match self.state {
                 State::Running => {}
@@ -756,7 +826,7 @@ impl Process {
             }
             swap_shared!(
                 mem, brk_start, brk, fds, cwd, umask, cache, pid, exe, ppid, pgid, sid, zombie,
-                timers
+                timers, task
             );
             self.procs.insert(s.pid, s);
         }
@@ -774,7 +844,9 @@ impl Process {
             write_progress,
             clear_tid,
             futex,
-            wake_hint
+            wake_hint,
+            cpu,
+            comm
         );
         t.pid = old_pid;
         if t.state != State::Exited {
@@ -784,13 +856,32 @@ impl Process {
 
     /// Refreshes the `time` (10 MHz, from the host's monotonic clock) and
     /// `cycle`/`instret` (blocks run) counters the guest reads with `rdtime`
-    /// and `rdcycle`.
-    fn update_counters(&mut self, host: &mut dyn Host) {
+    /// and `rdcycle`. Returns the monotonic time (nanoseconds).
+    fn update_counters(&mut self, host: &mut dyn Host) -> i128 {
+        let mut now = 0;
         if let Some((sec, nsec)) = host.clock(1) {
             let ticks = (sec as u64).wrapping_mul(10_000_000) + (nsec as u64) / 100;
             self.regs.set(TIME, u128::from(ticks));
+            now = i128::from(sec) * 1_000_000_000 + i128::from(nsec);
         }
         self.regs.set(CYCLE, u128::from(self.blocks_executed));
+        now
+    }
+
+    /// `RLIMIT_CPU`: `SIGXCPU` each second past the soft limit, `SIGKILL`
+    /// past the hard one.
+    fn check_cpu_limit(&mut self) {
+        let (soft, hard) = self.task.limits[RLIMIT_CPU];
+        if soft == crate::task::RLIM_INFINITY && hard == crate::task::RLIM_INFINITY {
+            return;
+        }
+        let secs = (self.task.cpu / 1_000_000_000) as u64;
+        if secs >= hard {
+            self.signal_self(SigInfo::kernel(signal::SIGKILL));
+        } else if secs >= soft && secs >= self.task.xcpu_at {
+            self.task.xcpu_at = secs + 1;
+            self.signal_self(SigInfo::kernel(signal::SIGXCPU));
+        }
     }
 
     /// The cached block at `pc`, translating it if needed: through the
@@ -1155,6 +1246,15 @@ impl Process {
         if info.signo() == 0 {
             return tid == self.tid || self.threads.contains_key(&tid);
         }
+        let owner = if tid == self.tid && self.state != State::Exited {
+            self.pid
+        } else {
+            match self.threads.get(&tid) {
+                Some(t) => t.pid,
+                None => return false,
+            }
+        };
+        self.prepare_signal(owner, info.signo());
         if tid == self.tid && self.state != State::Exited {
             self.sig.send(info);
             return true;
@@ -1170,7 +1270,90 @@ impl Process {
 
     /// Sends a signal to the running thread.
     pub(crate) fn signal_self(&mut self, info: SigInfo) {
-        self.sig.send(info);
+        let tid = self.tid;
+        self.signal_thread(tid, info);
+    }
+
+    /// What sending `sig` to process `pid` does at once, as Linux's
+    /// `prepare_signal`: `SIGCONT` continues a stopped process (and tells
+    /// its parent) and discards its pending stop signals; a stop signal
+    /// discards a pending `SIGCONT`; `SIGKILL` wakes a stopped process so
+    /// that it can die.
+    fn prepare_signal(&mut self, pid: Pid, sig: u8) {
+        let stops = signal::bit(signal::SIGSTOP)
+            | signal::bit(signal::SIGTSTP)
+            | signal::bit(signal::SIGTTIN)
+            | signal::bit(signal::SIGTTOU);
+        let discard = match sig {
+            signal::SIGCONT => stops,
+            s if stops & signal::bit(s) != 0 => signal::bit(signal::SIGCONT),
+            _ => 0,
+        };
+        if discard != 0 {
+            self.for_each_signals_of(pid, |sigs| {
+                for s in 1..=signal::NSIG {
+                    if discard & signal::bit(s) != 0 {
+                        sigs.discard(s);
+                    }
+                }
+            });
+        }
+        let Some(task) = self.task_of_mut(pid) else {
+            return;
+        };
+        match sig {
+            signal::SIGCONT if task.stopped => {
+                task.stopped = false;
+                task.report = Some(Report::Continued);
+                self.notify_parent(pid, signal::CLD_CONTINUED, i32::from(signal::SIGCONT));
+            }
+            signal::SIGKILL => task.stopped = false,
+            _ => {}
+        }
+    }
+
+    /// Runs `f` on the signal state of every thread of process `pid`.
+    fn for_each_signals_of(&mut self, pid: Pid, mut f: impl FnMut(&mut Signals)) {
+        if pid == self.pid && self.state != State::Exited {
+            f(&mut self.sig);
+        }
+        for t in self.threads.values_mut().filter(|t| t.pid == pid) {
+            f(&mut t.sig);
+        }
+    }
+
+    /// The `SIGCHLD` handler flags of process `pid` (`SA_NOCLDSTOP`…).
+    fn sigchld_flags(&self, pid: Pid) -> u64 {
+        let idx = usize::from(signal::SIGCHLD - 1);
+        if pid == self.pid {
+            return self.sig.actions[idx].flags;
+        }
+        self.threads
+            .values()
+            .find(|t| t.pid == pid)
+            .map_or(0, |t| t.sig.actions[idx].flags)
+    }
+
+    /// Tells the parent of `pid` that it stopped or continued: `SIGCHLD`,
+    /// unless the parent asked not to know (`SA_NOCLDSTOP`).
+    fn notify_parent(&mut self, pid: Pid, code: i32, status: i32) {
+        let Some(ppid) = self.ppid_of(pid) else {
+            return;
+        };
+        if self.sigchld_flags(ppid) & signal::SA_NOCLDSTOP != 0 {
+            return;
+        }
+        let uid = self.task_of(pid).map_or(0, |t| t.cred.ruid);
+        self.signal_pid(ppid, SigInfo::child(code, pid, status, uid));
+    }
+
+    /// Stops the running process (a stop signal's default action) and
+    /// tells its parent.
+    fn stop_process(&mut self, sig: u8) {
+        self.task.stopped = true;
+        self.task.report = Some(Report::Stopped(sig));
+        let pid = self.pid;
+        self.notify_parent(pid, signal::CLD_STOPPED, i32::from(sig));
     }
 
     /// Sends a signal to every process of group `pgid`. Returns whether
@@ -1216,6 +1399,15 @@ impl Process {
             let (delivery, info) = self.sig.take(sig);
             match delivery {
                 Delivery::Ignore => {}
+                Delivery::Stop => {
+                    // A terminal's stop signals mean nothing to an
+                    // orphaned process group: nobody would continue it.
+                    if crate::task::tty_stop(sig) && self.pgrp_orphaned(self.pgid, None) {
+                        continue;
+                    }
+                    self.stop_process(sig);
+                    return;
+                }
                 Delivery::Terminate => {
                     self.exit_task(Exit::Signal {
                         signal: Signal::from_number(sig),
@@ -1289,28 +1481,339 @@ impl Process {
         self.threads.retain(|_, t| t.pid != pid);
         self.state = State::Exited;
         self.zombie = Some(exit);
+        self.task.stopped = false;
+        self.task.report = None;
+        self.task.comm = self.comm;
+        let rss = self.resident_kib();
+        self.task.maxrss = self.task.maxrss.max(rss);
         self.timers = Timers::default();
-        // Closing the descriptors gives pipe readers their end of file.
-        self.fds = FdTable::default();
+        // Closing the descriptors gives pipe readers their end of file,
+        // and releases record locks.
+        crate::files::close_all(self);
+        self.locks.release_process(pid);
         self.sync_shared_mappings();
         self.mem = GuestMemory::new();
         self.drop_translations();
-        let init = self.init;
-        for s in self.procs.values_mut() {
-            if s.ppid == pid {
-                s.ppid = init;
+        self.procfs.dirty = true;
+        if self.sid == pid {
+            self.hang_up_session(pid);
+        }
+        // Children go to the nearest subreaper, or to the first process;
+        // those that asked get their parent-death signal.
+        let reaper = self.new_reaper(pid);
+        let children: Vec<Pid> = self
+            .procs
+            .values()
+            .filter(|s| s.ppid == pid)
+            .map(|s| s.pid)
+            .collect();
+        let mut groups = vec![self.pgid];
+        for child in children {
+            let s = self.procs.get_mut(&child).expect("listed above");
+            s.ppid = reaper;
+            groups.push(s.pgid);
+            let (deathsig, zombie) = (s.task.pdeathsig, s.zombie);
+            if deathsig != 0 && zombie.is_none() {
+                self.signal_pid(child, SigInfo::kernel(deathsig));
+            }
+            if let Some(exit) = zombie {
+                let uid = self.procs[&child].task.cred.ruid;
+                self.signal_pid(reaper, child_info(child, exit, uid));
+            }
+        }
+        // A process group this exit orphans, with stopped members, gets
+        // SIGHUP and SIGCONT: nobody else would continue them.
+        groups.sort_unstable();
+        groups.dedup();
+        for pgid in groups {
+            let stopped = self
+                .processes()
+                .any(|(p, _, g, _)| g == pgid && self.is_stopped(p));
+            if stopped && self.pgrp_orphaned(pgid, None) {
+                self.signal_group(pgid, SigInfo::kernel(signal::SIGHUP));
+                self.signal_group(pgid, SigInfo::kernel(signal::SIGCONT));
             }
         }
         if pid == self.init {
             self.system_exit = Some(exit);
             return;
         }
-        let info = match exit {
-            Exit::Code(code) => SigInfo::child(signal::CLD_EXITED, pid, code & 0xff),
-            Exit::Signal { signal, .. } => SigInfo::child(signal::CLD_KILLED, pid, signal.number()),
-        };
-        self.signal_pid(self.ppid, info);
+        let uid = self.task.cred.ruid;
+        self.signal_pid(self.ppid, child_info(pid, exit, uid));
         self.wake_vfork_parent(pid);
+    }
+
+    /// The process that adopts the children of `pid` when it exits: its
+    /// nearest living ancestor that is a subreaper, or the first process.
+    fn new_reaper(&self, pid: Pid) -> Pid {
+        let mut at = self.ppid_of(pid);
+        while let Some(q) = at {
+            if q == self.init {
+                break;
+            }
+            match self.task_of(q) {
+                Some(t) if t.subreaper && self.zombie_of(q).is_none() => return q,
+                Some(_) => at = self.ppid_of(q),
+                None => break,
+            }
+        }
+        self.init
+    }
+
+    /// The session leader `sid` exits: its controlling terminal's
+    /// foreground group gets `SIGHUP` and `SIGCONT`, and the terminal
+    /// belongs to no session any more.
+    fn hang_up_session(&mut self, sid: Pid) {
+        let mut groups = Vec::new();
+        if self.tty_sid == Some(sid) {
+            self.tty_sid = None;
+            groups.push(self.tty_pgrp);
+        }
+        for pty in self.ptys.live() {
+            let mut pty = pty.borrow_mut();
+            if pty.session == Some(sid) {
+                pty.session = None;
+                groups.push(pty.pgrp);
+                pty.pgrp = 0;
+            }
+        }
+        for pgrp in groups {
+            if pgrp != 0 {
+                self.signal_group(pgrp, SigInfo::kernel(signal::SIGHUP));
+                self.signal_group(pgrp, SigInfo::kernel(signal::SIGCONT));
+            }
+        }
+    }
+
+    /// Whether process group `pgid` is orphaned: no living member has a
+    /// parent in another group of the same session (`ignore` excepted).
+    /// The first process counts as having one: the host started it, as a
+    /// shell starts a job.
+    pub(crate) fn pgrp_orphaned(&self, pgid: Pid, ignore: Option<Pid>) -> bool {
+        if self.zombie_of(self.init).is_none()
+            && Some(self.init) != ignore
+            && self
+                .processes()
+                .any(|(p, _, g, _)| p == self.init && g == pgid)
+        {
+            return false;
+        }
+        let members: Vec<(Pid, Pid, Pid)> = self
+            .processes()
+            .filter(|&(p, _, g, _)| g == pgid && Some(p) != ignore && self.zombie_of(p).is_none())
+            .map(|(p, pp, _, sid)| (p, pp, sid))
+            .collect();
+        !members.iter().any(|&(_, ppid, sid)| {
+            self.processes()
+                .find(|&(p, ..)| p == ppid)
+                .is_some_and(|(_, _, g, psid)| g != pgid && psid == sid)
+        })
+    }
+
+    /// Every process, zombies included: `(pid, ppid, pgid, sid)`.
+    pub(crate) fn processes(&self) -> impl Iterator<Item = (Pid, Pid, Pid, Pid)> + '_ {
+        std::iter::once((self.pid, self.ppid, self.pgid, self.sid))
+            .chain(self.procs.values().map(|s| (s.pid, s.ppid, s.pgid, s.sid)))
+    }
+
+    pub(crate) fn task_of(&self, pid: Pid) -> Option<&Task> {
+        if pid == self.pid {
+            Some(&self.task)
+        } else {
+            self.procs.get(&pid).map(|s| &s.task)
+        }
+    }
+
+    pub(crate) fn task_of_mut(&mut self, pid: Pid) -> Option<&mut Task> {
+        if pid == self.pid {
+            Some(&mut self.task)
+        } else {
+            self.procs.get_mut(&pid).map(|s| &mut s.task)
+        }
+    }
+
+    pub(crate) fn ppid_of(&self, pid: Pid) -> Option<Pid> {
+        self.processes()
+            .find(|&(p, ..)| p == pid)
+            .map(|(_, pp, ..)| pp)
+    }
+
+    fn zombie_of(&self, pid: Pid) -> Option<Exit> {
+        if pid == self.pid {
+            self.zombie
+        } else {
+            self.procs.get(&pid).and_then(|s| s.zombie)
+        }
+    }
+
+    /// Resident memory of the running process, in KiB.
+    pub(crate) fn resident_kib(&self) -> u64 {
+        self.mem.mapped_pages() as u64 * PAGE_SIZE / 1024
+    }
+
+    /// CPU time of the running process, the current slice included.
+    pub(crate) fn process_cpu(&self, host: &mut dyn Host) -> i128 {
+        self.task.cpu + self.slice_so_far(host)
+    }
+
+    /// CPU time of the running thread, the current slice included.
+    pub(crate) fn thread_cpu(&self, host: &mut dyn Host) -> i128 {
+        self.cpu + self.slice_so_far(host)
+    }
+
+    /// CPU time of thread `tid`, if it exists.
+    pub(crate) fn cpu_of_thread(&self, host: &mut dyn Host, tid: Pid) -> Option<i128> {
+        if tid == self.tid {
+            return Some(self.thread_cpu(host));
+        }
+        self.threads.get(&tid).map(|t| t.cpu)
+    }
+
+    fn slice_so_far(&self, host: &mut dyn Host) -> i128 {
+        self.slice_start
+            .map_or(0, |start| crate::events::monotonic(host) - start)
+    }
+
+    /// The processes `getpriority`/`setpriority` name.
+    pub(crate) fn priority_targets(&self, which: u64, who: u64) -> Result<Vec<Pid>, i64> {
+        let who = who as u32;
+        let all = self.processes();
+        Ok(match which {
+            0 => {
+                let pid = if who == 0 { self.pid } else { who };
+                all.filter(|&(p, ..)| p == pid).map(|(p, ..)| p).collect()
+            }
+            1 => {
+                let pgid = if who == 0 { self.pgid } else { who };
+                all.filter(|&(_, _, g, _)| g == pgid)
+                    .map(|(p, ..)| p)
+                    .collect()
+            }
+            2 => {
+                let uid = if who == 0 { self.task.cred.euid } else { who };
+                all.filter(|&(p, ..)| self.task_of(p).is_some_and(|t| t.cred.ruid == uid))
+                    .map(|(p, ..)| p)
+                    .collect()
+            }
+            _ => return Err(EINVAL),
+        })
+    }
+
+    /// Threads that could run now, and all threads.
+    pub(crate) fn thread_counts(&self) -> (usize, usize) {
+        (self.count_candidates(), self.thread_count())
+    }
+
+    /// What `/proc/PID` shows about process `pid`, if it exists.
+    pub(crate) fn view(&self, pid: Pid, host: &mut dyn Host) -> Option<crate::procfs::View> {
+        let threads: Vec<&Thread> = self.threads.values().filter(|t| t.pid == pid).collect();
+        let running = pid == self.pid && self.state != State::Exited;
+        let (task, mem, fds, umask, ppid, pgid, sid, zombie) = if pid == self.pid {
+            (
+                &self.task,
+                &self.mem,
+                &self.fds,
+                self.umask,
+                self.ppid,
+                self.pgid,
+                self.sid,
+                self.zombie,
+            )
+        } else {
+            let s = self.procs.get(&pid)?;
+            (
+                &s.task, &s.mem, &s.fds, s.umask, s.ppid, s.pgid, s.sid, s.zombie,
+            )
+        };
+        let first = threads.iter().find(|t| t.tid == pid).or(threads.first());
+        let (comm, sig) = match first {
+            Some(t) if !(running && self.tid == pid) => (t.comm, &t.sig),
+            _ if running => (self.comm, &self.sig),
+            Some(t) => (t.comm, &t.sig),
+            None => (self.comm_of_zombie(pid), &self.sig),
+        };
+        let state = if zombie.is_some() {
+            'Z'
+        } else if task.stopped {
+            'T'
+        } else if running || threads.iter().any(|t| matches!(t.state, State::Running)) {
+            'R'
+        } else {
+            'S'
+        };
+        let ignored = (1..=signal::NSIG)
+            .filter(|&n| sig.actions[usize::from(n - 1)].handler == signal::SIG_IGN)
+            .fold(0, |m, n| m | signal::bit(n));
+        let caught = (1..=signal::NSIG)
+            .filter(|&n| sig.actions[usize::from(n - 1)].handler > signal::SIG_IGN)
+            .fold(0, |m, n| m | signal::bit(n));
+        let (tty_nr, tpgid) = if self.tty_sid == Some(sid) {
+            (136 << 8, i64::from(self.tty_pgrp))
+        } else if let Some(t) = self.ptys.live().find(|t| t.borrow().session == Some(sid)) {
+            let t = t.borrow();
+            (
+                (136 << 8) | (t.index & 0xff) | ((t.index & !0xff) << 12),
+                i64::from(t.pgrp),
+            )
+        } else {
+            (0, -1)
+        };
+        let mut task = task.clone();
+        let cpu = if pid == self.pid {
+            self.process_cpu(host)
+        } else {
+            task.cpu
+        };
+        task.cmdline = if zombie.is_some() {
+            Vec::new()
+        } else {
+            task.cmdline
+        };
+        let name_len = comm.iter().position(|&c| c == 0).unwrap_or(comm.len());
+        Some(crate::procfs::View {
+            pid,
+            comm: comm[..name_len].to_vec(),
+            state,
+            ppid,
+            pgid,
+            sid,
+            tty_nr,
+            tpgid,
+            threads: threads.len() + usize::from(running),
+            cpu,
+            umask,
+            vsize: mem.reserved_bytes(),
+            rss_pages: mem.mapped_pages() as u64,
+            maps: mem.maps(),
+            signals: [sig.pending, sig.mask, ignored, caught],
+            fd_slots: fds.open_fds().last().map_or(0, |&fd| fd as usize + 1),
+            task,
+        })
+    }
+
+    /// A zombie has no threads left: its name is kept in its task.
+    fn comm_of_zombie(&self, pid: Pid) -> [u8; 16] {
+        self.task_of(pid).map_or([0; 16], |t| t.comm)
+    }
+
+    /// Names the running thread (`PR_SET_NAME`): at most 15 bytes.
+    pub(crate) fn set_comm(&mut self, name: &[u8]) {
+        self.comm = [0; 16];
+        let n = name.len().min(15);
+        self.comm[..n].copy_from_slice(&name[..n]);
+    }
+
+    /// Applies process `pid`'s `RLIMIT_NOFILE` to its descriptor table.
+    pub(crate) fn sync_fd_limit(&mut self, pid: Pid) {
+        let Some(task) = self.task_of(pid) else {
+            return;
+        };
+        let limit = task.limit(RLIMIT_NOFILE).min(crate::task::NR_OPEN) as usize;
+        if pid == self.pid {
+            self.fds.limit = limit;
+        } else if let Some(s) = self.procs.get_mut(&pid) {
+            s.fds.limit = limit;
+        }
     }
 
     /// Ends the running thread (`exit`). The last thread to go ends the
@@ -1422,6 +1925,17 @@ impl Process {
         {
             return EINVAL;
         }
+        if !thread && !self.task.cred.privileged() {
+            // RLIMIT_NPROC: processes of this real user, zombies included.
+            let uid = self.task.cred.ruid;
+            let mine = self
+                .processes()
+                .filter(|&(p, ..)| self.task_of(p).is_some_and(|t| t.cred.ruid == uid))
+                .count() as u64;
+            if mine >= self.task.limit(RLIMIT_NPROC) {
+                return EAGAIN;
+            }
+        }
         let tid = self.next_pid;
         self.next_pid += 1;
         let mut regs = self.regs.clone();
@@ -1457,6 +1971,8 @@ impl Process {
             },
             futex: None,
             wake_hint: None,
+            cpu: 0,
+            comm: self.comm,
         };
         let id = tid.to_le_bytes();
         if flags & CLONE_PARENT_SETTID != 0 {
@@ -1489,14 +2005,80 @@ impl Process {
                     zombie: None,
                     // Timers are not inherited.
                     timers: Timers::default(),
+                    task: self.task.fork(self.slice_start.unwrap_or(0)),
                 },
             );
+            self.procfs.dirty = true;
             if flags & CLONE_VFORK != 0 {
                 self.state = State::Vfork(tid);
             }
         }
         self.threads.insert(tid, child);
         i64::from(tid)
+    }
+
+    /// The first child of the running process that `select` picks and
+    /// has an event `wanted` asks for (an exit, a stop, a continue), as
+    /// `wait4` and `waitid` look for one. `consume` collects it: a zombie
+    /// is reaped (its CPU time going to its parent's children's time), a
+    /// stop or continue is reported once. `Err(ECHILD)` if no child is
+    /// picked at all, `Ok(None)` if none has an event yet.
+    fn wait_child(
+        &mut self,
+        select: impl Fn(&Shared) -> bool,
+        wanted: u32,
+        consume: bool,
+    ) -> Result<Option<Waited>, i64> {
+        let me = self.pid;
+        let mut any = false;
+        let mut found = None;
+        for s in self.procs.values().filter(|s| s.ppid == me && select(s)) {
+            any = true;
+            let event = match (s.zombie, s.task.report) {
+                (Some(exit), _) if wanted & WAIT_EXITED != 0 => Some(WaitEvent::Exited(exit)),
+                (None, Some(Report::Stopped(sig)))
+                    if wanted & WAIT_STOPPED != 0 && s.task.stopped =>
+                {
+                    Some(WaitEvent::Stopped(sig))
+                }
+                (None, Some(Report::Continued)) if wanted & WAIT_CONTINUED != 0 => {
+                    Some(WaitEvent::Continued)
+                }
+                _ => None,
+            };
+            if let Some(event) = event {
+                found = Some(Waited {
+                    pid: s.pid,
+                    event,
+                    uid: s.task.cred.ruid,
+                    cpu: s.task.cpu + s.task.children_cpu,
+                    maxrss: s.task.maxrss.max(s.task.children_maxrss),
+                });
+                break;
+            }
+        }
+        if !any {
+            return Err(ECHILD);
+        }
+        let Some(w) = found else {
+            return Ok(None);
+        };
+        if consume {
+            match w.event {
+                WaitEvent::Exited(_) => {
+                    self.procs.remove(&w.pid);
+                    self.task.children_cpu += w.cpu;
+                    self.task.children_maxrss = self.task.children_maxrss.max(w.maxrss);
+                    self.procfs.dirty = true;
+                }
+                _ => {
+                    if let Some(s) = self.procs.get_mut(&w.pid) {
+                        s.task.report = None;
+                    }
+                }
+            }
+        }
+        Ok(Some(w))
     }
 
     /// `wait4(pid, status, options, rusage)`.
@@ -1508,45 +2090,122 @@ impl Process {
         rusage: u64,
     ) -> SyscallResult {
         const WNOHANG: u64 = 1;
-        let me = self.pid;
+        const WUNTRACED: u64 = 2;
+        const WCONTINUED: u64 = 8;
+        const KNOWN: u64 = WNOHANG | WUNTRACED | WCONTINUED | 0xe000_0000;
+        if options & !KNOWN != 0 {
+            return SyscallResult::Return(EINVAL);
+        }
         let pgid = self.pgid;
-        let matches = |s: &Shared| {
-            s.ppid == me
-                && match pid {
-                    -1 => true,
-                    0 => s.pgid == pgid,
-                    p if p < -1 => i64::from(s.pgid) == -p,
-                    p => i64::from(s.pid) == p,
-                }
+        let select = |s: &Shared| match pid {
+            -1 => true,
+            0 => s.pgid == pgid,
+            p if p < -1 => i64::from(s.pgid) == -p,
+            p => i64::from(s.pid) == p,
         };
-        let children: Vec<(Pid, Option<Exit>)> = self
-            .procs
-            .values()
-            .filter(|s| matches(s))
-            .map(|s| (s.pid, s.zombie))
-            .collect();
-        if children.is_empty() {
-            return SyscallResult::Return(ECHILD);
+        let mut wanted = WAIT_EXITED;
+        if options & WUNTRACED != 0 {
+            wanted |= WAIT_STOPPED;
         }
-        if let Some(&(child, Some(exit))) = children.iter().find(|(_, z)| z.is_some()) {
-            self.procs.remove(&child);
-            if status != 0
-                && self
-                    .mem
-                    .write(status, &exit.wait_status().to_le_bytes())
-                    .is_err()
-            {
-                return SyscallResult::Return(EFAULT);
+        if options & WCONTINUED != 0 {
+            wanted |= WAIT_CONTINUED;
+        }
+        match self.wait_child(select, wanted, true) {
+            Err(e) => SyscallResult::Return(e),
+            Ok(Some(w)) => {
+                let code = match w.event {
+                    WaitEvent::Exited(exit) => exit.wait_status(),
+                    WaitEvent::Stopped(sig) => (u32::from(sig) << 8) | 0x7f,
+                    WaitEvent::Continued => 0xffff,
+                };
+                if status != 0 && self.mem.write(status, &code.to_le_bytes()).is_err() {
+                    return SyscallResult::Return(EFAULT);
+                }
+                if rusage != 0 {
+                    let _ = self
+                        .mem
+                        .write(rusage, &crate::task::rusage(w.cpu, w.maxrss));
+                }
+                SyscallResult::Return(i64::from(w.pid))
             }
-            if rusage != 0 {
-                let _ = self.mem.write(rusage, &[0u8; 144]);
+            Ok(None) if options & WNOHANG != 0 => SyscallResult::Return(0),
+            Ok(None) => SyscallResult::Block(BlockReason::Retry),
+        }
+    }
+
+    /// `waitid(idtype, id, infop, options, rusage)`: like `wait4`, with
+    /// the event in a `siginfo_t`, and `WNOWAIT` to leave it for later.
+    pub(crate) fn sys_waitid(
+        &mut self,
+        idtype: u64,
+        id: u64,
+        infop: u64,
+        options: u64,
+        rusage: u64,
+    ) -> SyscallResult {
+        const WNOHANG: u64 = 1;
+        const WSTOPPED: u64 = 2;
+        const WEXITED: u64 = 4;
+        const WCONTINUED: u64 = 8;
+        const WNOWAIT: u64 = 0x100_0000;
+        const KNOWN: u64 = WNOHANG | WSTOPPED | WEXITED | WCONTINUED | WNOWAIT | 0xe000_0000;
+        if options & !KNOWN != 0 || options & (WSTOPPED | WEXITED | WCONTINUED) == 0 {
+            return SyscallResult::Return(EINVAL);
+        }
+        let id = id as Pid;
+        let pgid = if id == 0 { self.pgid } else { id };
+        let select: Box<dyn Fn(&Shared) -> bool> = match idtype {
+            0 => Box::new(|_| true),
+            1 if id > 0 => Box::new(move |s| s.pid == id),
+            2 => Box::new(move |s| s.pgid == pgid),
+            // No descriptor here is a pidfd.
+            3 => return SyscallResult::Return(EBADF),
+            _ => return SyscallResult::Return(EINVAL),
+        };
+        let mut wanted = 0;
+        for (flag, bit) in [
+            (WEXITED, WAIT_EXITED),
+            (WSTOPPED, WAIT_STOPPED),
+            (WCONTINUED, WAIT_CONTINUED),
+        ] {
+            if options & flag != 0 {
+                wanted |= bit;
             }
-            return SyscallResult::Return(i64::from(child));
         }
-        if options & WNOHANG != 0 {
-            return SyscallResult::Return(0);
+        match self.wait_child(select, wanted, options & WNOWAIT == 0) {
+            Err(e) => SyscallResult::Return(e),
+            Ok(Some(w)) => {
+                let info = match w.event {
+                    WaitEvent::Exited(exit) => child_info(w.pid, exit, w.uid),
+                    WaitEvent::Stopped(sig) => {
+                        SigInfo::child(signal::CLD_STOPPED, w.pid, i32::from(sig), w.uid)
+                    }
+                    WaitEvent::Continued => SigInfo::child(
+                        signal::CLD_CONTINUED,
+                        w.pid,
+                        i32::from(signal::SIGCONT),
+                        w.uid,
+                    ),
+                };
+                if infop != 0 && self.mem.write(infop, &info.bytes()[..32]).is_err() {
+                    return SyscallResult::Return(EFAULT);
+                }
+                if rusage != 0 {
+                    let _ = self
+                        .mem
+                        .write(rusage, &crate::task::rusage(w.cpu, w.maxrss));
+                }
+                SyscallResult::Return(0)
+            }
+            Ok(None) if options & WNOHANG != 0 => {
+                // Nothing yet: the fields the kernel fills read zero.
+                if infop != 0 && self.mem.write(infop, &[0u8; 32]).is_err() {
+                    return SyscallResult::Return(EFAULT);
+                }
+                SyscallResult::Return(0)
+            }
+            Ok(None) => SyscallResult::Block(BlockReason::Retry),
         }
-        SyscallResult::Block(BlockReason::Retry)
     }
 
     /// `execve(path, argv, envp)`: replaces the running program. Supports
@@ -1576,7 +2235,7 @@ impl Process {
             let mut argv = self.read_string_array(argv)?;
             let envp = self.read_string_array(envp)?;
             let mut path = path;
-            let mut program = self.executable(&path)?;
+            let (mut program, mut owner) = self.executable(&path)?;
             // #! scripts: run the interpreter with the script's path.
             for _ in 0..4 {
                 if !program.starts_with(b"#!") {
@@ -1597,7 +2256,7 @@ impl Process {
                 new_argv.push(path.clone());
                 new_argv.extend(argv.into_iter().skip(1));
                 argv = new_argv;
-                program = self.executable(&interp)?;
+                (program, owner) = self.executable(&interp)?;
                 path = interp;
             }
             let mut random = [0u8; 16];
@@ -1606,7 +2265,14 @@ impl Process {
             let envp_refs: Vec<&[u8]> = envp.iter().map(Vec::as_slice).collect();
             let exe = absolute(&self.fs, self.cwd, &path);
             let image = load_image(
-                &self.fs, self.cwd, &program, &exe, &argv_refs, &envp_refs, random,
+                &self.fs,
+                self.cwd,
+                &program,
+                &exe,
+                &argv_refs,
+                &envp_refs,
+                random,
+                self.task.stack_size(),
             )
             .map_err(|e| {
                 if matches!(e, LoadError::Interpreter(_)) {
@@ -1615,12 +2281,34 @@ impl Process {
                     ENOEXEC
                 }
             })?;
-            Ok((image, exe))
+            Ok((image, exe, cmdline(&argv_refs), comm_of(&path), owner))
         })();
-        let (image, exe) = match r {
+        let (image, exe, args, comm, owner) = match r {
             Ok(r) => r,
             Err(e) => return SyscallResult::Return(e),
         };
+        // Set-user-ID and set-group-ID programs run as their owner; the
+        // saved ids follow the effective ones either way.
+        let (uid, gid, perm) = owner;
+        let cred = &mut self.task.cred;
+        let before = (cred.euid, cred.egid);
+        if !self.task.no_new_privs {
+            if perm & crate::fs::S_ISUID != 0 {
+                cred.euid = uid;
+                cred.fsuid = uid;
+            }
+            if perm & crate::fs::S_ISGID != 0 && perm & 0o010 != 0 {
+                cred.egid = gid;
+                cred.fsgid = gid;
+            }
+        }
+        cred.suid = cred.euid;
+        cred.sgid = cred.egid;
+        if (cred.euid, cred.egid) != before {
+            self.task.dumpable = false;
+        }
+        self.task.cmdline = args;
+        self.comm = comm;
         let pid = self.pid;
         self.threads.retain(|_, t| t.pid != pid);
         self.tid = pid;
@@ -1645,15 +2333,18 @@ impl Process {
         SyscallResult::Done
     }
 
-    /// The contents of an executable file at `path`.
-    fn executable(&self, path: &[u8]) -> Result<Rc<Vec<u8>>, i64> {
+    /// The contents of an executable file at `path`, with its owner,
+    /// group and mode (for set-user-ID programs).
+    fn executable(&self, path: &[u8]) -> Result<(Rc<Vec<u8>>, Owner), i64> {
         if path.is_empty() {
             return Err(ENOENT);
         }
         let ino = self.fs.lookup(self.cwd, path, true)?;
         let node = self.fs.node(ino);
         match &node.kind {
-            NodeKind::File(data) if node.perm & 0o111 != 0 => Ok(data.clone()),
+            NodeKind::File(data) if node.permitted(&self.fs.who, crate::fs::MAY_EXEC) => {
+                Ok((data.clone(), (node.uid, node.gid, node.perm)))
+            }
             _ => Err(EACCES),
         }
     }
@@ -1805,22 +2496,39 @@ impl Process {
         }
     }
 
-    /// `setpgid(pid, pgid)`.
+    /// `setpgid(pid, pgid)`: the caller or one of its children, into a
+    /// group of the caller's session (or a new group named after itself).
+    /// A session leader cannot move.
     pub(crate) fn sys_setpgid(&mut self, pid: u64, pgid: u64) -> i64 {
+        if (pgid as i64) < 0 {
+            return EINVAL;
+        }
         let target = if pid == 0 { self.pid } else { pid as Pid };
         let pgid = if pgid == 0 { target } else { pgid as Pid };
+        let (sid, leader) = if target == self.pid {
+            (self.sid, self.sid == self.pid)
+        } else {
+            match self.procs.get(&target) {
+                Some(s) if s.ppid == self.pid && s.zombie.is_none() => (s.sid, s.sid == s.pid),
+                _ => return ESRCH,
+            }
+        };
+        if leader || sid != self.sid {
+            return EPERM;
+        }
+        if pgid != target
+            && !self
+                .processes()
+                .any(|(p, _, g, s)| g == pgid && s == self.sid && self.zombie_of(p).is_none())
+        {
+            return EPERM;
+        }
         if target == self.pid {
             self.pgid = pgid;
-            return 0;
+        } else if let Some(s) = self.procs.get_mut(&target) {
+            s.pgid = pgid;
         }
-        match self.procs.get_mut(&target) {
-            Some(s) if s.ppid == self.pid => {
-                s.pgid = pgid;
-                0
-            }
-            Some(_) => EPERM,
-            None => ESRCH,
-        }
+        0
     }
 
     /// `getpgid(pid)` and `getsid(pid)`.
@@ -1835,8 +2543,16 @@ impl Process {
         }
     }
 
-    /// `setsid()`: a new session and process group led by the caller.
+    /// `setsid()`: a new session and process group led by the caller,
+    /// with no controlling terminal. A process group leader cannot.
     pub(crate) fn sys_setsid(&mut self) -> i64 {
+        if self
+            .processes()
+            .any(|(p, _, g, _)| g == self.pid && p != self.pid)
+            || self.pgid == self.pid
+        {
+            return EPERM;
+        }
         self.sid = self.pid;
         self.pgid = self.pid;
         i64::from(self.pid)
@@ -1867,6 +2583,59 @@ impl Process {
     }
 }
 
+/// A program file's owner, group and mode.
+type Owner = (u32, u32, u32);
+
+/// What `wait4` and `waitid` found.
+struct Waited {
+    pid: Pid,
+    event: WaitEvent,
+    uid: u32,
+    /// The child's CPU time, its reaped children's included.
+    cpu: i128,
+    maxrss: u64,
+}
+
+enum WaitEvent {
+    Exited(Exit),
+    Stopped(u8),
+    Continued,
+}
+
+const WAIT_EXITED: u32 = 1;
+const WAIT_STOPPED: u32 = 2;
+const WAIT_CONTINUED: u32 = 4;
+
+/// The `SIGCHLD` information of a child's exit.
+fn child_info(pid: Pid, exit: Exit, uid: u32) -> SigInfo {
+    match exit {
+        Exit::Code(code) => SigInfo::child(signal::CLD_EXITED, pid, code & 0xff, uid),
+        Exit::Signal { signal, .. } => {
+            SigInfo::child(signal::CLD_KILLED, pid, signal.number(), uid)
+        }
+    }
+}
+
+/// `argv` as `/proc/PID/cmdline` shows it: each argument NUL-terminated.
+fn cmdline(argv: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for arg in argv {
+        out.extend_from_slice(arg);
+        out.push(0);
+    }
+    out
+}
+
+/// A program's name for `comm`: the last component of the path it was
+/// run by, cut to 15 bytes.
+fn comm_of(path: &[u8]) -> [u8; 16] {
+    let name = path.rsplit(|&c| c == b'/').next().unwrap_or(path);
+    let mut comm = [0u8; 16];
+    let n = name.len().min(15);
+    comm[..n].copy_from_slice(&name[..n]);
+    comm
+}
+
 /// `path` made absolute against `cwd`.
 fn absolute(fs: &Fs, cwd: Ino, path: &[u8]) -> Vec<u8> {
     if path.starts_with(b"/") {
@@ -1895,6 +2664,7 @@ struct Image {
 /// `/lib/ld-musl-riscv64.so.1`): it is read from `fs` and mapped at
 /// [`INTERP_BASE`](elf::INTERP_BASE), and runs first; it finds the
 /// program through the auxiliary vector and loads its libraries itself.
+#[allow(clippy::too_many_arguments)]
 fn load_image(
     fs: &Fs,
     cwd: Ino,
@@ -1903,6 +2673,7 @@ fn load_image(
     argv: &[&[u8]],
     envp: &[&[u8]],
     random: [u8; 16],
+    stack_size: u64,
 ) -> Result<Image, LoadError> {
     let mut mem = GuestMemory::new();
     let loaded = elf::load_at(elf, &mut mem, elf::PIE_BASE, Rc::from(exe))?;
@@ -1924,7 +2695,7 @@ fn load_image(
     }
     let anon = Backing::Anonymous;
     mem.map_area(
-        STACK_TOP - STACK_SIZE,
+        STACK_TOP - stack_size,
         STACK_TOP,
         Prot::RW,
         false,
@@ -2139,6 +2910,8 @@ struct ThreadState {
     clear_tid: u64,
     futex: Option<FutexWait>,
     wake_hint: Option<i128>,
+    cpu: i128,
+    comm: [u8; 16],
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2155,6 +2928,8 @@ fn save_thread(
     clear_tid: u64,
     futex: Option<FutexWait>,
     wake_hint: Option<i128>,
+    cpu: i128,
+    comm: &[u8; 16],
 ) {
     save_regs(w, regs);
     w.u64(pc);
@@ -2174,6 +2949,8 @@ fn save_thread(
         w.u64(f.seq);
     }
     w.opt_i128(wake_hint);
+    w.i128(cpu);
+    w.buf.extend_from_slice(comm);
 }
 
 fn load_thread(r: &mut Reader) -> SnapResult<ThreadState> {
@@ -2202,6 +2979,8 @@ fn load_thread(r: &mut Reader) -> SnapResult<ThreadState> {
             None
         },
         wake_hint: r.opt_i128()?,
+        cpu: r.i128()?,
+        comm: r.array::<16>()?,
     })
 }
 
@@ -2220,6 +2999,7 @@ struct ProcessState {
     sid: Pid,
     zombie: Option<Exit>,
     timers: Timers,
+    task: Task,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2239,6 +3019,7 @@ fn save_process(
     sid: Pid,
     zombie: Option<Exit>,
     timers: &Timers,
+    task: &Task,
 ) -> SnapResult<()> {
     mem.save(w)?;
     w.u64(brk_start);
@@ -2253,6 +3034,7 @@ fn save_process(
     w.u32(sid);
     save_exit(w, zombie);
     timers.save(w);
+    task.save(w);
     Ok(())
 }
 
@@ -2271,6 +3053,7 @@ fn load_process(r: &mut Reader, descriptions: &[crate::fd::Shared]) -> SnapResul
         sid: r.u32()?,
         zombie: load_exit(r)?,
         timers: Timers::load(r)?,
+        task: Task::load(r)?,
     })
 }
 
@@ -2286,6 +3069,9 @@ impl Process {
         }
         if !self.names.is_idle() {
             return Err(SnapshotError::Unsupported("an open socket"));
+        }
+        if self.ptys.live().next().is_some() {
+            return Err(SnapshotError::Unsupported("a pseudo-terminal"));
         }
         let mut w = crate::snapshot::begin(&self.fs, crate::snapshot::SYSTEM);
         let descriptions = Descriptions::collect(
@@ -2317,6 +3103,8 @@ impl Process {
         self.fs.save(&mut w)?;
         self.tty.save(&mut w);
         w.u32(self.tty_pgrp);
+        w.bool(self.tty_sid.is_some());
+        w.u32(self.tty_sid.unwrap_or(0));
         w.u32(self.next_pid);
         w.u32(self.init);
         w.u64(self.blocks_executed);
@@ -2340,6 +3128,7 @@ impl Process {
             w.u32(d);
             w.bool(exclusive);
         }
+        self.locks.save(&mut w, &descriptions);
 
         // The running thread and its process, then the others.
         save_thread(
@@ -2355,6 +3144,8 @@ impl Process {
             self.clear_tid,
             self.futex,
             self.wake_hint,
+            self.cpu,
+            &self.comm,
         );
         save_process(
             &mut w,
@@ -2372,6 +3163,7 @@ impl Process {
             self.sid,
             self.zombie,
             &self.timers,
+            &self.task,
         )?;
         w.usize(self.threads.len());
         for t in self.threads.values() {
@@ -2389,6 +3181,8 @@ impl Process {
                 t.clear_tid,
                 t.futex,
                 t.wake_hint,
+                t.cpu,
+                &t.comm,
             );
         }
         w.usize(self.procs.len());
@@ -2409,6 +3203,7 @@ impl Process {
                 s.sid,
                 s.zombie,
                 &s.timers,
+                &s.task,
             )?;
         }
         Ok(w.buf)
@@ -2456,6 +3251,11 @@ impl Process {
         let fs = Fs::load(r)?;
         let tty = Tty::load(r)?;
         let tty_pgrp = r.u32()?;
+        let tty_sid = {
+            let some = r.bool()?;
+            let sid = r.u32()?;
+            some.then_some(sid)
+        };
         let next_pid = r.u32()?;
         let init = r.u32()?;
         let blocks_executed = r.u64()?;
@@ -2476,6 +3276,7 @@ impl Process {
                 .or_default()
                 .push((Rc::downgrade(d), exclusive));
         }
+        let locks = crate::locks::Locks::load(r, &descriptions)?;
 
         let t = load_thread(r)?;
         let p = load_process(r, &descriptions)?;
@@ -2498,6 +3299,8 @@ impl Process {
                     clear_tid: s.clear_tid,
                     futex: s.futex,
                     wake_hint: s.wake_hint,
+                    cpu: s.cpu,
+                    comm: s.comm,
                 },
             );
         }
@@ -2521,6 +3324,7 @@ impl Process {
                     sid: s.sid,
                     zombie: s.zombie,
                     timers: s.timers,
+                    task: s.task,
                 },
             );
         }
@@ -2554,6 +3358,8 @@ impl Process {
             clear_tid: t.clear_tid,
             futex: t.futex,
             wake_hint: t.wake_hint,
+            cpu: t.cpu,
+            comm: t.comm,
             mem: p.mem,
             brk_start: p.brk_start,
             brk: p.brk,
@@ -2568,8 +3374,15 @@ impl Process {
             sid: p.sid,
             zombie: p.zombie,
             timers: p.timers,
+            task: p.task,
             tty,
             tty_pgrp,
+            tty_sid,
+            ptys: Default::default(),
+            inotify: Default::default(),
+            locks,
+            procfs: Default::default(),
+            slice_start: None,
             fs,
             flocks,
             names: Default::default(),
@@ -2588,6 +3401,11 @@ impl Process {
             yield_now: false,
             clock_shift: saved_now - host_monotonic(host),
         };
+        let mut process = process;
+        let pids: Vec<Pid> = process.processes().map(|(p, ..)| p).collect();
+        for pid in pids {
+            process.sync_fd_limit(pid);
+        }
         Ok((process, note))
     }
 }

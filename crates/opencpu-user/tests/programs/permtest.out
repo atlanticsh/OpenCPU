@@ -1,0 +1,67 @@
+uids 1000 1000 1000, gids 1000 1000 1000
+setuid(0): Operation not permitted
+setuid(self): ok
+seteuid(0): Operation not permitted
+setreuid(-1, self): ok
+setresuid(-1, -1, -1): ok
+setresuid(self, self, 0): Operation not permitted
+setgid(0): Operation not permitted
+setregid(-1, 0): Operation not permitted
+setgroups: Operation not permitted
+setfsuid(0) returns 1000
+and fsuid stays 1000
+setfsgid(0) returns 1000
+getgroups count: at least 1
+f: mode 0644, mine yes
+open 0000 for reading: Permission denied
+access R_OK: Permission denied
+access F_OK: ok
+open 0400 for writing: Permission denied
+open 0400 with O_TRUNC: Permission denied
+open 0400 for reading: ok
+truncate 0400: Permission denied
+access W_OK: Permission denied
+faccessat AT_EACCESS W_OK: Permission denied
+execve a file without x: Permission denied
+f: mode 4755, mine yes
+f: mode 0755, mine yes
+chown to root: Operation not permitted
+chown to group root: Operation not permitted
+chown to myself: ok
+chmod /etc/hosts: Operation not permitted
+open /etc/hosts for writing: Permission denied
+chown /etc/hosts: Operation not permitted
+utimensat /etc/hosts to a time: Operation not permitted
+utimensat /etc/hosts to now: Permission denied
+utimensat f to a time: ok
+/tmp is sticky and world-writable: yes
+/etc/hosts belongs to root: yes
+create in 0555: Permission denied
+unlink in 0555: Permission denied
+rename out of 0555: Permission denied
+mkdir in 0555: Permission denied
+rmdir 0555 itself: Directory not empty
+stat through 0644: Permission denied
+chdir into 0644: Permission denied
+list 0644: ok, 1 name
+list 0311: Permission denied
+stat through 0311: ok
+access X_OK on 0311: ok
+g/sub: mode 2755, mine yes
+stat pid is getpid: yes
+stat comm: (permtest.elf)
+stat state: R
+stat ppid is getppid: yes
+stat pgrp is getpgrp: yes
+status Uid:	1000	1000	1000	1000
+status Gid:	1000	1000	1000	1000
+status Pid is getpid: yes
+cmdline: [one] [two words] (3 words, argc 3)
+child asleep in read: state S, ppid is us: yes
+/proc lists the child: yes, and self: yes
+child exited, not reaped: state Z
+reaped: No such file or directory
+/proc/1000000/stat: No such file or directory
+/proc/mounts has /: yes
+/proc/uptime parses: yes
+/proc/loadavg parses: yes

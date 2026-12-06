@@ -406,7 +406,8 @@ fn ctrl_c_interrupts_a_read_body() {
         }
     ));
     assert_eq!(exit.status(), 130);
-    assert!(host.stdout.ends_with(b"name? An^C\r\n"));
+    // As on Linux: the echo is `^C`, and nothing prints a newline.
+    assert!(host.stdout.ends_with(b"name? An^C"));
 }
 
 #[test]
@@ -882,6 +883,97 @@ fn signals_match_linux_body() {
     );
     let status = String::from_utf8(read("tests/programs/sigtest.status")).unwrap();
     assert_eq!(exit.status().to_string(), status.trim());
+}
+
+/// Runs `name` (a program of `tests/programs`) with `args`, in an empty
+/// directory (`/tmp`) when `in_tmp`, as the default user, and checks its
+/// output and status against qemu's.
+fn matches_qemu(name: &str, args: &[&[u8]], in_tmp: bool) -> (Process, TestHost) {
+    let elf = read(&format!("tests/programs/{name}.elf"));
+    let fs = Fs::new();
+    let cwd = if in_tmp {
+        fs.lookup(ROOT, b"/tmp", true).unwrap()
+    } else {
+        ROOT
+    };
+    let path = format!("/tmp/{name}.elf");
+    let mut argv: Vec<&[u8]> = vec![path.as_bytes()];
+    argv.extend_from_slice(args);
+    let mut process = load_with_fs(fs, cwd, &elf, &argv, &[], [7; 16]).unwrap();
+    let mut host = TestHost::default();
+    let exit = process.run(&mut host).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&host.stdout),
+        String::from_utf8_lossy(&read(&format!("tests/programs/{name}.out")))
+    );
+    let status = String::from_utf8(read(&format!("tests/programs/{name}.status"))).unwrap();
+    assert_eq!(exit.status().to_string(), status.trim());
+    (process, host)
+}
+
+#[test]
+fn resources_match_linux() {
+    resources_match_linux_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn resources_match_linux_jit() {
+    with_jit(resources_match_linux_body);
+}
+
+fn resources_match_linux_body() {
+    matches_qemu("restest", &[], false);
+}
+
+#[test]
+fn permissions_and_proc_match_linux() {
+    permissions_and_proc_match_linux_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn permissions_and_proc_match_linux_jit() {
+    with_jit(permissions_and_proc_match_linux_body);
+}
+
+fn permissions_and_proc_match_linux_body() {
+    let (process, _) = matches_qemu("permtest", &[b"one", b"two words"], true);
+    let tmp = process.fs().lookup(ROOT, b"/tmp", true).unwrap();
+    assert!(process.fs().list(tmp).unwrap().is_empty());
+}
+
+#[test]
+fn file_io_matches_linux() {
+    file_io_matches_linux_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn file_io_matches_linux_jit() {
+    with_jit(file_io_matches_linux_body);
+}
+
+fn file_io_matches_linux_body() {
+    let (process, _) = matches_qemu("iotest", &[b"one", b"two words"], true);
+    let tmp = process.fs().lookup(ROOT, b"/tmp", true).unwrap();
+    assert!(process.fs().list(tmp).unwrap().is_empty());
+}
+
+#[test]
+fn job_control_matches_linux() {
+    job_control_matches_linux_body();
+}
+
+#[cfg(feature = "wasmtime")]
+#[test]
+fn job_control_matches_linux_jit() {
+    with_jit(job_control_matches_linux_body);
+}
+
+fn job_control_matches_linux_body() {
+    let (process, _) = matches_qemu("jobtest", &[], false);
+    assert_eq!(process.process_count(), 1);
 }
 
 #[test]

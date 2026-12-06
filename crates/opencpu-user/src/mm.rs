@@ -42,6 +42,12 @@ fn mmap_range(p: &Process) -> (u64, u64) {
     )
 }
 
+/// Whether `more` bytes of address space stay within `RLIMIT_AS`.
+fn within_as(p: &Process, more: u64) -> bool {
+    let limit = p.task.limit(crate::task::RLIMIT_AS);
+    limit == crate::task::RLIM_INFINITY || p.mem.reserved_bytes().saturating_add(more) <= limit
+}
+
 /// `brk(addr)`: grows or shrinks the heap and returns the new break, or the
 /// current one if the request is invalid (Linux returns the old break on
 /// failure).
@@ -53,7 +59,7 @@ pub(crate) fn brk(p: &mut Process, addr: u64) -> u64 {
         return p.brk;
     };
     if new_end > old_end {
-        if !p.mem.is_free(old_end, new_end - old_end) {
+        if !p.mem.is_free(old_end, new_end - old_end) || !within_as(p, new_end - old_end) {
             return p.brk;
         }
         let wb = p.mem.map_area(
@@ -115,6 +121,9 @@ pub(crate) fn mmap(
         }
     };
 
+    if !within_as(p, map_len) {
+        return ENOMEM;
+    }
     let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
     let start = if fixed {
         if !addr.is_multiple_of(PAGE_SIZE) {
@@ -219,6 +228,9 @@ pub(crate) fn mremap(
     } else {
         Remap::InPlace
     };
+    if new_len > old_len && !within_as(p, new_len - old_len) {
+        return ENOMEM;
+    }
     let exec = p.mem.has_exec(old, old_len);
     let replaced = match mode {
         Remap::Fixed(at) => p.mem.has_exec(at, new_len),

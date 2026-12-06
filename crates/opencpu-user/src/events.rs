@@ -312,6 +312,38 @@ pub(crate) fn readiness(
                 r.mask = POLLIN;
             }
         }
+        Target::Inotify(i) => {
+            let i = i.borrow();
+            r.generation = i.generation;
+            if i.readable() {
+                r.mask = POLLIN;
+            }
+        }
+        Target::Pty(end) => {
+            let t = end.pty.borrow();
+            r.generation = t.generation;
+            r.mask = if end.master {
+                let mut m = POLLOUT;
+                if !t.to_master.is_empty() {
+                    m |= POLLIN;
+                }
+                if t.slave_opened && t.slaves == 0 {
+                    m |= POLLHUP;
+                }
+                m
+            } else if t.hung_up {
+                POLLIN | POLLOUT | POLLHUP
+            } else {
+                let mut m = 0;
+                if t.tty.available() > 0 {
+                    m |= POLLIN;
+                }
+                if t.to_master.len() < crate::pty::CAPACITY {
+                    m |= POLLOUT;
+                }
+                m
+            };
+        }
         Target::Epoll(ep) => {
             if depth < 4 {
                 let (events, inner) = collect(p, host, ep, 1, false, depth + 1)?;

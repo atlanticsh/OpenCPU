@@ -14,11 +14,15 @@ use opencpu_interp::Memory;
 use crate::errno::*;
 use crate::events;
 use crate::fd::*;
-use crate::fs::{Device, Ino, NodeKind, PATH_MAX, S_IFCHR, Timespec};
+use crate::fs::{
+    Device, Ino, MAY_EXEC, MAY_READ, MAY_WRITE, NodeKind, PATH_MAX, S_IFCHR, S_ISGID, S_ISUID,
+    S_ISVTX, Timespec,
+};
 use crate::host::{Host, WOULD_BLOCK};
+use crate::inotify::{self as ino_events, notify};
 use crate::pipe;
-use crate::process::{Process, UID};
-use crate::signal::{SI_USER, SIGPIPE, SigInfo};
+use crate::process::{Pid, Process};
+use crate::signal::{self, SI_USER, SIGPIPE, SigInfo};
 use crate::syscall::{BlockReason, SyscallResult, nr, read_guest, write_or_fault};
 use crate::tty::TERMIOS_SIZE;
 
@@ -76,12 +80,18 @@ pub(crate) fn dispatch(
         nr::PREAD64 => read(p, host, fd, a[1], a[2], Some(a[3])),
         nr::PWRITE64 => write(p, host, fd, a[1], a[2], Some(a[3])),
         nr::READV | nr::WRITEV => vectored(p, host, number == nr::WRITEV, fd, a[1], a[2]),
+        nr::PREADV | nr::PWRITEV => positioned(p, host, number == nr::PWRITEV, fd, a, 0),
+        nr::PREADV2 | nr::PWRITEV2 => positioned(p, host, number == nr::PWRITEV2, fd, a, a[5]),
+        nr::SENDFILE => crate::transfer::sendfile(p, host, a[0] as i32, a[1] as i32, a[2], a[3]),
+        nr::COPY_FILE_RANGE => crate::transfer::copy_file_range(p, host, a),
+        nr::SPLICE => crate::transfer::splice(p, host, a),
+        nr::TEE => crate::transfer::tee(p, a[0] as i32, a[1] as i32, a[2], a[3]),
         nr::OPENAT => image_wait(openat(p, host, a[0] as i32, a[1], a[2] as u32, a[3] as u32)),
-        nr::CLOSE => Ok(if p.fds.close(fd) { 0 } else { EBADF }),
+        nr::CLOSE => Ok(close_fd(p, fd)),
         nr::CLOSE_RANGE => {
             for open in p.fds.open_fds() {
                 if (a[0]..=a[1]).contains(&(open as u64)) {
-                    p.fds.close(open);
+                    close_fd(p, open);
                 }
             }
             Ok(0)
@@ -89,7 +99,12 @@ pub(crate) fn dispatch(
         nr::PPOLL => events::ppoll(p, host, a[0], a[1], a[2], a[3]),
         nr::LSEEK => Ok(lseek(p, fd, a[1] as i64, a[2])),
         nr::GETDENTS64 => Ok(getdents64(p, fd, a[1], a[2])),
-        nr::IOCTL => Ok(ioctl(p, host, fd, a[1], a[2])),
+        // The request is an `unsigned int`: C libraries pass an `int`,
+        // sign-extended.
+        nr::IOCTL => match ioctl(p, host, fd, a[1] & 0xffff_ffff, a[2]) {
+            crate::syscall::RESTART => Err(SyscallResult::Block(BlockReason::Retry)),
+            r => Ok(r),
+        },
         nr::FSTAT => Ok(match stat_fd(p, host, fd) {
             Ok(st) => write_or_fault(p, a[1], &st, 0),
             Err(e) => e,
@@ -108,33 +123,26 @@ pub(crate) fn dispatch(
         nr::STATX => Ok(statx(p, host, a[0] as i32, a[1], a[2], a[4])),
         nr::FACCESSAT | nr::FACCESSAT2 => {
             let flags = if number == nr::FACCESSAT2 { a[3] } else { 0 };
-            Ok(match lookup_at(p, a[0] as i32, a[1], flags) {
-                Ok(Some(ino)) => {
-                    let node = p.fs.node(ino);
-                    let wants_exec = a[2] & 1 != 0;
-                    if wants_exec && !node.is_dir() && node.perm & 0o111 == 0 {
-                        EACCES
-                    } else {
-                        0
-                    }
-                }
-                Ok(None) => 0,
-                Err(e) => e,
-            })
+            Ok(faccessat(p, a[0] as i32, a[1], a[2], flags))
         }
         nr::MKDIRAT => Ok(match parent_at(p, a[0] as i32, a[1]) {
-            Ok((dir, name)) => {
-                let perm = a[2] as u32 & !p.umask;
-                p.fs.mkdir(dir, &name, perm)
-                    .map_or_else(|e| e, |ino| owned_by_user(p, ino))
-            }
+            Ok((dir, name)) => match may_create(p, dir) {
+                Ok(()) => {
+                    let perm = a[2] as u32 & 0o1777 & !p.umask;
+                    match p.fs.mkdir(dir, &name, perm) {
+                        Ok(ino) => {
+                            ino_created(p, dir, &name, ino);
+                            0
+                        }
+                        Err(e) => e,
+                    }
+                }
+                Err(e) => e,
+            },
             Err(e) => e,
         }),
         nr::UNLINKAT => Ok(match parent_at(p, a[0] as i32, a[1]) {
-            Ok((dir, name)) => {
-                p.fs.unlink(dir, &name, a[2] & AT_REMOVEDIR != 0)
-                    .map_or_else(|e| e, |()| 0)
-            }
+            Ok((dir, name)) => unlink(p, dir, &name, a[2] & AT_REMOVEDIR != 0),
             Err(e) => e,
         }),
         nr::RENAMEAT | nr::RENAMEAT2 => {
@@ -145,18 +153,24 @@ pub(crate) fn dispatch(
         nr::LINKAT => Ok(linkat(p, a[0] as i32, a[1], a[2] as i32, a[3], a[4])),
         nr::READLINKAT => Ok(readlinkat(p, a[0] as i32, a[1], a[2], a[3])),
         nr::CHDIR => Ok(match lookup_at(p, AT_FDCWD, a[0], 0) {
-            Ok(Some(ino)) if p.fs.node(ino).is_dir() => {
-                p.cwd = ino;
-                0
-            }
+            Ok(Some(ino)) if p.fs.node(ino).is_dir() => match may(p, ino, MAY_EXEC) {
+                Ok(()) => {
+                    p.cwd = ino;
+                    0
+                }
+                Err(e) => e,
+            },
             Ok(_) => ENOTDIR,
             Err(e) => e,
         }),
         nr::FCHDIR => Ok(match node_of(p, fd) {
-            Ok(ino) if p.fs.node(ino).is_dir() => {
-                p.cwd = ino;
-                0
-            }
+            Ok(ino) if p.fs.node(ino).is_dir() => match may(p, ino, MAY_EXEC) {
+                Ok(()) => {
+                    p.cwd = ino;
+                    0
+                }
+                Err(e) => e,
+            },
             Ok(_) => ENOTDIR,
             Err(e) => e,
         }),
@@ -170,38 +184,30 @@ pub(crate) fn dispatch(
             })
         }
         nr::FCHMOD => Ok(match node_of(p, fd) {
-            Ok(ino) => {
-                set_perm(p, ino, a[1] as u32);
-                0
-            }
+            Ok(ino) => set_perm(p, ino, a[1] as u32),
             Err(e) => e,
         }),
         nr::FCHMODAT => Ok(match lookup_at(p, a[0] as i32, a[1], 0) {
-            Ok(Some(ino)) => {
-                set_perm(p, ino, a[2] as u32);
-                0
-            }
+            Ok(Some(ino)) => set_perm(p, ino, a[2] as u32),
             Ok(None) => EBADF,
             Err(e) => e,
         }),
         nr::FCHOWN => Ok(match node_of(p, fd) {
-            Ok(ino) => {
-                set_owner(p, ino, a[1], a[2]);
-                0
-            }
+            Ok(ino) => set_owner(p, ino, a[1], a[2]),
             Err(e) => e,
         }),
         nr::FCHOWNAT => Ok(match lookup_at(p, a[0] as i32, a[1], a[4]) {
-            Ok(Some(ino)) => {
-                set_owner(p, ino, a[2], a[3]);
-                0
-            }
+            Ok(Some(ino)) => set_owner(p, ino, a[2], a[3]),
             Ok(None) => EBADF,
             Err(e) => e,
         }),
         nr::UTIMENSAT => Ok(utimensat(p, a[0] as i32, a[1], a[2], a[3])),
         nr::TRUNCATE => image_wait(match lookup_at(p, AT_FDCWD, a[0], 0) {
-            Ok(Some(ino)) => truncate_path(p, host, ino, a[1]),
+            Ok(Some(ino)) if p.fs.node(ino).is_dir() => EISDIR,
+            Ok(Some(ino)) => match may(p, ino, MAY_WRITE) {
+                Ok(()) => truncate_path(p, host, ino, a[1]),
+                Err(e) => e,
+            },
             Ok(None) => EBADF,
             Err(e) => e,
         }),
@@ -215,7 +221,7 @@ pub(crate) fn dispatch(
         }),
         nr::FALLOCATE => Ok(fallocate(p, fd, a[1], a[2] as i64, a[3] as i64)),
         nr::FLOCK => flock(p, fd, a[1]),
-        nr::FCNTL => Ok(fcntl(p, fd, a[1], a[2])),
+        nr::FCNTL => fcntl(p, fd, a[1], a[2]),
         nr::DUP => Ok(match p.fds.get(fd) {
             Some(d) => p.fds.alloc(d, false, 0).map_or(EMFILE, i64::from),
             None => EBADF,
@@ -224,8 +230,12 @@ pub(crate) fn dispatch(
             let new = a[1] as i32;
             Ok(match p.fds.get(fd) {
                 _ if fd == new => EINVAL,
+                Some(_) if a[2] as u32 & !O_CLOEXEC != 0 => EINVAL,
                 Some(d) => {
                     let cloexec = a[2] as u32 & O_CLOEXEC != 0;
+                    if p.fds.get(new).is_some() {
+                        close_fd(p, new);
+                    }
                     if p.fds.put(new, d, cloexec) {
                         i64::from(new)
                     } else {
@@ -242,7 +252,31 @@ pub(crate) fn dispatch(
         }
         nr::SYNC | nr::FSYNC | nr::FDATASYNC => Ok(0),
         nr::PIPE2 => Ok(pipe2(p, a[0], a[1] as u32)),
-        nr::STATFS | nr::FSTATFS => Ok(write_or_fault(p, a[1], &statfs(), 0)),
+        nr::STATFS => Ok(match lookup_at(p, AT_FDCWD, a[0], 0) {
+            Ok(Some(ino)) => {
+                let st = statfs(p, Some(ino), &Target::Node(ino));
+                write_or_fault(p, a[1], &st, 0)
+            }
+            Ok(None) => EBADF,
+            Err(e) => e,
+        }),
+        nr::FSTATFS => Ok(match p.fds.get(fd) {
+            Some(d) => {
+                let target = d.borrow().target.clone();
+                let tty = matches!(target, Target::Host(n) if host.is_tty(n));
+                let ino = match target {
+                    Target::Node(ino) => Some(ino),
+                    _ => None,
+                };
+                let st = if tty {
+                    statfs_of(0x1cd1)
+                } else {
+                    statfs(p, ino, &target)
+                };
+                write_or_fault(p, a[1], &st, 0)
+            }
+            None => EBADF,
+        }),
         _ => return None,
     };
     Some(match r {
@@ -327,6 +361,8 @@ fn openat(
         Err(e) => return e,
     };
     let follow = flags & O_NOFOLLOW == 0;
+    let access = flags & O_ACCMODE;
+    let mut created = false;
     let ino = match p.fs.lookup(start, &path, follow) {
         Ok(ino) => {
             if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
@@ -342,10 +378,14 @@ fn openat(
             if path.ends_with(b"/") {
                 return EISDIR;
             }
+            if let Err(e) = may_create(p, dir) {
+                return e;
+            }
             let perm = mode & 0o7777 & !p.umask;
             match p.fs.create(dir, &name, NodeKind::File(Rc::default()), perm) {
                 Ok(ino) => {
-                    owned_by_user(p, ino);
+                    ino_created(p, dir, &name, ino);
+                    created = true;
                     ino
                 }
                 Err(e) => return e,
@@ -353,31 +393,84 @@ fn openat(
         }
         Err(e) => return e,
     };
-    let ino = proc_file(p, ino);
+    // The permission bits, checked against the access asked for (a file
+    // just created may be opened however it was asked).
+    if flags & O_PATH == 0 && !created {
+        let mut mask = match access {
+            0 => MAY_READ,
+            O_WRONLY => MAY_WRITE,
+            _ => MAY_READ | MAY_WRITE,
+        };
+        if flags & O_TRUNC != 0 {
+            mask |= MAY_WRITE;
+        }
+        if let Err(e) = may(p, ino, mask) {
+            return e;
+        }
+    }
+    // A file of /proc shows what it describes as it is now.
+    let ino = match crate::procfs::contents(p, host, ino) {
+        Some(Ok(text)) => {
+            let who = std::mem::take(&mut p.fs.who);
+            let fresh = p.fs.create_unnamed(NodeKind::File(Rc::new(text)), 0o444);
+            p.fs.who = who;
+            fresh
+        }
+        Some(Err(e)) => return e,
+        None => ino,
+    };
     // A file still in the image is read now (unless emptied anyway): the
     // descriptor then sees ordinary contents.
     if flags & O_PATH == 0
         && matches!(p.fs.node(ino).kind, NodeKind::Stored { .. })
-        && !(flags & O_TRUNC != 0 && flags & O_ACCMODE != 0)
+        && !(flags & O_TRUNC != 0 && access != 0)
         && let Err(e) = p.fs.read_in(ino, host)
     {
         return e;
     }
 
-    let node = p.fs.node(ino);
-    let access = flags & O_ACCMODE;
     let mut target = Target::Node(ino);
     if flags & O_PATH == 0 {
-        match &node.kind {
+        let kind = p.fs.node(ino).kind.clone();
+        match kind {
             NodeKind::Symlink(_) => return ELOOP, // O_NOFOLLOW on a link
             NodeKind::Dir { .. } if access != 0 || flags & O_TRUNC != 0 => return EISDIR,
             NodeKind::Dir { .. } => {}
-            NodeKind::Device(Device::Tty) => {
-                if !host.is_tty(0) && !host.is_tty(1) {
-                    return ENXIO;
+            NodeKind::Device(Device::Tty) => match controlling_terminal(p, host) {
+                Some(Terminal::Host) => target = Target::Host(1),
+                Some(Terminal::Pty(pty)) => {
+                    let (index, node) = {
+                        let t = pty.borrow();
+                        (t.index, t.node)
+                    };
+                    match crate::pty::open_slave(p, index, node) {
+                        Ok(end) => target = Target::Pty(Rc::new(end)),
+                        Err(e) => return e,
+                    }
                 }
-                target = Target::Host(1);
-            }
+                None => return ENXIO,
+            },
+            NodeKind::Device(Device::Ptmx) => match crate::pty::open_master(p, ino) {
+                Ok(end) => target = Target::Pty(Rc::new(end)),
+                Err(e) => return e,
+            },
+            NodeKind::Device(Device::PtySlave(n)) => match crate::pty::open_slave(p, n, ino) {
+                Ok(end) => {
+                    // A session leader without a terminal takes this one.
+                    let free = end.pty.borrow().session.is_none();
+                    if flags & O_NOCTTY == 0
+                        && free
+                        && p.sid == p.pid
+                        && controlling_terminal(p, host).is_none()
+                    {
+                        let mut t = end.pty.borrow_mut();
+                        t.session = Some(p.sid);
+                        t.pgrp = p.pgid;
+                    }
+                    target = Target::Pty(Rc::new(end));
+                }
+                Err(e) => return e,
+            },
             // A socket's path is for connect, not open.
             NodeKind::Socket => return ENXIO,
             _ if flags & O_DIRECTORY != 0 => return ENOTDIR,
@@ -385,17 +478,32 @@ fn openat(
         }
         if flags & O_TRUNC != 0
             && access != 0
-            && matches!(node.kind, NodeKind::File(_) | NodeKind::Stored { .. })
+            && matches!(kind, NodeKind::File(_) | NodeKind::Stored { .. })
         {
             truncate(p, ino, 0);
         }
-    } else if flags & O_DIRECTORY != 0 && !node.is_dir() {
+    } else if flags & O_DIRECTORY != 0 && !p.fs.node(ino).is_dir() {
         return ENOTDIR;
     }
 
-    let description = Rc::new(RefCell::new(Description::new(target, flags & !O_CLOEXEC)));
+    let mut description = Description::new(
+        target,
+        flags & !(O_CLOEXEC | O_CREAT | O_EXCL | O_TRUNC | O_NOCTTY),
+    );
+    if !p.inotify.is_empty()
+        && let Ok((dir, name)) = p.fs.lookup_parent(start, &path)
+    {
+        description.name = Some((dir, name));
+    }
+    let name = description.name.clone();
+    let description = Rc::new(RefCell::new(description));
     match p.fds.alloc(description, flags & O_CLOEXEC != 0, 0) {
-        Some(fd) => i64::from(fd),
+        Some(fd) => {
+            if flags & O_PATH == 0 {
+                fs_event(p, ino, name.as_ref(), ino_events::IN_OPEN);
+            }
+            i64::from(fd)
+        }
         None => EMFILE,
     }
 }
@@ -461,6 +569,19 @@ fn vectored(
     iov: u64,
     iovcnt: u64,
 ) -> Result<i64, SyscallResult> {
+    vectored_at(p, host, write, fd, iov, iovcnt, None)
+}
+
+/// `readv`/`writev` at the file position, or at offset `at`.
+fn vectored_at(
+    p: &mut Process,
+    host: &mut dyn Host,
+    write: bool,
+    fd: i32,
+    iov: u64,
+    iovcnt: u64,
+    at: Option<u64>,
+) -> Result<i64, SyscallResult> {
     let mut iovecs = Vec::new();
     for i in 0..iovcnt.min(1024) {
         let pair = read_guest(p, iov + i * 16, 16)?;
@@ -473,10 +594,10 @@ fn vectored(
         for &(base, len) in &iovecs {
             data.extend(read_guest(p, base, len)?);
         }
-        return write_all(p, host, fd, &data, None);
+        return write_all(p, host, fd, &data, at);
     }
     let total: u64 = iovecs.iter().map(|&(_, len)| len).sum();
-    let data = read_fd(p, host, fd, total.min(1 << 20) as usize, None)?;
+    let data = read_fd(p, host, fd, total.min(1 << 20) as usize, at)?;
     let mut done = 0;
     for &(base, len) in &iovecs {
         let n = (len as usize).min(data.len() - done);
@@ -536,6 +657,16 @@ fn read_fd(
             events::signalfd_read(p, &s.borrow(), max, nonblock)
         }
         Target::Epoll(_) => Err(EINVAL.into()),
+        Target::Inotify(ref i) => {
+            let (i, nonblock) = (Rc::clone(i), d.flags & O_NONBLOCK != 0);
+            drop(d);
+            crate::inotify::read(&i, max, nonblock)
+        }
+        Target::Pty(ref end) => {
+            let (end, nonblock) = (Rc::clone(end), d.flags & O_NONBLOCK != 0);
+            drop(d);
+            pty_read(p, &end, max, nonblock)
+        }
         Target::Node(ino) => {
             let offset = at.unwrap_or(d.offset);
             let data = match &p.fs.node(ino).kind {
@@ -553,13 +684,19 @@ fn read_fd(
                     host.random(&mut buf);
                     buf
                 }
-                NodeKind::Device(Device::Tty) => Vec::new(),
+                // Opened as a terminal: an `O_PATH` descriptor reads none.
+                NodeKind::Device(Device::Tty | Device::Ptmx | Device::PtySlave(_)) => Vec::new(),
                 NodeKind::Socket => return Err(ENXIO.into()),
                 // Read in when opened: only an `O_PATH` descriptor sees one.
                 NodeKind::Stored { .. } => return Err(EBADF.into()),
             };
             if at.is_none() && matches!(p.fs.node(ino).kind, NodeKind::File(_)) {
                 d.offset += data.len() as u64;
+            }
+            let name = d.name.clone();
+            drop(d);
+            if !p.inotify.is_empty() {
+                fs_event(p, ino, name.as_ref(), ino_events::IN_ACCESS);
             }
             Ok(data)
         }
@@ -582,6 +719,8 @@ fn read_host(
     };
     let mut buf = vec![0u8; max];
     if host.is_tty(host_fd) {
+        // A background process of the terminal's session must not read it.
+        job_check(p, p.tty_sid, p.tty_pgrp, signal::SIGTTIN)?;
         loop {
             if let Some(n) = p.tty.read(&mut buf) {
                 buf.truncate(n);
@@ -634,9 +773,17 @@ fn write_fd(p: &mut Process, host: &mut dyn Host, fd: i32, data: &[u8], at: Opti
             if at.is_some() {
                 return ESPIPE;
             }
+            drop(d);
             // Writing to a terminal's input side shows on the screen.
             let out_fd = if host_fd == 0 { 1 } else { host_fd };
             if host.is_tty(out_fd) {
+                if p.tty.tostop() {
+                    match job_check(p, p.tty_sid, p.tty_pgrp, signal::SIGTTOU) {
+                        Ok(()) => {}
+                        Err(SyscallResult::Return(e)) => return e,
+                        Err(_) => return PIPE_FULL,
+                    }
+                }
                 let r = host.write(out_fd, &p.tty.output(data));
                 if r < 0 { r } else { data.len() as i64 }
             } else {
@@ -659,12 +806,20 @@ fn write_fd(p: &mut Process, host: &mut dyn Host, fd: i32, data: &[u8], at: Opti
             None if d.flags & O_NONBLOCK != 0 => EAGAIN,
             None => PIPE_FULL,
         },
-        Target::TimerFd(_) | Target::SignalFd(_) | Target::Epoll(_) => EINVAL,
+        Target::TimerFd(_) | Target::SignalFd(_) | Target::Epoll(_) | Target::Inotify(_) => EINVAL,
+        Target::Pty(ref end) => {
+            let end = Rc::clone(end);
+            let nonblock = d.flags & O_NONBLOCK != 0;
+            drop(d);
+            pty_write(p, &end, data, nonblock)
+        }
         Target::Node(ino) => {
             let append = d.flags & O_APPEND != 0;
             let now = p.fs.now;
+            let limit = p.task.limit(crate::task::RLIMIT_FSIZE);
+            let root = p.fs.who.uid == 0;
             let node = p.fs.node_mut(ino);
-            match &mut node.kind {
+            let written = match &mut node.kind {
                 NodeKind::File(contents) => {
                     let contents = Rc::make_mut(contents);
                     let offset = match at {
@@ -672,6 +827,15 @@ fn write_fd(p: &mut Process, host: &mut dyn Host, fd: i32, data: &[u8], at: Opti
                         None if append => contents.len(),
                         None => d.offset as usize,
                     };
+                    // RLIMIT_FSIZE: what fits is written; nothing fits,
+                    // SIGXFSZ and EFBIG.
+                    let room = limit.saturating_sub(offset as u64);
+                    if room == 0 && !data.is_empty() {
+                        drop(d);
+                        p.signal_self(SigInfo::kernel(signal::SIGXFSZ));
+                        return EFBIG;
+                    }
+                    let data = &data[..data.len().min(room.min(usize::MAX as u64) as usize)];
                     let end = offset + data.len();
                     if end > contents.len() {
                         contents.resize(end, 0);
@@ -679,16 +843,31 @@ fn write_fd(p: &mut Process, host: &mut dyn Host, fd: i32, data: &[u8], at: Opti
                     contents[offset..end].copy_from_slice(data);
                     node.mtime = now;
                     node.ctime = now;
+                    // A write by anyone but root drops the set-user-ID
+                    // bit, and the set-group-ID bit of a group-executable
+                    // file.
+                    if !root {
+                        node.perm &= !S_ISUID;
+                        if node.perm & 0o010 != 0 {
+                            node.perm &= !S_ISGID;
+                        }
+                    }
                     if at.is_none() {
                         d.offset = end as u64;
                     }
                     data.len() as i64
                 }
-                NodeKind::Device(_) => data.len() as i64,
-                NodeKind::Socket => ENXIO,
-                NodeKind::Dir { .. } => EISDIR,
-                NodeKind::Symlink(_) | NodeKind::Stored { .. } => EBADF,
+                NodeKind::Device(_) => return data.len() as i64,
+                NodeKind::Socket => return ENXIO,
+                NodeKind::Dir { .. } => return EISDIR,
+                NodeKind::Symlink(_) | NodeKind::Stored { .. } => return EBADF,
+            };
+            let name = d.name.clone();
+            drop(d);
+            if written > 0 && !p.inotify.is_empty() {
+                fs_event(p, ino, name.as_ref(), ino_events::IN_MODIFY);
             }
+            written
         }
     }
 }
@@ -844,6 +1023,7 @@ fn ioctl(p: &mut Process, host: &mut dyn Host, fd: i32, request: u64, arg: u64) 
     let queued = match &description.borrow().target {
         Target::Pipe(end) if !end.write => Some(end.buffer.borrow().data.len()),
         Target::Socket(s) => Some(s.borrow().queued()),
+        Target::Inotify(i) => Some(i.borrow().queued()),
         _ => None,
     };
     if let Some(n) = queued {
@@ -853,61 +1033,401 @@ fn ioctl(p: &mut Process, host: &mut dyn Host, fd: i32, request: u64, arg: u64) 
             ENOTTY
         };
     }
-    let Target::Host(host_fd) = description.borrow().target else {
-        return ENOTTY;
+    let target = description.borrow().target.clone();
+    let (term, master) = match target {
+        Target::Host(host_fd) if host.is_tty(host_fd) => (Terminal::Host, false),
+        Target::Pty(end) => (Terminal::Pty(Rc::clone(&end.pty)), end.master),
+        _ => return ENOTTY,
     };
-    if !host.is_tty(host_fd) {
-        return ENOTTY;
-    }
-    match request {
-        TCGETS => write_or_fault(p, arg, &p.tty.termios(), 0),
-        TCSETS | TCSETSW | TCSETSF => match read_guest(p, arg, TERMIOS_SIZE as u64) {
-            Ok(t) => {
-                p.tty.set_termios(t.as_slice().try_into().unwrap());
-                if request == TCSETSF {
-                    p.tty.flush_input();
-                }
-                0
-            }
-            Err(e) => e,
-        },
-        TCFLSH => {
-            if arg != 1 {
-                p.tty.flush_input(); // TCIFLUSH or TCIOFLUSH
-            }
-            0
-        }
-        TIOCGWINSZ => {
-            let (rows, cols) = host.window_size();
-            let winsize = [rows, cols, 0, 0].map(u16::to_le_bytes).concat();
-            write_or_fault(p, arg, &winsize, 0)
-        }
-        TIOCGPGRP => write_or_fault(p, arg, &p.tty_pgrp.to_le_bytes(), 0),
-        FIONREAD => {
-            let n = p.tty.available() as u32;
-            write_or_fault(p, arg, &n.to_le_bytes(), 0)
-        }
-        TIOCSPGRP => match read_guest(p, arg, 4) {
-            Ok(b) => {
-                p.tty_pgrp = u32::from_le_bytes(b.try_into().unwrap());
-                0
-            }
-            Err(e) => e,
-        },
-        TIOCSWINSZ | TCXONC => 0,
-        _ => ENOTTY,
+    match terminal_ioctl(p, host, &term, master, request, arg) {
+        Ok(v) => v,
+        Err(e) => e,
     }
 }
 
-fn fcntl(p: &mut Process, fd: i32, cmd: u64, arg: u64) -> i64 {
-    let Some(description) = p.fds.get(fd) else {
-        return EBADF;
+/// A terminal: the host's, or a pseudo-terminal.
+pub(crate) enum Terminal {
+    Host,
+    Pty(Rc<RefCell<crate::pty::Pty>>),
+}
+
+impl Terminal {
+    /// The session it is the controlling terminal of, and its foreground
+    /// process group.
+    fn owner(&self, p: &Process) -> (Option<Pid>, Pid) {
+        match self {
+            Terminal::Host => (p.tty_sid, p.tty_pgrp),
+            Terminal::Pty(t) => {
+                let t = t.borrow();
+                (t.session, t.pgrp)
+            }
+        }
+    }
+
+    fn set_owner(&self, p: &mut Process, session: Option<Pid>, pgrp: Pid) {
+        match self {
+            Terminal::Host => (p.tty_sid, p.tty_pgrp) = (session, pgrp),
+            Terminal::Pty(t) => {
+                let mut t = t.borrow_mut();
+                (t.session, t.pgrp) = (session, pgrp);
+            }
+        }
+    }
+
+    fn with_tty<R>(&self, p: &mut Process, f: impl FnOnce(&mut crate::tty::Tty) -> R) -> R {
+        match self {
+            Terminal::Host => f(&mut p.tty),
+            Terminal::Pty(t) => f(&mut t.borrow_mut().tty),
+        }
+    }
+}
+
+/// The controlling terminal of the caller's session, if it has one.
+pub(crate) fn controlling_terminal(p: &Process, host: &mut dyn Host) -> Option<Terminal> {
+    if p.tty_sid == Some(p.sid) && (host.is_tty(0) || host.is_tty(1)) {
+        return Some(Terminal::Host);
+    }
+    p.ptys
+        .live()
+        .find(|t| {
+            let t = t.borrow();
+            t.session == Some(p.sid) && !t.hung_up
+        })
+        .map(Terminal::Pty)
+}
+
+/// Job control when a process uses a terminal: a process of the
+/// terminal's session outside its foreground group gets `sig` (`SIGTTIN`
+/// to read, `SIGTTOU` to write with `TOSTOP` or change the settings) sent
+/// to its group, and waits (the call runs again once it is continued). A
+/// reader that ignores or blocks `SIGTTIN`, or is in an orphaned group,
+/// gets `EIO`; a writer that ignores or blocks `SIGTTOU` goes ahead.
+pub(crate) fn job_check(
+    p: &mut Process,
+    session: Option<Pid>,
+    pgrp: Pid,
+    sig: u8,
+) -> Result<(), SyscallResult> {
+    if session != Some(p.sid) || p.pgid == pgrp {
+        return Ok(());
+    }
+    let blocked = p.sig.mask & signal::bit(sig) != 0;
+    let ignored = p.sig.actions[usize::from(sig - 1)].handler == signal::SIG_IGN;
+    if sig == signal::SIGTTOU && (blocked || ignored) {
+        return Ok(());
+    }
+    if blocked || ignored || p.pgrp_orphaned(p.pgid, None) {
+        return Err(EIO.into());
+    }
+    p.signal_group(p.pgid, SigInfo::kernel(sig));
+    Err(SyscallResult::Block(BlockReason::Retry))
+}
+
+/// The ioctls of terminals, host and pseudo, both sides.
+fn terminal_ioctl(
+    p: &mut Process,
+    host: &mut dyn Host,
+    term: &Terminal,
+    master: bool,
+    request: u64,
+    arg: u64,
+) -> Result<i64, i64> {
+    const TIOCSCTTY: u64 = 0x540e;
+    const TIOCOUTQ: u64 = 0x5411;
+    const TIOCPKT: u64 = 0x5420;
+    const TIOCNOTTY: u64 = 0x5422;
+    const TIOCGSID: u64 = 0x5429;
+    const TIOCGPTN: u64 = 0x8004_5430;
+    const TIOCSPTLCK: u64 = 0x4004_5431;
+    const TIOCGPTLCK: u64 = 0x8004_5439;
+    const TIOCGPTPEER: u64 = 0x5441;
+    let (session, pgrp) = term.owner(p);
+    let ours = session == Some(p.sid);
+    // Changing the settings from the background: SIGTTOU.
+    let change = |p: &mut Process| -> Result<(), i64> {
+        if master {
+            return Ok(());
+        }
+        match job_check(p, session, pgrp, signal::SIGTTOU) {
+            Ok(()) => Ok(()),
+            Err(SyscallResult::Return(e)) => Err(e),
+            // Stopped: the call runs again when continued, and gets EINTR
+            // if a handler runs first, as Linux's ERESTARTSYS does.
+            Err(_) => Err(crate::syscall::RESTART),
+        }
     };
-    match cmd {
-        F_DUPFD | F_DUPFD_CLOEXEC => p
-            .fds
-            .alloc(description, cmd == F_DUPFD_CLOEXEC, arg as usize)
-            .map_or(EINVAL, i64::from),
+    let int = |p: &mut Process| -> Result<u32, i64> {
+        Ok(u32::from_le_bytes(
+            read_guest(p, arg, 4)?.try_into().unwrap(),
+        ))
+    };
+    let pty = match term {
+        Terminal::Pty(t) => Some(Rc::clone(t)),
+        Terminal::Host => None,
+    };
+    Ok(match request {
+        TCGETS => {
+            let t = term.with_tty(p, |t| t.termios());
+            write_or_fault(p, arg, &t, 0)
+        }
+        TCSETS | TCSETSW | TCSETSF => {
+            let t = read_guest(p, arg, TERMIOS_SIZE as u64)?;
+            change(p)?;
+            term.with_tty(p, |tty| {
+                tty.set_termios(t.as_slice().try_into().unwrap());
+                if request == TCSETSF {
+                    tty.flush_input();
+                }
+            });
+            0
+        }
+        TCFLSH => {
+            change(p)?;
+            if arg != 1 {
+                term.with_tty(p, |t| t.flush_input()); // TCIFLUSH or TCIOFLUSH
+            }
+            if arg != 0
+                && let Some(t) = &pty
+            {
+                t.borrow_mut().to_master.clear();
+            }
+            0
+        }
+        TCXONC => 0,
+        TIOCGWINSZ => {
+            let ws = match &pty {
+                Some(t) => t.borrow().winsize,
+                None => {
+                    let (rows, cols) = host.window_size();
+                    [rows, cols, 0, 0]
+                }
+            };
+            write_or_fault(p, arg, &ws.map(u16::to_le_bytes).concat(), 0)
+        }
+        TIOCSWINSZ => {
+            let b = read_guest(p, arg, 8)?;
+            let ws: [u16; 4] =
+                std::array::from_fn(|i| u16::from_le_bytes([b[i * 2], b[i * 2 + 1]]));
+            if let Some(t) = &pty {
+                let changed = {
+                    let mut t = t.borrow_mut();
+                    std::mem::replace(&mut t.winsize, ws) != ws
+                };
+                if changed && pgrp != 0 {
+                    p.signal_group(pgrp, SigInfo::kernel(signal::SIGWINCH));
+                }
+            }
+            0
+        }
+        FIONREAD => {
+            let n = match &pty {
+                Some(t) if master => t.borrow().to_master.len(),
+                _ => term.with_tty(p, |t| t.available()),
+            };
+            write_or_fault(p, arg, &(n as u32).to_le_bytes(), 0)
+        }
+        TIOCOUTQ => {
+            let n = match &pty {
+                Some(t) if !master => t.borrow().to_master.len(),
+                _ => 0,
+            };
+            write_or_fault(p, arg, &(n as u32).to_le_bytes(), 0)
+        }
+        TIOCGPGRP => {
+            if !master && !ours {
+                return Err(ENOTTY);
+            }
+            write_or_fault(p, arg, &pgrp.to_le_bytes(), 0)
+        }
+        TIOCSPGRP => {
+            if !ours {
+                return Err(ENOTTY);
+            }
+            change(p)?;
+            let new = int(p)? as i32;
+            if new < 0 {
+                return Err(EINVAL);
+            }
+            let new = new as Pid;
+            if !p.processes().any(|(_, _, g, sid)| g == new && sid == p.sid) {
+                return Err(EPERM);
+            }
+            term.set_owner(p, session, new);
+            0
+        }
+        TIOCGSID => {
+            if !ours {
+                return Err(ENOTTY);
+            }
+            write_or_fault(p, arg, &p.sid.to_le_bytes(), 0)
+        }
+        TIOCSCTTY => {
+            if master {
+                return Err(EINVAL);
+            }
+            if p.sid != p.pid {
+                return Err(EPERM);
+            }
+            if ours {
+                return Ok(0);
+            }
+            if controlling_terminal(p, host).is_some() {
+                return Err(EPERM);
+            }
+            if session.is_some() && !(arg == 1 && p.task.cred.privileged()) {
+                return Err(EPERM);
+            }
+            term.set_owner(p, Some(p.sid), p.pgid);
+            0
+        }
+        TIOCNOTTY => {
+            if !ours {
+                return Err(ENOTTY);
+            }
+            if p.sid == p.pid {
+                term.set_owner(p, None, 0);
+                if pgrp != 0 {
+                    p.signal_group(pgrp, SigInfo::kernel(signal::SIGHUP));
+                    p.signal_group(pgrp, SigInfo::kernel(signal::SIGCONT));
+                }
+            }
+            0
+        }
+        TIOCGPTN if master => {
+            let index = pty.as_ref().expect("a master").borrow().index;
+            write_or_fault(p, arg, &index.to_le_bytes(), 0)
+        }
+        TIOCSPTLCK if master => {
+            let lock = int(p)? != 0;
+            pty.as_ref().expect("a master").borrow_mut().locked = lock;
+            0
+        }
+        TIOCGPTLCK if master => {
+            let locked = u32::from(pty.as_ref().expect("a master").borrow().locked);
+            write_or_fault(p, arg, &locked.to_le_bytes(), 0)
+        }
+        TIOCGPTPEER if master => {
+            let (index, node) = {
+                let t = pty.as_ref().expect("a master").borrow();
+                (t.index, t.node)
+            };
+            let flags = arg as u32;
+            let end = crate::pty::open_slave(p, index, node)?;
+            let d = Description::new(Target::Pty(Rc::new(end)), flags & !(O_CLOEXEC | O_NOCTTY));
+            p.fds
+                .alloc(Rc::new(RefCell::new(d)), flags & O_CLOEXEC != 0, 0)
+                .map_or(EMFILE, i64::from)
+        }
+        TIOCPKT if master => {
+            if int(p)? != 0 {
+                return Err(EINVAL);
+            }
+            0
+        }
+        _ => ENOTTY,
+    })
+}
+
+/// Reads one side of a pseudo-terminal.
+fn pty_read(
+    p: &mut Process,
+    end: &crate::pty::End,
+    max: usize,
+    nonblock: bool,
+) -> Result<Vec<u8>, SyscallResult> {
+    let wait = || {
+        if nonblock {
+            SyscallResult::Return(EAGAIN)
+        } else {
+            SyscallResult::Block(BlockReason::Retry)
+        }
+    };
+    if end.master {
+        let mut t = end.pty.borrow_mut();
+        if t.to_master.is_empty() {
+            return if t.slave_opened && t.slaves == 0 {
+                Err(EIO.into())
+            } else {
+                Err(wait())
+            };
+        }
+        let n = max.min(t.to_master.len());
+        t.generation += 1;
+        return Ok(t.to_master.drain(..n).collect());
+    }
+    let (session, pgrp, hung_up) = {
+        let t = end.pty.borrow();
+        (t.session, t.pgrp, t.hung_up)
+    };
+    if hung_up {
+        return Ok(Vec::new());
+    }
+    job_check(p, session, pgrp, signal::SIGTTIN)?;
+    let mut buf = vec![0u8; max];
+    let mut t = end.pty.borrow_mut();
+    match t.tty.read(&mut buf) {
+        Some(n) => {
+            buf.truncate(n);
+            t.generation += 1;
+            Ok(buf)
+        }
+        None => Err(wait()),
+    }
+}
+
+/// Writes one side of a pseudo-terminal: to the master, keys the slave
+/// reads; to the slave, output the master reads.
+fn pty_write(p: &mut Process, end: &crate::pty::End, data: &[u8], nonblock: bool) -> i64 {
+    if end.master {
+        let (signal, pgrp) = {
+            let mut t = end.pty.borrow_mut();
+            (t.type_keys(data), t.pgrp)
+        };
+        if let Some(sig) = signal
+            && pgrp != 0
+        {
+            p.signal_group(pgrp, SigInfo::kernel(sig.number() as u8));
+        }
+        return data.len() as i64;
+    }
+    let (session, pgrp, hung_up, tostop) = {
+        let t = end.pty.borrow();
+        (t.session, t.pgrp, t.hung_up, t.tty.tostop())
+    };
+    if hung_up {
+        return EIO;
+    }
+    if tostop {
+        match job_check(p, session, pgrp, signal::SIGTTOU) {
+            Ok(()) => {}
+            Err(SyscallResult::Return(e)) => return e,
+            Err(_) => return PIPE_FULL,
+        }
+    }
+    let mut t = end.pty.borrow_mut();
+    if t.to_master.len() >= crate::pty::CAPACITY {
+        return if nonblock { EAGAIN } else { PIPE_FULL };
+    }
+    let out = t.tty.output(data);
+    t.to_master.extend(out);
+    t.generation += 1;
+    data.len() as i64
+}
+
+fn fcntl(p: &mut Process, fd: i32, cmd: u64, arg: u64) -> Result<i64, SyscallResult> {
+    let Some(description) = p.fds.get(fd) else {
+        return Ok(EBADF);
+    };
+    Ok(match cmd {
+        F_DUPFD | F_DUPFD_CLOEXEC => {
+            if arg as usize >= p.fds.limit {
+                EINVAL
+            } else {
+                p.fds
+                    .alloc(description, cmd == F_DUPFD_CLOEXEC, arg as usize)
+                    .map_or(EMFILE, i64::from)
+            }
+        }
         F_GETFD => i64::from(p.fds.cloexec(fd) == Some(true)),
         F_SETFD => {
             p.fds.set_cloexec(fd, arg & FD_CLOEXEC != 0);
@@ -919,14 +1439,11 @@ fn fcntl(p: &mut Process, fd: i32, cmd: u64, arg: u64) -> i64 {
             d.flags = (d.flags & !SETFL_MASK) | (arg as u32 & SETFL_MASK);
             0
         }
-        // One process: no other locker can conflict.
-        F_GETLK => {
-            // struct flock: l_type (short) = F_UNLCK.
-            write_or_fault(p, arg, &2u16.to_le_bytes(), 0)
+        F_GETLK | F_SETLK | F_SETLKW | 36..=38 => {
+            return crate::locks::fcntl(p, description, cmd, arg);
         }
-        F_SETLK | F_SETLKW | 36..=38 => 0,
         _ => EINVAL,
-    }
+    })
 }
 
 fn rename(p: &mut Process, olddirfd: i32, old: u64, newdirfd: i32, new: u64, flags: u64) -> i64 {
@@ -935,13 +1452,52 @@ fn rename(p: &mut Process, olddirfd: i32, old: u64, newdirfd: i32, new: u64, fla
     }
     let from = parent_at(p, olddirfd, old);
     let to = parent_at(p, newdirfd, new);
-    match (from, to) {
-        (Ok((od, on)), Ok((nd, nn))) => {
-            p.fs.rename(od, &on, nd, &nn, flags & RENAME_NOREPLACE != 0)
-                .map_or_else(|e| e, |()| 0)
-        }
-        (Err(e), _) | (_, Err(e)) => e,
+    let ((od, on), (nd, nn)) = match (from, to) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => return e,
+    };
+    let moved = match p.fs.lookup(od, &on, false) {
+        Ok(ino) => ino,
+        Err(e) => return e,
+    };
+    if let Err(e) = may_delete(p, od, moved) {
+        return e;
     }
+    let replaced = p.fs.lookup(nd, &nn, false).ok();
+    let checked = match replaced {
+        Some(victim) => may_delete(p, nd, victim),
+        None => may_create(p, nd),
+    };
+    if let Err(e) = checked {
+        return e;
+    }
+    // A directory moving to another parent rewrites its `..`.
+    if p.fs.node(moved).is_dir()
+        && od != nd
+        && let Err(e) = may(p, moved, MAY_WRITE)
+    {
+        return e;
+    }
+    if let Err(e) = p.fs.rename(od, &on, nd, &nn, flags & RENAME_NOREPLACE != 0) {
+        return e;
+    }
+    if !p.inotify.is_empty() {
+        let dir = if p.fs.node(moved).is_dir() {
+            ino_events::IN_ISDIR
+        } else {
+            0
+        };
+        let cookie = p.inotify.cookie();
+        notify_dir(p, od, &on, ino_events::IN_MOVED_FROM | dir, cookie);
+        notify_dir(p, nd, &nn, ino_events::IN_MOVED_TO | dir, cookie);
+        notify(p, moved, None, ino_events::IN_MOVE_SELF, 0);
+        if let Some(victim) = replaced
+            && p.fs.node(victim).nlink == 0
+        {
+            ino_events::deleted(p, victim);
+        }
+    }
+    0
 }
 
 fn symlinkat(p: &mut Process, target: u64, dirfd: i32, path: u64) -> i64 {
@@ -952,8 +1508,16 @@ fn symlinkat(p: &mut Process, target: u64, dirfd: i32, path: u64) -> i64 {
     };
     match parent_at(p, dirfd, path) {
         Ok((dir, name)) => {
-            p.fs.create(dir, &name, NodeKind::Symlink(target), 0o777)
-                .map_or_else(|e| e, |ino| owned_by_user(p, ino))
+            if let Err(e) = may_create(p, dir) {
+                return e;
+            }
+            match p.fs.create(dir, &name, NodeKind::Symlink(target), 0o777) {
+                Ok(ino) => {
+                    ino_created(p, dir, &name, ino);
+                    0
+                }
+                Err(e) => e,
+            }
         }
         Err(e) => e,
     }
@@ -971,7 +1535,19 @@ fn linkat(p: &mut Process, olddirfd: i32, old: u64, newdirfd: i32, new: u64, fla
         Err(e) => return e,
     };
     match parent_at(p, newdirfd, new) {
-        Ok((dir, name)) => p.fs.link(dir, &name, target).map_or_else(|e| e, |()| 0),
+        Ok((dir, name)) => {
+            if let Err(e) = may_create(p, dir) {
+                return e;
+            }
+            match p.fs.link(dir, &name, target) {
+                Ok(()) => {
+                    notify(p, target, None, ino_events::IN_ATTRIB, 0);
+                    notify_dir(p, dir, &name, ino_events::IN_CREATE, 0);
+                    0
+                }
+                Err(e) => e,
+            }
+        }
         Err(e) => e,
     }
 }
@@ -1000,19 +1576,6 @@ fn readlinkat(p: &mut Process, dirfd: i32, path: u64, buf: u64, size: u64) -> i6
     let n = target.len().min(size as usize);
     let target = target[..n].to_vec();
     write_or_fault(p, buf, &target, n as i64)
-}
-
-/// The file to open for `ino`: for the files of `/proc/self` that depend
-/// on the opener (`maps`), a fresh unnamed file with the opener's view.
-fn proc_file(p: &mut Process, ino: Ino) -> Ino {
-    let NodeKind::File(data) = &p.fs.node(ino).kind else {
-        return ino;
-    };
-    if !data.is_empty() || p.fs.path_of_node(ino) != b"/proc/self/maps" {
-        return ino;
-    }
-    let text = p.mem.maps();
-    p.fs.create_unnamed(NodeKind::File(Rc::new(text)), 0o444)
 }
 
 /// The links of `/proc/self` (or `/proc/PID` of the caller): `exe` and
@@ -1048,35 +1611,64 @@ fn proc_link(p: &Process, path: &[u8]) -> Option<Vec<u8>> {
         Target::TimerFd(_) => b"anon_inode:[timerfd]".to_vec(),
         Target::SignalFd(_) => b"anon_inode:[signalfd]".to_vec(),
         Target::Epoll(_) => b"anon_inode:[eventpoll]".to_vec(),
+        Target::Inotify(_) => b"anon_inode:inotify".to_vec(),
+        Target::Pty(end) => p.fs.path_of_node(end.ino),
     })
 }
 
-fn set_perm(p: &mut Process, ino: Ino, mode: u32) {
+/// `chmod`: the owner or root only. Someone else's set-group-ID bit
+/// cannot be set for a group one is not in.
+fn set_perm(p: &mut Process, ino: Ino, mode: u32) -> i64 {
+    if let Err(e) = owner_or_root(p, ino) {
+        return e;
+    }
     let now = p.fs.now;
+    let who = p.fs.who.clone();
     let node = p.fs.node_mut(ino);
-    node.perm = mode & 0o7777;
+    let mut mode = mode & 0o7777;
+    if who.uid != 0 && !who.in_group(node.gid) {
+        mode &= !S_ISGID;
+    }
+    node.perm = mode;
     node.ctime = now;
-}
-
-/// Files the guest creates belong to its user, as on Linux. Returns 0.
-fn owned_by_user(p: &mut Process, ino: Ino) -> i64 {
-    let node = p.fs.node_mut(ino);
-    node.uid = UID as u32;
-    node.gid = UID as u32;
+    fs_event(p, ino, None, ino_events::IN_ATTRIB);
     0
 }
 
-fn set_owner(p: &mut Process, ino: Ino, uid: u64, gid: u64) {
+/// `chown`: root may give a file to anyone; its owner may give it to one
+/// of their groups. The set-user-ID bit goes, and the set-group-ID bit of
+/// a group-executable file.
+fn set_owner(p: &mut Process, ino: Ino, uid: u64, gid: u64) -> i64 {
+    let (uid, gid) = (uid as u32, gid as u32);
+    let who = p.fs.who.clone();
+    let node = p.fs.node(ino);
+    let root = who.uid == 0;
+    if uid != u32::MAX && uid != node.uid && !root {
+        return EPERM;
+    }
+    if gid != u32::MAX && gid != node.gid && !root && !(who.uid == node.uid && who.in_group(gid)) {
+        return EPERM;
+    }
+    if !root && who.uid != node.uid && (uid != u32::MAX || gid != u32::MAX) {
+        return EPERM;
+    }
     let now = p.fs.now;
     let node = p.fs.node_mut(ino);
-    // -1 leaves the id unchanged.
-    if uid as u32 != u32::MAX {
-        node.uid = uid as u32;
+    if uid != u32::MAX {
+        node.uid = uid;
     }
-    if gid as u32 != u32::MAX {
-        node.gid = gid as u32;
+    if gid != u32::MAX {
+        node.gid = gid;
+    }
+    if (uid != u32::MAX || gid != u32::MAX) && !node.is_dir() {
+        node.perm &= !S_ISUID;
+        if node.perm & 0o010 != 0 {
+            node.perm &= !S_ISGID;
+        }
     }
     node.ctime = now;
+    fs_event(p, ino, None, ino_events::IN_ATTRIB);
+    0
 }
 
 /// `truncate(path)`: a file still in the image is read first, unless
@@ -1101,6 +1693,11 @@ fn image_wait(result: i64) -> Result<i64, SyscallResult> {
 }
 
 fn truncate(p: &mut Process, ino: Ino, len: u64) -> i64 {
+    if len > p.task.limit(crate::task::RLIMIT_FSIZE) {
+        p.signal_self(SigInfo::kernel(signal::SIGXFSZ));
+        return EFBIG;
+    }
+    fs_event(p, ino, None, ino_events::IN_MODIFY);
     let now = p.fs.now;
     let node = p.fs.node_mut(ino);
     if len == 0 && matches!(node.kind, NodeKind::Stored { .. }) {
@@ -1212,6 +1809,31 @@ fn utimensat(p: &mut Process, dirfd: i32, path: u64, times: u64, flags: u64) -> 
         }
     };
     let now = p.fs.now;
+    let raw_times = if times == 0 {
+        None
+    } else {
+        match read_guest(p, times, 32) {
+            Ok(raw) => Some(raw),
+            Err(e) => return e,
+        }
+    };
+    // Setting a time needs ownership; setting "now" also write access.
+    let nsec = |i: usize| {
+        raw_times
+            .as_ref()
+            .map(|r| i64::from_le_bytes(r[i * 16 + 8..i * 16 + 16].try_into().unwrap()))
+    };
+    let only_now = [0, 1]
+        .iter()
+        .all(|&i| matches!(nsec(i), None | Some(UTIME_NOW) | Some(UTIME_OMIT)));
+    if owner_or_root(p, ino).is_err() {
+        if !only_now {
+            return EPERM;
+        }
+        if let Err(e) = may(p, ino, MAY_WRITE) {
+            return e;
+        }
+    }
     let pair = if times == 0 {
         [Some(now), Some(now)]
     } else {
@@ -1237,6 +1859,7 @@ fn utimensat(p: &mut Process, dirfd: i32, path: u64, times: u64, flags: u64) -> 
         node.mtime = t;
     }
     node.ctime = now;
+    fs_event(p, ino, None, ino_events::IN_ATTRIB);
     0
 }
 
@@ -1309,12 +1932,13 @@ fn stat_fd(p: &Process, host: &mut dyn Host, fd: i32) -> Result<[u8; 128], i64> 
     let target = p.fds.get(fd).ok_or(EBADF)?.borrow().target.clone();
     match target {
         Target::Node(ino) => Ok(stat_node(p, ino)),
+        Target::Pty(end) => Ok(stat_node(p, end.ino)),
         Target::Pipe(_) => Ok(stat_bytes(StatFields {
             ino: 0,
             mode: S_IFIFO | 0o600,
             nlink: 1,
-            uid: UID as u32,
-            gid: UID as u32,
+            uid: p.task.cred.euid,
+            gid: p.task.cred.egid,
             rdev: 0,
             size: 0,
             blocks: 0,
@@ -1324,15 +1948,16 @@ fn stat_fd(p: &Process, host: &mut dyn Host, fd: i32) -> Result<[u8; 128], i64> 
         | Target::EventFd(_)
         | Target::TimerFd(_)
         | Target::SignalFd(_)
-        | Target::Epoll(_) => {
+        | Target::Epoll(_)
+        | Target::Inotify(_) => {
             let socket = matches!(target, Target::Socket(_));
             Ok(stat_bytes(StatFields {
                 ino: 0,
                 // Event descriptors are anonymous inodes: no file type.
                 mode: if socket { S_IFSOCK | 0o777 } else { 0o600 },
                 nlink: 1,
-                uid: UID as u32,
-                gid: UID as u32,
+                uid: p.task.cred.euid,
+                gid: p.task.cred.egid,
                 rdev: 0,
                 size: 0,
                 blocks: 0,
@@ -1350,8 +1975,8 @@ fn stat_fd(p: &Process, host: &mut dyn Host, fd: i32) -> Result<[u8; 128], i64> 
                 ino: 0,
                 mode,
                 nlink: 1,
-                uid: UID as u32,
-                gid: UID as u32,
+                uid: p.task.cred.euid,
+                gid: p.task.cred.egid,
                 rdev,
                 size: 0,
                 blocks: 0,
@@ -1394,10 +2019,36 @@ fn statx(p: &mut Process, host: &mut dyn Host, dirfd: i32, path: u64, flags: u64
     write_or_fault(p, buf, &x, 0)
 }
 
-/// `struct statfs` of the in-memory file system (a tmpfs).
-fn statfs() -> [u8; 120] {
+/// `struct statfs` for what `target` (an inode `ino`, or a pipe, socket
+/// or anonymous descriptor) lives on: `/proc` is procfs, `/dev/pts` devpts,
+/// the rest of the tree a tmpfs whose size is the host's memory budget.
+fn statfs(p: &Process, ino: Option<Ino>, target: &Target) -> [u8; 120] {
+    let kind = match (target, ino) {
+        (_, Some(ino)) => {
+            let path = if p.fs.node(ino).is_dir() {
+                p.fs.path_of(ino)
+            } else {
+                p.fs.path_of_node(ino)
+            };
+            if path == b"/proc" || path.starts_with(b"/proc/") {
+                0x9fa0
+            } else if path == b"/dev/pts" || path.starts_with(b"/dev/pts/") {
+                0x1cd1
+            } else {
+                0x0102_1994
+            }
+        }
+        (Target::Pipe(_), _) => 0x5049_5045,
+        (Target::Socket(_), _) => 0x534f_434b,
+        (Target::Pty(_), _) => 0x1cd1,
+        _ => 0x0904_1934,
+    };
+    statfs_of(kind)
+}
+
+fn statfs_of(kind: u64) -> [u8; 120] {
     let mut s = [0u8; 120];
-    s[0..8].copy_from_slice(&0x0102_1994u64.to_le_bytes()); // TMPFS_MAGIC
+    s[0..8].copy_from_slice(&kind.to_le_bytes()); // f_type
     s[8..16].copy_from_slice(&4096u64.to_le_bytes()); // f_bsize
     for (at, v) in [
         (16, 1u64 << 20),
@@ -1524,4 +2175,238 @@ pub(crate) fn pump_tty(p: &mut Process, host: &mut dyn Host) {
             p.signal_group(p.tty_pgrp, SigInfo::kernel(signal.number() as u8));
         }
     }
+}
+
+// ---- Permissions -------------------------------------------------------------
+
+/// `EACCES` unless the caller may access `ino` as `mask` asks.
+fn may(p: &Process, ino: Ino, mask: u32) -> Result<(), i64> {
+    if p.fs.node(ino).permitted(&p.fs.who, mask) {
+        Ok(())
+    } else {
+        Err(EACCES)
+    }
+}
+
+/// Adding a name to `dir` needs write and search permission on it.
+fn may_create(p: &Process, dir: Ino) -> Result<(), i64> {
+    may(p, dir, MAY_WRITE | MAY_EXEC)
+}
+
+/// Removing `victim`'s name from `dir`: write and search permission, and
+/// in a sticky directory (`/tmp`), owning the file or the directory.
+fn may_delete(p: &Process, dir: Ino, victim: Ino) -> Result<(), i64> {
+    may_create(p, dir)?;
+    let (d, v, who) = (p.fs.node(dir), p.fs.node(victim), &p.fs.who);
+    if d.perm & S_ISVTX != 0 && who.uid != 0 && who.uid != v.uid && who.uid != d.uid {
+        return Err(EPERM);
+    }
+    Ok(())
+}
+
+/// `EPERM` unless the caller owns `ino` or is root.
+fn owner_or_root(p: &Process, ino: Ino) -> Result<(), i64> {
+    let who = &p.fs.who;
+    if who.uid == 0 || who.uid == p.fs.node(ino).uid {
+        Ok(())
+    } else {
+        Err(EPERM)
+    }
+}
+
+/// `faccessat(dirfd, path, mode, flags)`: checks with the real user and
+/// group ids, or the effective ones with `AT_EACCESS`.
+fn faccessat(p: &mut Process, dirfd: i32, path: u64, mode: u64, flags: u64) -> i64 {
+    const AT_EACCESS: u64 = 0x200;
+    if mode & !7 != 0 || flags & !(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return EINVAL;
+    }
+    let effective = std::mem::take(&mut p.fs.who);
+    p.fs.who = if flags & AT_EACCESS != 0 {
+        effective.clone()
+    } else {
+        p.task.cred.real()
+    };
+    let r = match lookup_at(p, dirfd, path, flags) {
+        Ok(Some(ino)) => {
+            let mask = mode as u32;
+            if mask == 0 || p.fs.node(ino).permitted(&p.fs.who, mask) {
+                0
+            } else {
+                EACCES
+            }
+        }
+        Ok(None) => 0,
+        Err(e) => e,
+    };
+    p.fs.who = effective;
+    r
+}
+
+/// `unlinkat`: removes `dir/name` (a directory with `rmdir`).
+fn unlink(p: &mut Process, dir: Ino, name: &[u8], rmdir: bool) -> i64 {
+    let victim = match p.fs.lookup(dir, name, false) {
+        Ok(ino) => ino,
+        Err(e) => return e,
+    };
+    if let Err(e) = may_delete(p, dir, victim) {
+        return e;
+    }
+    if let Err(e) = p.fs.unlink(dir, name, rmdir) {
+        return e;
+    }
+    if !p.inotify.is_empty() {
+        let is_dir = p.fs.node(victim).is_dir();
+        if !is_dir {
+            notify(p, victim, None, ino_events::IN_ATTRIB, 0);
+        }
+        if p.fs.node(victim).nlink == 0 {
+            ino_events::deleted(p, victim);
+        }
+        let flag = if is_dir { ino_events::IN_ISDIR } else { 0 };
+        notify_dir(p, dir, name, ino_events::IN_DELETE | flag, 0);
+    }
+    0
+}
+
+// ---- inotify events --------------------------------------------------------
+
+/// `name` was made in `dir`.
+fn ino_created(p: &mut Process, dir: Ino, name: &[u8], ino: Ino) {
+    if p.inotify.is_empty() {
+        return;
+    }
+    let flag = if p.fs.node(ino).is_dir() {
+        ino_events::IN_ISDIR
+    } else {
+        0
+    };
+    notify_dir(p, dir, name, ino_events::IN_CREATE | flag, 0);
+}
+
+/// An event about entry `name` of `dir`, for watches on `dir`.
+fn notify_dir(p: &mut Process, dir: Ino, name: &[u8], mask: u32, cookie: u32) {
+    // Reported to the directory as its own watch with a name: a watch on
+    // the directory, not on the entry.
+    let none = usize::MAX;
+    notify(p, none, Some((dir, name)), mask, cookie);
+}
+
+/// An event about `ino`, for watches on it and on the directory it was
+/// reached through (`name`, or any directory holding it).
+fn fs_event(p: &mut Process, ino: Ino, name: Option<&(Ino, Vec<u8>)>, mask: u32) {
+    if p.inotify.is_empty() {
+        return;
+    }
+    let found = match name {
+        Some(n) => Some(n.clone()),
+        None => p.fs.name_of(ino),
+    };
+    let flag = if p.fs.node(ino).is_dir() {
+        ino_events::IN_ISDIR
+    } else {
+        0
+    };
+    match found {
+        Some((dir, name)) => notify(p, ino, Some((dir, &name)), mask | flag, 0),
+        None => notify(p, ino, None, mask | flag, 0),
+    }
+}
+
+// ---- Closing ----------------------------------------------------------------
+
+/// `close(fd)`: the process's POSIX record locks on the file go; when it
+/// was the description's last descriptor, `inotify` hears of the close.
+pub(crate) fn close_fd(p: &mut Process, fd: i32) -> i64 {
+    let Some(d) = p.fds.get(fd) else {
+        return EBADF;
+    };
+    let (target, writable, name) = {
+        let d = d.borrow();
+        (d.target.clone(), d.writable(), d.name.clone())
+    };
+    // The table's reference and this one: nothing else holds it.
+    let last = Rc::strong_count(&d) == 2;
+    drop(d);
+    p.fds.close(fd);
+    if let Target::Node(ino) = target {
+        if p.locks.holds(p.pid, ino) {
+            p.locks.release(p.pid, ino);
+        }
+        if last && !p.inotify.is_empty() {
+            let mask = if writable {
+                ino_events::IN_CLOSE_WRITE
+            } else {
+                ino_events::IN_CLOSE_NOWRITE
+            };
+            fs_event(p, ino, name.as_ref(), mask);
+        }
+    }
+    0
+}
+
+/// Closes every descriptor of the running process (it exits).
+pub(crate) fn close_all(p: &mut Process) {
+    for fd in p.fds.open_fds() {
+        close_fd(p, fd);
+    }
+    p.fds = FdTable::default();
+}
+
+// ---- Positioned vectors ---------------------------------------------------------
+
+/// `preadv`/`pwritev(fd, iov, iovcnt, offset)` and the `v2` calls with
+/// `flags`: offset −1 (v2 only) means the file position; `RWF_APPEND`
+/// writes at the end. Other flags are hints, but unknown ones are
+/// `EOPNOTSUPP`.
+fn positioned(
+    p: &mut Process,
+    host: &mut dyn Host,
+    write: bool,
+    fd: i32,
+    a: [u64; 6],
+    flags: u64,
+) -> Result<i64, SyscallResult> {
+    const RWF_APPEND: u64 = 0x10;
+    const KNOWN: u64 = 0x1 | 0x2 | 0x4 | 0x8 | RWF_APPEND | 0x20;
+    if flags & !KNOWN != 0 {
+        return Ok(EOPNOTSUPP);
+    }
+    let offset = a[3] as i64;
+    let v2 = flags != 0 || a[5] != 0 || offset == -1;
+    let at = match offset {
+        -1 if v2 => None,
+        o if o < 0 => return Ok(EINVAL),
+        o => Some(o as u64),
+    };
+    let at = if write && flags & RWF_APPEND != 0 {
+        match node_of(p, fd).map(|ino| p.fs.node(ino).size()) {
+            Ok(size) => Some(size),
+            Err(_) => at,
+        }
+    } else {
+        at
+    };
+    vectored_at(p, host, write, fd, a[1], a[2], at)
+}
+
+/// [`write_fd`] for the other modules.
+pub(crate) fn write_to(
+    p: &mut Process,
+    host: &mut dyn Host,
+    fd: i32,
+    data: &[u8],
+    at: Option<u64>,
+) -> i64 {
+    write_fd(p, host, fd, data, at)
+}
+
+/// [`read_fd`] at the position, for the other modules.
+pub(crate) fn read_from(
+    p: &mut Process,
+    host: &mut dyn Host,
+    fd: i32,
+    max: usize,
+) -> Result<Vec<u8>, SyscallResult> {
+    read_fd(p, host, fd, max, None)
 }

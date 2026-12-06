@@ -9,6 +9,63 @@ against the same program's output under qemu-riscv64.
 
 ## [Unreleased]
 
+### Added
+
+- Job control (roadmap U6): stop signals stop a process until
+  `SIGCONT`; `SIGCHLD` with `CLD_STOPPED` and `CLD_CONTINUED`,
+  `SA_NOCLDSTOP`, `wait4` with `WUNTRACED` and `WCONTINUED`, and
+  `waitid` (`WNOWAIT`, `P_PGID`). Ctrl-Z typed on a terminal stops its
+  foreground group. Controlling terminals belong to sessions
+  (`TIOCSCTTY`, `TIOCNOTTY`, `TIOCGSID`, `/dev/tty`); background groups
+  get `SIGTTIN` and `SIGTTOU`; a session leader's exit hangs up its
+  terminal; orphaned groups with stopped members get `SIGHUP` and
+  `SIGCONT`.
+- Pseudo-terminals: `/dev/ptmx` and `/dev/pts/N` (`Device::Ptmx`,
+  `Device::PtySlave`), with `TIOCGPTN`, `TIOCSPTLCK`, `TIOCGPTPEER`,
+  window sizes and hang-ups.
+- Users and permissions (roadmap U9): real, effective, saved and file
+  system ids and supplementary groups (`setuid`, `setgid`, `setreuid`,
+  `setregid`, `setresuid`, `setresgid`, `getresuid`, `getresgid`,
+  `setfsuid`, `setfsgid`, `setgroups`), set-user-ID and set-group-ID
+  programs, and permission checks on every file call, as Linux makes
+  them for a user and for root. `Fs::who` (a `Who`) is the user file
+  system operations act for; new inodes belong to it. `/etc/passwd`,
+  `/etc/group`, `/root` and `/home/user` in `Fs::new`.
+- `fcntl` record locks, POSIX and open file description ones
+  (`F_GETLK`, `F_SETLK`, `F_SETLKW`, `F_OFD_*`), kept in snapshots.
+- `inotify` (`inotify_init1`, `inotify_add_watch`, `inotify_rm_watch`).
+- `sendfile`, `copy_file_range`, `splice`, `tee`, `preadv`, `pwritev`,
+  `preadv2` and `pwritev2`.
+- `/proc/PID` for every process and `/proc/self` (`stat`, `status`,
+  `cmdline`, `comm`, `maps`, `statm`, `mounts`), and `/proc/mounts`,
+  `uptime`, `loadavg` and `stat`.
+- Resources and accounting (roadmap U10): CPU time per thread and
+  process in `getrusage`, `times`, `wait4`'s rusage and the CPU-time
+  clocks (`clock_getcpuclockid` included); resource limits per process
+  (`prlimit64` on other processes too), inherited and enforced for
+  `RLIMIT_NOFILE`, `RLIMIT_FSIZE`, `RLIMIT_NPROC`, `RLIMIT_AS`,
+  `RLIMIT_STACK` and `RLIMIT_CPU`; `getpriority`, `setpriority`, the
+  `sched_*` policy calls, `sched_setaffinity`, `getcpu`, and `prctl`
+  (`PR_SET_NAME`, `PR_SET_PDEATHSIG`, `PR_SET_CHILD_SUBREAPER`,
+  `PR_SET_DUMPABLE`, `PR_SET_NO_NEW_PRIVS`).
+
+### Changed
+
+- The first process's user (uid and gid 1000) is now checked against
+  file permissions: files owned by root with the usual modes cannot be
+  written, as on Linux.
+- Ctrl-C and Ctrl-\ echo as `^C` and `^\` without a newline, as Linux
+  does.
+- `setsid` fails with `EPERM` for a process group leader, and
+  `setpgid` follows Linux's rules (the caller's session, no session
+  leaders).
+- `ioctl` requests are taken as 32-bit numbers, as Linux does (C
+  libraries pass them sign-extended).
+- `Device` has two more variants. Snapshots are format 3 (older ones
+  are refused); they refuse a system with a pseudo-terminal or an
+  `inotify` instance open. `Fs::save_files` leaves out the per-process
+  parts of `/proc`.
+
 ## [0.8.0] - 2026-12-05
 
 ### Added

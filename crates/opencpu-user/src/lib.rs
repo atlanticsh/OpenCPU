@@ -41,7 +41,11 @@
 //! a time. Sockets reach each other inside the guest (Unix, and TCP and
 //! UDP over loopback) and the outside world through the host's network
 //! calls (`HostNet` gives a host this machine's network, with the
-//! `host-net` feature). Not yet: job control stops.
+//! `host-net` feature). Processes belong to users (permissions are
+//! checked), to process groups and sessions (job control: stops,
+//! background groups, `SIGTTIN`/`SIGTTOU`), and have resource limits and
+//! CPU time; pseudo-terminals, `inotify` and record locks are there for the
+//! programs that use them.
 
 #![forbid(unsafe_code)]
 
@@ -58,22 +62,28 @@ mod host;
 #[cfg(feature = "host-net")]
 mod host_net;
 mod image;
+mod inotify;
 pub mod jit;
+mod locks;
 mod memory;
 mod mm;
 mod pipe;
 mod process;
+mod procfs;
+mod pty;
 mod signal;
 mod snapshot;
 mod socket;
 mod syscall;
 mod tar;
+mod task;
 mod timers;
+mod transfer;
 mod tty;
 mod wisp;
 
 pub use elf::{LoadError, LoadedElf};
-pub use fs::{Device, Fs, Ino, Node, NodeKind, ROOT, Timespec};
+pub use fs::{Device, Fs, Ino, Node, NodeKind, ROOT, Timespec, Who};
 pub use host::{Host, NetStatus, WOULD_BLOCK};
 #[cfg(feature = "host-net")]
 pub use host_net::HostNet;

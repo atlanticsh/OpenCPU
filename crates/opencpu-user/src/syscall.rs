@@ -13,9 +13,10 @@ use crate::files;
 use crate::futex;
 use crate::host::Host;
 use crate::mm;
-use crate::process::{Process, STACK_SIZE, UID};
+use crate::process::Process;
 use crate::signal::{self, Sigaction, UNBLOCKABLE};
 use crate::socket;
+use crate::task;
 use crate::timers;
 
 pub(crate) enum SyscallResult {
@@ -67,6 +68,10 @@ pub(crate) enum BlockReason {
     /// whenever the process is scheduled.
     Retry,
 }
+
+/// A result some calls return to say "wait, and run again" (a terminal
+/// access that stopped the caller).
+pub(crate) const RESTART: i64 = i64::MIN + 2;
 
 impl From<i64> for SyscallResult {
     fn from(value: i64) -> SyscallResult {
@@ -212,18 +217,72 @@ pub(crate) mod nr {
     pub const RECVMSG: u64 = 212;
     pub const ACCEPT4: u64 = 242;
     pub const EPOLL_PWAIT2: u64 = 441;
+    pub const INOTIFY_INIT1: u64 = 26;
+    pub const INOTIFY_ADD_WATCH: u64 = 27;
+    pub const INOTIFY_RM_WATCH: u64 = 28;
+    pub const PREADV: u64 = 69;
+    pub const PWRITEV: u64 = 70;
+    pub const SENDFILE: u64 = 71;
+    pub const SPLICE: u64 = 76;
+    pub const TEE: u64 = 77;
+    pub const WAITID: u64 = 95;
+    pub const SCHED_SETPARAM: u64 = 118;
+    pub const SCHED_SETSCHEDULER: u64 = 119;
+    pub const SCHED_GETSCHEDULER: u64 = 120;
+    pub const SCHED_GETPARAM: u64 = 121;
+    pub const SCHED_SETAFFINITY: u64 = 122;
+    pub const SCHED_GET_PRIORITY_MAX: u64 = 125;
+    pub const SCHED_GET_PRIORITY_MIN: u64 = 126;
+    pub const SCHED_RR_GET_INTERVAL: u64 = 127;
+    pub const SETPRIORITY: u64 = 140;
+    pub const GETPRIORITY: u64 = 141;
+    pub const SETREGID: u64 = 143;
+    pub const SETGID: u64 = 144;
+    pub const SETREUID: u64 = 145;
+    pub const SETUID: u64 = 146;
+    pub const SETRESUID: u64 = 147;
+    pub const GETRESUID: u64 = 148;
+    pub const SETRESGID: u64 = 149;
+    pub const GETRESGID: u64 = 150;
+    pub const SETFSUID: u64 = 151;
+    pub const SETFSGID: u64 = 152;
+    pub const SETGROUPS: u64 = 159;
+    pub const PRCTL: u64 = 167;
+    pub const GETCPU: u64 = 168;
+    pub const COPY_FILE_RANGE: u64 = 285;
+    pub const PREADV2: u64 = 286;
+    pub const PWRITEV2: u64 = 287;
 }
 
+/// Runs system call `number`: as the calling process's user, as far as
+/// the file system is concerned, with `/proc` up to date and closed
+/// pseudo-terminals tidied away.
 pub(crate) fn dispatch(
     p: &mut Process,
     host: &mut dyn Host,
     number: u64,
     a: [u64; 6],
 ) -> SyscallResult {
-    use SyscallResult::{Exit, Return};
     if let Some((sec, nsec)) = host.clock(0) {
         p.fs.now = crate::fs::Timespec { sec, nsec };
     }
+    crate::procfs::sync(p);
+    p.fs.who = p.task.cred.who();
+    let result = dispatch_as_user(p, host, number, a);
+    p.fs.who = crate::fs::Who::root();
+    if !p.ptys.is_empty() {
+        crate::pty::sweep(p);
+    }
+    result
+}
+
+fn dispatch_as_user(
+    p: &mut Process,
+    host: &mut dyn Host,
+    number: u64,
+    a: [u64; 6],
+) -> SyscallResult {
+    use SyscallResult::{Exit, Return};
     if let Some(result) = files::dispatch(p, host, number, a) {
         return result;
     }
@@ -237,13 +296,58 @@ pub(crate) fn dispatch(
             i64::from(p.tid)
         }
         nr::GETPPID => i64::from(p.ppid),
-        nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => UID as i64,
-        // One supplementary group: the user's own.
-        nr::GETGROUPS => match a[0] {
-            0 => 1,
-            n if (n as i32) < 0 => EINVAL,
-            _ => write_or_fault(p, a[1], &(UID as u32).to_le_bytes(), 1),
+        nr::GETUID => i64::from(p.task.cred.ruid),
+        nr::GETEUID => i64::from(p.task.cred.euid),
+        nr::GETGID => i64::from(p.task.cred.rgid),
+        nr::GETEGID => i64::from(p.task.cred.egid),
+        nr::GETGROUPS => task::getgroups(p, a[0], a[1]),
+        nr::SETGROUPS => task::setgroups(p, a[0], a[1]),
+        nr::SETUID | nr::SETGID => task::setid(p, a[0], number == nr::SETGID),
+        nr::SETREUID | nr::SETREGID => task::setreid(p, a[0], a[1], number == nr::SETREGID),
+        nr::SETRESUID | nr::SETRESGID => {
+            task::setresid(p, [a[0], a[1], a[2]], number == nr::SETRESGID)
+        }
+        nr::GETRESUID | nr::GETRESGID => {
+            task::getresid(p, [a[0], a[1], a[2]], number == nr::GETRESGID)
+        }
+        nr::SETFSUID | nr::SETFSGID => task::setfsid(p, a[0], number == nr::SETFSGID),
+        nr::GETPRIORITY => task::getpriority(p, a[0], a[1]),
+        nr::SETPRIORITY => task::setpriority(p, a[0], a[1], a[2] as i32 as i64),
+        nr::PRCTL => task::prctl(p, a[0], a[1], a),
+        // One CPU, one node.
+        nr::GETCPU => {
+            let _ = write_if_nonnull(p, a[0], &0u32.to_le_bytes());
+            write_if_nonnull(p, a[1], &0u32.to_le_bytes())
+        }
+        nr::SCHED_SETAFFINITY => task::sched_setaffinity(p, a[0], a[1], a[2]),
+        nr::SCHED_SETSCHEDULER => task::sched_setscheduler(p, a[0], a[1], a[2]),
+        nr::SCHED_SETPARAM => {
+            let policy = u64::from(p.task.policy);
+            task::sched_setscheduler(p, a[0], policy, a[1])
+        }
+        nr::SCHED_GETSCHEDULER => match p.task_of(if a[0] == 0 { p.pid } else { a[0] as u32 }) {
+            Some(t) => i64::from(t.policy),
+            None => ESRCH,
         },
+        nr::SCHED_GETPARAM => {
+            if a[0] != 0 && p.task_of(a[0] as u32).is_none() {
+                ESRCH
+            } else {
+                write_or_fault(p, a[1], &0u32.to_le_bytes(), 0)
+            }
+        }
+        nr::SCHED_GET_PRIORITY_MAX | nr::SCHED_GET_PRIORITY_MIN => match a[0] {
+            1 | 2 if number == nr::SCHED_GET_PRIORITY_MAX => 99,
+            1 | 2 => 1,
+            0 | 3 | 5 => 0,
+            _ => EINVAL,
+        },
+        // A round-robin slice of 100 ms.
+        nr::SCHED_RR_GET_INTERVAL => write_or_fault(p, a[1], &events::timespec(100_000_000), 0),
+        nr::WAITID => return p.sys_waitid(a[0], a[1], a[2], a[3], a[4]),
+        nr::INOTIFY_INIT1 => crate::inotify::init1(p, a[0]),
+        nr::INOTIFY_ADD_WATCH => crate::inotify::add_watch(p, a[0] as i32, a[1], a[2]),
+        nr::INOTIFY_RM_WATCH => crate::inotify::rm_watch(p, a[0] as i32, a[1] as i32),
         nr::CLONE => p.sys_clone(a[0], a[1], a[2], a[3], a[4]),
         nr::EXECVE => return p.sys_execve(host, a[0], a[1], a[2]),
         nr::WAIT4 => return p.sys_wait4(a[0] as i32 as i64, a[1], a[2], a[3]),
@@ -286,12 +390,8 @@ pub(crate) fn dispatch(
         nr::GETPGID => p.sys_get_group(a[0], false),
         nr::GETSID => p.sys_get_group(a[0], true),
         nr::SETSID => p.sys_setsid(),
-        nr::GETRUSAGE => write_if_nonnull(p, a[1], &[0; 144]),
-        nr::TIMES => {
-            let ticks = p.blocks_executed() as i64 / 10_000;
-            let _ = write_if_nonnull(p, a[0], &[0; 32]);
-            ticks
-        }
+        nr::GETRUSAGE => task::getrusage(p, host, a[0] as i64, a[1]),
+        nr::TIMES => task::times(p, host, a[0]),
         nr::NANOSLEEP | nr::CLOCK_NANOSLEEP => {
             let (req, absolute) = if number == nr::NANOSLEEP {
                 (a[0], false)
@@ -338,10 +438,12 @@ pub(crate) fn dispatch(
         nr::TIMER_GETTIME => timers::timer_gettime(p, host, a[0], a[1]),
         nr::TIMER_GETOVERRUN => timers::timer_getoverrun(p, a[0]),
         nr::TIMER_DELETE => timers::timer_delete(p, a[0]),
-        nr::CLOCK_GETRES => match a[0] {
+        nr::CLOCK_GETRES => match task::cpu_clock(p, host, a[0] as i32) {
+            Some(Err(e)) => e,
+            Some(Ok(_)) => write_if_nonnull(p, a[1], &events::timespec(1)),
             // Nanosecond resolution on every clock the host gives.
-            0..=7 => write_if_nonnull(p, a[1], &events::timespec(1)),
-            _ => EINVAL,
+            None if a[0] <= 11 => write_if_nonnull(p, a[1], &events::timespec(1)),
+            None => EINVAL,
         },
         nr::SOCKET => socket::socket(p, a[0], a[1], a[2]),
         nr::SOCKETPAIR => socket::socketpair(p, a[0], a[1], a[3]),
@@ -360,12 +462,16 @@ pub(crate) fn dispatch(
         nr::GETSOCKNAME | nr::GETPEERNAME => {
             socket::sockname(p, a[0] as i32, a[1], a[2], number == nr::GETPEERNAME)
         }
-        nr::CLOCK_GETTIME => match host.clock(a[0] as i32) {
-            Some((sec, nsec)) => {
-                let ts = [sec.to_le_bytes(), nsec.to_le_bytes()].concat();
-                write_or_fault(p, a[1], &ts, 0)
-            }
-            None => EINVAL,
+        nr::CLOCK_GETTIME => match task::cpu_clock(p, host, a[0] as i32) {
+            Some(Ok(ns)) => write_or_fault(p, a[1], &events::timespec(ns), 0),
+            Some(Err(e)) => e,
+            None => match host.clock(a[0] as i32) {
+                Some((sec, nsec)) => {
+                    let ts = [sec.to_le_bytes(), nsec.to_le_bytes()].concat();
+                    write_or_fault(p, a[1], &ts, 0)
+                }
+                None => EINVAL,
+            },
         },
         nr::UNAME => write_or_fault(p, a[0], &utsname(), 0),
         nr::SCHED_GETAFFINITY => {
@@ -397,16 +503,7 @@ pub(crate) fn dispatch(
         nr::MSYNC => mm::msync(p, a[0], a[1]),
         nr::MADVISE => mm::madvise(p, a[0], a[1], a[2]),
         nr::MLOCK | nr::MUNLOCK | nr::MLOCKALL | nr::MUNLOCKALL => 0,
-        nr::PRLIMIT64 => {
-            // Unlimited, except the stack (8 MiB) and open files (1024).
-            let (cur, max) = match a[1] {
-                3 => (STACK_SIZE, u64::MAX),
-                7 => (1024, 1024),
-                _ => (u64::MAX, u64::MAX),
-            };
-            let limit = [cur.to_le_bytes(), max.to_le_bytes()].concat();
-            write_if_nonnull(p, a[3], &limit)
-        }
+        nr::PRLIMIT64 => task::prlimit64(p, a[0], a[1], a[2], a[3]),
         nr::GETRANDOM => {
             let mut buf = vec![0; (a[1] as usize).min(1 << 16)];
             host.random(&mut buf);
