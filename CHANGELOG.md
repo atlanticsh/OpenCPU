@@ -15,6 +15,16 @@ and from 0.7.0 on each one is tagged `vX.Y.Z` in git.
 
 ## [Unreleased]
 
+### Added
+
+- A benchmark of the supported languages (C, BusyBox, Python, Ruby, Go)
+  with qemu-riscv64 running natively and OpenCPU running inside the
+  browser (`bench/browser.py`, headless Chromium through the
+  playground's `bench.html`) and in its CLI (`bench/languages.py`), and
+  `bench/table.py`, which draws the results as an image to publish. In
+  the browser the JIT takes 2.6-21× qemu's native time; Python from a
+  snapshot answers in 257 ms against qemu's 580 ms to start it.
+
 ## [0.8.0] - 2026-12-05
 
 ### Added
