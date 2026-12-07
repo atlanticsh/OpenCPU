@@ -270,9 +270,11 @@ server** because any visitor could copy them from the browser.
 - For self-hosted deployments, the same proxy accepts tokens from the
   customer's issuer using their public key, or runs without authentication
   on a closed network. Only the URL changes in the SDK.
-- The SDK client, `fetch()` bridge and proxy token verification are open
-  source. The account service, key issuance, billing and dashboard are
-  proprietary.
+- The `fetch()` bridge and proxy token verification are open source. The
+  SDK (`@opencpu/sdk`, kept in its own repository) is proprietary and free
+  to download; the account service, key issuance, billing and dashboard
+  are proprietary too. Anyone can build their own SDK on the open core
+  (Apache-2.0) and user mode (AGPL-3.0, or the commercial license).
 
 Proposed plans are free (local and `fetch()` bridge), paid (Atlantic proxy
 with quotas, plus hosted images and snapshots) and enterprise

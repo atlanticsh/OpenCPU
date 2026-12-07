@@ -27,6 +27,9 @@ and from 0.7.0 on each one is tagged `vX.Y.Z` in git.
 
 ### Changed
 
+- Roadmap reordered product first: the SDK (B7a–B7d) and three example
+  products built on it (a code judge, a Git and Linux course, a site
+  generator) come before Node, more speed and system mode.
 - Roadmap: U6 (job control and pseudo-terminals), U9 (file system
   fidelity) and U10 (resources and accounting) are done, checked by four
   new test programs recorded under qemu-riscv64.

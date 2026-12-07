@@ -95,10 +95,25 @@ to start.
 |---|---|---|
 | B5 | ✅ `busybox sh` in the React terminal, using a downloaded tar image and a file system mounted in the worker, with Ctrl-C, resizing and timers | S |
 | B6 | ✅ **On-demand images and persistent files**. The custom format (`opencpu image`, `Image`) has a header, a zstd-compressed index of the entire tree, and file contents in 256 KiB zstd-compressed chunks. Each image is identified by SHA-256. Mounting reads only the index. A file (`NodeKind::Stored`) is read through the new `Host::image_read` when a program opens, executes or maps it. The syscall waits for the chunk while the host keeps running. In the browser, range requests group adjacent chunks, which Cache Storage keeps by image ID. User changes form an overlay. `Fs::save_files` saves only changes from the image, and the playground writes them to OPFS. Files are available when the shell reloads, and a button clears them. Snapshots layered over an image reference its files by number, list upfront the files required to restore, and are compressed. **Measured.** The Python image is 12.3 MB (gzip tar is 13.5 MB, index is 12 KB). Python reads 7.4 MB before responding to the first line. A snapshot at the prompt is 4.0 MB (down from 53.8 MB). In the browser, the first visit downloads a 4 MB snapshot plus 6 MB of the image and restores in 0.4–0.5 s. Subsequent visits read from cache and open in about 0.3 s (decompressing the snapshot in Wasm takes 130 ms). The shell opens in 40 ms with the 0.66 MB image. In the CLI (`bench/python.py`), going from an image-backed snapshot to the first reply takes 0.223 s (qemu starting Python takes 2.78 s, and the previous 48.8 MB all-inclusive snapshot took 0.101 s, with decompression accounting for the difference). Remaining work includes on-demand pages for mapped files (restoration currently reads whole mapped libraries), native browser decompression, and incremental overlays (each save currently rewrites the entire tree, a few KB) | M |
-| B7 | JS SDK (`@opencpu/...`) with an API for mounting files, running commands, reading output and exposing ports. It is the foundation for Wemux and launches with accounts. A customer server creates a session token using its secret key, or a publishable key is bound to registered origins. The SDK selects the networking mode (`fetch()` bridge, Atlantic proxy or self-hosted proxy). See [Networking and accounts](vision.md#networking-and-accounts-decided-on-2026-12-05) | M |
+| B7a | **SDK core** (`@opencpu/sdk`). Boot a machine in a Web Worker from an image and an optional snapshot (`OpenCPU.boot`). Run any number of commands over its life (`spawn`/`run`) with their own stdin, stdout and stderr streams, environment, working directory, exit status, `kill`, a wall-clock timeout and resource limits (U10). Read, write, list and watch files (`fs`, `inotify`). Save the machine (`snapshot`). Needs a host-side `Process::spawn` that adds a top-level process to a running system with host channels as its standard streams | M |
+| B7b | **Terminals in the SDK**. Attach a terminal (xterm.js or any widget) to a shell on its own pseudo-terminal (U6), several at once on the same machine, with resizing and Ctrl-C/Ctrl-Z. Covers the multi-terminal part of B8 | S |
+| B7c | **Ports and previews in the SDK**. A guest server's port as a URL the page can open in an `iframe`, through the Service Worker the playground uses, with streaming responses and WebSockets (the browser part of U8 part 2), so a preview reloads when files change | M |
+| B7d | **Accounts**. A customer server creates a session token with its secret key, or a publishable key is bound to registered origins; the SDK selects the networking mode (`fetch()` bridge, Atlantic proxy or self-hosted proxy). See [Networking and accounts](vision.md#networking-and-accounts-decided-on-2026-12-05). Publishing the package to npm happens when the API settles | S |
 | B8 | Multiple tabs or terminals on the same machine, and a file editor connected to the file system | S |
 | B9 | **Network bridge over `fetch()`** (free browser networking without a proxy). Synthetic DNS records the hostname, TLS terminates in Wasm with a per-session CA installed in the image, and HTTP requests are reissued through `fetch()`. Supports HTTP(S) endpoints with CORS. Completion criterion is to run `pip install requests`, `apk add` and `npm install` in the browser without a proxy, and measure which operations succeed | M |
 | B10 | Proxy authentication with Ed25519 session tokens in the WebSocket subprotocol, per-account quotas and metering, and support for a customer token issuer in the self-hosted proxy | S |
+
+### E — Product examples
+
+Three applications built only on the SDK, in `examples/`, each a small
+product a customer could ship. They decide what the SDK must offer, and
+each comes with an automated test in a headless browser.
+
+| # | Example | Needs | Completion criterion |
+|---|---|---|---|
+| E1 | **Code judge** (a LeetCode-like platform). A list of problems, an editor, and the user's solution run against hidden test cases on the user's own machine, with verdicts (accepted, wrong answer, time limit, runtime error, memory limit) and per-case times. Languages: Python, C (`tcc`) and Ruby, from warm snapshots | B7a, U10 | Solve three problems in each language; a wrong, a slow and a crashing solution each get the right verdict; the first run starts in under a second on a second visit |
+| E2 | **Git and Linux course**. Lessons with a real terminal (Alpine `git`, `bash`, `sqlite3`) and exercises checked automatically by commands the page runs on the same machine (branch exists, commit contains a file, merge done). Progress and files survive a reload | B7a, B7b | Complete the course's lessons in the browser, with each check passing only when the exercise is done |
+| E3 | **Site generator** (a Lovable-like builder). A chat with a mocked AI that streams files into the machine, a build or a static server running there, and a live preview in an `iframe` that reloads as files change. Static HTML, CSS and JavaScript first; Vite and React once Node runs (N1–N4) | B7a, B7c, then N1–N4 | Three prompts produce three different sites whose previews load; editing a file updates the preview without a full rebuild |
 
 ### N — Node.js on V8
 
@@ -129,38 +144,43 @@ compare results with qemu.
 
 ## Proposed order
 
+Product first (reordered on 2026-12-06): the SDK and three examples built
+on it come before Node, more speed and system mode, so that the product
+can be shown and tried early. What the examples miss decides what comes
+next.
+
 ```mermaid
 flowchart LR
-    U1[U1 dynamic linking ✅] --> B5[B5 sh in the browser]
-    U1 --> P1[P1 fast memory]
-    P1 --> U2[U2 on-demand memory]
-    U2 --> U3[U3 threads]
-    U3 --> U4[U4 epoll/timers]
-    U4 --> U5[U5 full signals ✅]
-    U4 --> U7[U7 local sockets]
-    U7 --> U8[U8 external networking]
-    B5 --> B6[B6 persistent file system]
-    P1 --> P2[P2 cache/chaining] --> P3[P3 optimizations] --> P4[P4 Wasm JIT]
-    P4 --> P6[P6 snapshots]
-    U8 --> N1[N1–N4 Node on V8]
-    B6 --> B7[B7 SDK]
+    U[U1–U10 ✅ Linux compatibility] --> B7a[B7a SDK core]
+    P[P1–P4, P6, P7 ✅ speed and snapshots] --> B7a
+    B6[B6 ✅ images] --> B7a
+    B7a --> E1[E1 code judge]
+    B7a --> B7b[B7b terminals] --> E2[E2 Git course]
+    B7a --> B7c[B7c ports and previews] --> E3[E3 site generator]
+    E3 --> N1[N1–N4 Node on V8] --> E3v[E3 with Vite]
+    B7a --> B7d[B7d accounts] --> B10[B10 proxy tokens]
+    U8[U8 part 2 deploy] --> B7d
 ```
 
 Each milestone has a demonstration.
 
-1. **Milestone 1 — Python and a shell in the browser.** B5, P1, partial U9.
-   Open the page and use interactive `sh` and `python3` with files.
+1. ✅ **Milestone 1 — Python and a shell in the browser.** B5, P1, U9.
 2. ✅ **Milestone 2 — Languages with threads.** U2, U3, U4, U5. Ruby and Go
    produce identical output to qemu (a Go program with goroutines takes
-   11 s with the JIT and 164 s in the interpreter). Run Ruby and Go at
-   reduced speeds and use Python with `threading` and `asyncio`.
-3. **Milestone 3 — Speed.** P2, P3, P4. Start Python in under 1 s without a
-   snapshot and show a benchmark table with times 2–5× qemu's.
-4. **Milestone 4 — Networking.** U7, U8. Run `pip install requests` and
-   `go get`, then open `php -S` in a tab.
-5. **Milestone 5 — Product.** P6, B6, B7, N1–N4, U6, U10. Show an embeddable
-   playground with Python, Node, Go, Ruby, PHP and C that opens in
-   milliseconds from frozen images.
+   11 s with the JIT and 164 s in the interpreter).
+3. **Milestone 3 — SDK.** B7a. A page boots a machine, writes files, runs
+   commands with their output and status, and saves it, in a few lines of
+   JavaScript.
+4. **Milestone 4 — Three products.** E1 (with B7a), E2 (B7b) and E3 (B7c),
+   in that order: the judge needs only the core, the course adds
+   terminals, the site generator adds previews.
+5. **Milestone 5 — Node and accounts.** N1–N4 (E3 moves to Vite and
+   React), B7d, B10, and U8 part 2 deployed: the SDK ships to customers.
+6. **Milestone 6 — Speed.** Python starting in under 1 s without a
+   snapshot and times 2–5× qemu's in the browser (today about 7× at the
+   median); P5 for the CLI; B8 and B9.
+7. **System mode** (`opencpu-system`) after that, reusing the SDK, Node
+   and the network.
 
 JIT work can start in parallel at any point after P1. It is independent of
 the U workstream, whose tests run more slowly without it.
