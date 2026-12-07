@@ -80,7 +80,7 @@ roadmap.
 
 ## Milestones of beta 1.0
 
-### F1 — Runtime for the SDK 🟡
+### F1 — Runtime for the SDK ✅
 
 Repository: OpenCPU (`opencpu-user`, `opencpu-wasm`). Exit criteria:
 [beta roadmap F1](beta-roadmap.md#f1--runtime-for-the-sdk-opencpu--l).
@@ -255,11 +255,11 @@ watches and the reports, and snapshots it; the `wasm32` build stays clean.
   - [x] The Node script of the story: `crates/opencpu-wasm/tests/run-node.sh` builds for `wasm32` and runs it (7 checks pass)
   - [ ] Run it in CI (the repository has no CI yet)
 
-#### F1-E9 · Release — S · ⬜
+#### F1-E9 · Release — S · ✅
 
 - **F1-E9-S1-T1 · Release `opencpu-user` 0.9 and `opencpu-wasm` 0.6.**
-  - [ ] Changelogs, versions, the root changelog's crate table, tag
-  - [ ] This document and the beta roadmap marked with measured results
+  - [x] Changelogs, versions, the root changelog's crate table, tag (`v0.9.0`, 2026-12-07)
+  - [x] This document and the beta roadmap marked with measured results
 
 ### F2 — Image pipeline and first images ✅
 

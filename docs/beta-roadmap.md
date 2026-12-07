@@ -43,7 +43,7 @@ languages, and billing (quotas are enforced; charging comes later).
 | User mode | U1–U7 and U9–U10 done (dynamic linking, memory, threads, event I/O, signals, job control and pseudo-terminals, local sockets, permissions, `/proc`, `inotify`, record locks, resources); U8 part 1 (CLI network) and part 2 locally (Wisp). |
 | Images and snapshots | On-demand images (B6) and whole-system snapshots (P6). Python from a snapshot answers in 257 ms in the browser; without one, it starts in 3.8 s. |
 | Browser | The playground (`examples/hello`): BusyBox shell and Python from the registry in a worker, OPFS persistence, guest servers in a tab through a Service Worker. |
-| Runtime for the SDK (F1) | Machines, host channels and terminals, exit reports, the host file API and watches, process and activity reports, machine snapshots and `GuestMachine` done (F1-E1–E8); the release (F1-E9) waits. |
+| Runtime for the SDK (F1) | Machines, host channels and terminals, exit reports, the host file API and watches, process and activity reports, machine snapshots and `GuestMachine` done (F1-E1–E8); released as `opencpu-user` 0.9.0 and `opencpu-wasm` 0.6.0 (`v0.9.0`). |
 | SDK | Designed and documented (`opencpu-sdk`), not implemented. |
 | Registry and images (F2) | `registry.atlantic.sh` live with `/opencpu` and `/health`; `alpine`, `python`, `judge` and `git` built from recipes (`images/`) and published with their sources; the playground loads its shell and Python from it. |
 | Gateway | `proxy/` (Wisp, Cloudflare Worker and Bun server) works locally; not deployed; no token checks. |
@@ -90,8 +90,10 @@ flowchart TD
 
 ### F1 — Runtime for the SDK (OpenCPU) — **L**
 
-**Status (2026-12-07):** 🟡 everything but the release (F1-E1–E8 done;
-see the [work breakdown](roadmap.md#f1--runtime-for-the-sdk-)).
+**Status (2026-12-07):** ✅ released as `opencpu-user` 0.9.0 and
+`opencpu-wasm` 0.6.0 (`v0.9.0`); accepted by the machine tests (with
+their JIT variants), the BusyBox machine tests and `GuestMachine` driven
+from Node (see the [work breakdown](roadmap.md#f1--runtime-for-the-sdk-)).
 
 What the SDK needs from user mode: requirements R1–R16 of the SDK's
 *runtime requirements*.
@@ -134,6 +136,11 @@ snapshot and restore between commands; the `*_jit` variants pass; a
 `opencpu-user` 0.9 and `opencpu-wasm` 0.6.
 
 ### F2 — Image pipeline and first images (OpenCPU + registry) — **M**
+
+**Status (2026-12-07):** ✅ `alpine`, `python`, `judge` and `git` built
+from recipes and published at `registry.atlantic.sh/opencpu` with their
+sources; the playground loads its shell and Python from there (see the
+[work breakdown](roadmap.md#f2--image-pipeline-and-first-images-)).
 
 - An image recipe format and a build script in OpenCPU
   (`images/<name>/recipe.toml`: Alpine packages, extra files, the warm

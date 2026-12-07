@@ -9,6 +9,8 @@ against the same program's output under qemu-riscv64.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-07
+
 ### Added
 
 - Machines (beta roadmap F1): `Process::boot` starts a system without a
@@ -358,7 +360,8 @@ guest process.
 
 - The crate name, reserved on crates.io (no functionality).
 
-[Unreleased]: https://github.com/atlanticsh/OpenCPU/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/atlanticsh/OpenCPU/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/atlanticsh/OpenCPU/tree/v0.9.0/crates/opencpu-user
 [0.8.0]: https://github.com/atlanticsh/OpenCPU/tree/v0.8.0/crates/opencpu-user
 [0.7.1]: https://github.com/atlanticsh/OpenCPU/tree/v0.7.0/crates/opencpu-user
 [0.7.0]: https://github.com/atlanticsh/OpenCPU/tree/06795b2/crates/opencpu-user
