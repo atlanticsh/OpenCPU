@@ -20,8 +20,9 @@ The guest ISA today is RV64GC. AArch64 and x86 decoders/lifters are
 placeholders. Node.js is not emulated: it will run on the browser's V8 with a
 JS layer over the user-mode file system and process table.
 
-Read the [roadmap to beta 1.0](docs/beta-roadmap.md) for the order of the
-work, the [user-mode roadmap](docs/roadmap.md) for status and planned work
+Read the [roadmap to beta 1.0](docs/beta-roadmap.md) for the milestones,
+the [roadmap's work breakdown](docs/roadmap.md) for their epics, stories and
+tasks, the current state and the completed work
 (U, P, B, N, I) and the [project vision](docs/vision.md) for product direction.
 
 ## Layout
@@ -41,7 +42,7 @@ work, the [user-mode roadmap](docs/roadmap.md) for status and planned work
 | `examples/hello` | Browser demo: Vite + React + xterm.js, guest in a Web Worker (Bun) |
 | `proxy/` | Wisp proxy for the browser's network: Cloudflare Worker and a Bun dev server (AGPL-3.0) |
 | `bench/` | Benchmarks against native and `qemu-riscv64` |
-| `docs/` | Vision, CPU requirements of the IR, user-mode roadmap, roadmap to beta 1.0 |
+| `docs/` | Vision, CPU requirements of the IR, roadmap to beta 1.0 (milestones), roadmap (epics, stories, tasks) |
 | `linkedin/` | Local marketing drafts, gitignored: never commit or edit |
 
 ## Commands
@@ -107,8 +108,9 @@ Ask before downloading anything new, and say what, from where and how big.
   `SyscallResult::Block` and is retried; the host is only reached through the
   `Host` trait (this is what makes the browser possible).
 - Keep docs in step with code: the crate README's feature list,
-  `tests/programs/README.md`, and the state tables in `docs/roadmap.md`
-  (mark finished items ✅ with measured numbers, not estimates).
+  `tests/programs/README.md`, and `docs/roadmap.md` (mark accepted
+  stories ✅ with measured numbers, not estimates, and keep its
+  current-state table true).
 - Benchmarks: compare old and new builds alternately on the same machine;
   the development machine is often busy, so single absolute timings mislead.
 

@@ -65,7 +65,8 @@ BusyBox shell from a tar image or runs RISC-V C programs
 
 - [Project vision](docs/vision.md)
 - [CPU requirements for the IR](docs/cpu-requirements.md)
-- [User-mode roadmap](docs/roadmap.md)
+- [Roadmap to beta 1.0](docs/beta-roadmap.md) and its
+  [work breakdown](docs/roadmap.md)
 
 ## License
 

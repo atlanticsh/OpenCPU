@@ -5,12 +5,14 @@ working product built on OpenCPU's user mode, where Python and Node.js
 run in the browser, applications drive them through the Node SDK, and
 three example products show it end to end.
 
-This document orders the work and says when each part is done. The
-detailed designs live elsewhere and are linked: the
-[user-mode roadmap](roadmap.md) (workstreams U, P, B, N, E), the SDK's
-documentation (`opencpu-sdk/documentation/node/`, especially
-*runtime requirements* and *implementation plan*), and the registry's
-`AGENTS.md`.
+This document orders the work and says when each part is done: its
+phases are the **milestones**. The [work breakdown](roadmap.md) splits
+each milestone into epics, stories, tasks and subtasks, keeps the
+current-state table, the completed work with its measured results and
+the backlog after the beta. The detailed designs live elsewhere and are
+linked: the SDK's documentation (`opencpu-sdk/documentation/node/`,
+especially *runtime requirements* and *implementation plan*) and the
+registry's `AGENTS.md`.
 
 ## Beta 1.0
 
@@ -60,7 +62,7 @@ languages, and billing (quotas are enforced; charging comes later).
 
 Phases are ordered by dependency. Each lists its deliverables, the
 repository, what it needs, its size (**S** days, **M** one to two weeks,
-**L** several weeks, as in the user-mode roadmap) and what must pass
+**L** several weeks, as in the work breakdown) and what must pass
 before it is done. "Checked against qemu" means outputs recorded under
 qemu-riscv64, as every user-mode feature is.
 
@@ -163,7 +165,7 @@ The LeetCode-like platform on the SDK: problem list, editor, Python, C
 (`tcc`) and Ruby, verdicts and CPU times, a clean machine per submission
 from a snapshot.
 
-**Done when** E1's criteria in the user-mode roadmap pass in a
+**Done when** E1's criteria pass in a
 Playwright test: three problems per language; wrong, slow, crashing and
 fork-bomb solutions get the right verdicts without freezing the page; a
 repeat visit's first run starts in under a second.
@@ -331,7 +333,7 @@ against the managed gateway with test keys.
   image with network; a subset of CPython's test suite run in the CLI.
 
 **Done when** the targets are measured in the browser benchmark
-(`bench/browser.py`) and recorded in the user-mode roadmap, and the
+(`bench/browser.py`) and recorded in the work breakdown, and the
 package installs work in a Playwright test.
 *Needs*: F3 for the measurements through the SDK, F12 or the bridge for
 installs.
@@ -401,5 +403,6 @@ F14, F11, F15.
 ## Keeping this document current
 
 When a phase is done, mark it ✅ with its measured results and the
-release it shipped in, as the user-mode roadmap does. When scope
-changes, change *Beta 1.0* first, then the phases.
+release it shipped in; its stories in the [work breakdown](roadmap.md)
+are marked as they are accepted. When scope changes, change *Beta 1.0*
+first, then the phases, then their epics.

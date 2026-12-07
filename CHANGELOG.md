@@ -17,6 +17,10 @@ and from 0.7.0 on each one is tagged `vX.Y.Z` in git.
 
 ### Added
 
+- `docs/roadmap.md` rewritten as the work breakdown of the beta roadmap:
+  each milestone (F1–F15) split into epics, stories with acceptance
+  criteria, tasks and subtasks; the completed work kept with its
+  measured results; a backlog of what comes after the beta.
 - The roadmap to beta 1.0 (`docs/beta-roadmap.md`): fifteen phases from
   the current state to user mode, Python, Node.js on V8, the Node SDK
   and the three example products, with what each needs, its size, its

@@ -330,5 +330,7 @@ connections per WebSocket, no access to sites behind Cloudflare and no UDP.
 For CPU details that inform the IR design, see the
 [CPU requirements](cpu-requirements.md).
 
-For user mode from its current state through support for all target languages,
-see the [user-mode roadmap](roadmap.md).
+For the work from the current state to beta 1.0, see the
+[roadmap to beta 1.0](beta-roadmap.md) (milestones) and its
+[work breakdown](roadmap.md) (epics, stories and tasks, and the backlog
+after the beta).
