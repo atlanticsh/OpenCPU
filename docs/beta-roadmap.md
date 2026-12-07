@@ -21,7 +21,7 @@ documentation (`opencpu-sdk/documentation/node/`, especially
 | **User mode** | Linux programs from Alpine riscv64 run unmodified in the browser and the CLI, as today, plus everything the SDK needs: machines that live without a first program, processes started by the host with their own streams, terminals, limits, file access and watches from the host, snapshots. Every change checked against qemu-riscv64 as today. |
 | **Python** | Alpine CPython 3.14 in the browser: the REPL, scripts, the standard library (sqlite, asyncio, threading, subprocess), `pip install` of pure Python packages and `apk add` of native ones (`py3-numpy`). Ready to run in under 1 s on a repeat visit. |
 | **Node.js** | Node.js APIs on the browser's own V8 (not emulated), over the same files and processes as the guest: modules, `fs`, `process`, `child_process` (Node runs `python3`, the guest's `sh` runs `node`), `net`/`http` on the guest's network, `npm install`, and a Vite + React development server with hot reload in a preview. |
-| **Node SDK** | `@opencpu/sdk` as documented: `Computer`, `run`, `create`, `exec`, `spawn` (pipes and terminals), `fs` with `watch`, snapshots, previews, persistence, networking with a gateway, keys and sessions. Published on npm. |
+| **Node SDK** | `@opencpu/sdk` as documented: `Computer`, `run`, `create`, `exec`, `spawn` (pipes and terminals), `fs` with `watch`, event streams (the machine's status from starting through loading, running and idle to stopped, and everything it does, live, as server-sent events), snapshots, previews, persistence, networking with a gateway, keys and sessions. Published on npm. |
 | **Registry** | `registry.atlantic.sh/opencpu` serving the images the examples use (`alpine`, `python`, `node`, `git`, `judge`), with warm snapshots and the sources of their software. |
 | **Network** | Guests reach package registries from the browser: through Atlantic's managed gateway (with sessions from `id.atlantic.sh`) or a self-hosted one, and the free `fetch()` bridge for HTTP(S) with CORS. |
 | **Examples** | E1 code judge, E2 Git and Linux course, E3 site generator (on Vite), in `examples/`, each with its automated test, deployed as public demos. |
@@ -87,7 +87,7 @@ flowchart TD
 
 ### F1 — Runtime for the SDK (OpenCPU) — **L**
 
-What the SDK needs from user mode: requirements R1–R14 of the SDK's
+What the SDK needs from user mode: requirements R1–R16 of the SDK's
 *runtime requirements*.
 
 - **Machines and host processes** (R1, R14): `Process::boot` without a
@@ -108,6 +108,12 @@ What the SDK needs from user mode: requirements R1–R14 of the SDK's
 - **Host terminals** (R3): `Stdio::Terminal`, a pty whose master the host
   holds, with resize.
 - **Host watches** (R8) on the `inotify` machinery.
+- **Process lifecycle reports** (R15): every program's start (argv, cwd,
+  user, parent) and end, for the SDK's event streams.
+- **Activity and image loads** (R16): what the machine waits on (image
+  pieces and for which file, input, network, timers, children) and which
+  image files were fetched, for the status phases (`loading`, `running`,
+  `waiting`, `idle`).
 - **Snapshot rules** (R9): init and the channel table saved; machines
   with open host channels or ptys refused.
 - **`GuestMachine`** (R13): the `wasm-bindgen` class exposing all of the
@@ -163,14 +169,20 @@ fork-bomb solutions get the right verdicts without freezing the page; a
 repeat visit's first run starts in under a second.
 *Needs*: F3.
 
-### F5 — Terminals and watches in the SDK (opencpu-sdk) — **M**
+### F5 — Terminals, watches and event streams in the SDK (opencpu-sdk) — **M**
 
-SDK phases 4–5: `spawn({ tty })`, `resize`, `'data'`, `capture`; the
-xterm.js helper; `fs.watch` with coalescing.
+SDK phases 4, 5 and 5b: `spawn({ tty })`, `resize`, `'data'`, `capture`;
+the xterm.js helper; `fs.watch` with coalescing; event streams
+(`machine.status`, `machine.events`, `machine.stream`, `computer.stream`,
+replay with `since`, SSE and JSON lines, `@opencpu/sdk/events`) so that
+applications show their users what a machine is doing as it happens.
 
-**Done when** the SDK's terminal and watch tests pass (prompt, line
-editing, Ctrl-C, `vi`, `stty size` after resize; events for page writes
-and `git commit`).
+**Done when** the SDK's terminal, watch and event-stream tests pass
+(prompt, line editing, Ctrl-C, `vi`, `stty size` after resize; events for
+page writes and `git commit`; a cold `python3 main.py` going from
+`starting` through `loading` and `running` to `stopped`; a command's tree
+of processes with its output and exits in order, replayed after a
+reconnect and read back from SSE).
 *Needs*: F1 (R3, R8), F3.
 
 ### F6 — E2 Git and Linux course (OpenCPU `examples/git-course`) — **M**
@@ -199,12 +211,14 @@ answers a page inside the preview, and a missing server gives 502.
 
 ### F8 — E3 site generator, static (OpenCPU `examples/site-builder`) — **M**
 
-The chat with a mocked AI streaming files into the machine, a static
-server, the live preview reloading on changes, the file editor, a zip
-download.
+The chat with a mocked AI streaming files into the machine, a timeline
+rendering the machine's event stream (its status, files written, commands
+with live output and results, the preview when the server opens), a static server,
+the live preview reloading on changes, the file editor, a zip download.
 
-**Done when** three prompts produce three sites whose previews load,
-editing a file updates the preview, and the zip holds the site.
+**Done when** three prompts produce three sites whose previews load, the
+timeline shows each file and command as it happens, editing a file
+updates the preview, and the zip holds the site.
 *Needs*: F5 (watch), F7.
 
 ### F9 — Node.js runtime on V8 (opencpu-sdk, with OpenCPU support) — **L**
