@@ -20,7 +20,8 @@ The guest ISA today is RV64GC. AArch64 and x86 decoders/lifters are
 placeholders. Node.js is not emulated: it will run on the browser's V8 with a
 JS layer over the user-mode file system and process table.
 
-Read the [user-mode roadmap](docs/roadmap.md) for status and planned work
+Read the [roadmap to beta 1.0](docs/beta-roadmap.md) for the order of the
+work, the [user-mode roadmap](docs/roadmap.md) for status and planned work
 (U, P, B, N, I) and the [project vision](docs/vision.md) for product direction.
 
 ## Layout
@@ -40,7 +41,7 @@ Read the [user-mode roadmap](docs/roadmap.md) for status and planned work
 | `examples/hello` | Browser demo: Vite + React + xterm.js, guest in a Web Worker (Bun) |
 | `proxy/` | Wisp proxy for the browser's network: Cloudflare Worker and a Bun dev server (AGPL-3.0) |
 | `bench/` | Benchmarks against native and `qemu-riscv64` |
-| `docs/` | Vision, CPU requirements of the IR, user-mode roadmap |
+| `docs/` | Vision, CPU requirements of the IR, user-mode roadmap, roadmap to beta 1.0 |
 | `linkedin/` | Local marketing drafts, gitignored: never commit or edit |
 
 ## Commands

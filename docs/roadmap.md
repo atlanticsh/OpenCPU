@@ -6,6 +6,10 @@ package managers, tests and development servers. It details the user-mode
 work in phases 1, 2a and 3 of the [project roadmap](vision.md#roadmap). The
 full model (system mode) has its own roadmap.
 
+The [roadmap to beta 1.0](beta-roadmap.md) orders this work, the Node SDK,
+Node.js and the example products into phases with exit criteria; this
+document keeps the detail of each workstream.
+
 Keep the **architecture general and deliver working features end to end**.
 Each step ends with a real program working and a test that compares its
 output with real Linux under qemu-riscv64, as we do today.
@@ -147,7 +151,8 @@ compare results with qemu.
 Product first (reordered on 2026-12-06): the SDK and three examples built
 on it come before Node, more speed and system mode, so that the product
 can be shown and tried early. What the examples miss decides what comes
-next.
+next. The [roadmap to beta 1.0](beta-roadmap.md) turns this order into
+phases (F1–F15).
 
 ```mermaid
 flowchart LR

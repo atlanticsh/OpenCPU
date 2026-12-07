@@ -1,0 +1,391 @@
+# Roadmap to beta 1.0
+
+The execution plan from the current state (2026-12-07) to **beta 1.0**: a
+working product built on OpenCPU's user mode, where Python and Node.js
+run in the browser, applications drive them through the Node SDK, and
+three example products show it end to end.
+
+This document orders the work and says when each part is done. The
+detailed designs live elsewhere and are linked: the
+[user-mode roadmap](roadmap.md) (workstreams U, P, B, N, E), the SDK's
+documentation (`opencpu-sdk/documentation/node/`, especially
+*runtime requirements* and *implementation plan*), and the registry's
+`AGENTS.md`.
+
+## Beta 1.0
+
+### In scope
+
+| Area | Beta 1.0 means |
+|---|---|
+| **User mode** | Linux programs from Alpine riscv64 run unmodified in the browser and the CLI, as today, plus everything the SDK needs: machines that live without a first program, processes started by the host with their own streams, terminals, limits, file access and watches from the host, snapshots. Every change checked against qemu-riscv64 as today. |
+| **Python** | Alpine CPython 3.14 in the browser: the REPL, scripts, the standard library (sqlite, asyncio, threading, subprocess), `pip install` of pure Python packages and `apk add` of native ones (`py3-numpy`). Ready to run in under 1 s on a repeat visit. |
+| **Node.js** | Node.js APIs on the browser's own V8 (not emulated), over the same files and processes as the guest: modules, `fs`, `process`, `child_process` (Node runs `python3`, the guest's `sh` runs `node`), `net`/`http` on the guest's network, `npm install`, and a Vite + React development server with hot reload in a preview. |
+| **Node SDK** | `@opencpu/sdk` as documented: `Computer`, `run`, `create`, `exec`, `spawn` (pipes and terminals), `fs` with `watch`, snapshots, previews, persistence, networking with a gateway, keys and sessions. Published on npm. |
+| **Registry** | `registry.atlantic.sh/opencpu` serving the images the examples use (`alpine`, `python`, `node`, `git`, `judge`), with warm snapshots and the sources of their software. |
+| **Network** | Guests reach package registries from the browser: through Atlantic's managed gateway (with sessions from `id.atlantic.sh`) or a self-hosted one, and the free `fetch()` bridge for HTTP(S) with CORS. |
+| **Examples** | E1 code judge, E2 Git and Linux course, E3 site generator (on Vite), in `examples/`, each with its automated test, deployed as public demos. |
+
+### Out of scope for beta 1.0
+
+System mode (`opencpu-system`), guest architectures other than RISC-V,
+images other than Alpine, Java, Rust, PHP and .NET toolchains, parallel
+guest threads, the native Cranelift CLI (P5), Next.js, SDKs for other
+languages, and billing (quotas are enforced; charging comes later).
+
+## Where we are (2026-12-07)
+
+| Area | State |
+|---|---|
+| CPU and JIT | RV64GC complete, checked against riscv-tests, `llvm-mc` and a reference model; Wasm JIT shared across processes. In the browser the JIT takes 2.6–21× qemu's native time (median about 7×). |
+| User mode | U1–U7 and U9–U10 done (dynamic linking, memory, threads, event I/O, signals, job control and pseudo-terminals, local sockets, permissions, `/proc`, `inotify`, record locks, resources); U8 part 1 (CLI network) and part 2 locally (Wisp). |
+| Images and snapshots | On-demand images (B6) and whole-system snapshots (P6). Python from a snapshot answers in 257 ms in the browser; without one, it starts in 3.8 s. |
+| Browser | The playground (`examples/hello`): BusyBox shell and Python in a worker, OPFS persistence, guest servers in a tab through a Service Worker. |
+| SDK | Designed and documented (`opencpu-sdk`), not implemented. |
+| Registry | `registry.atlantic.sh` live with `/opencpu` and `/health`; the bucket is empty. |
+| Gateway | `proxy/` (Wisp, Cloudflare Worker and Bun server) works locally; not deployed; no token checks. |
+| Accounts | `id.atlantic.sh` decided; nothing built. |
+| Node.js | Not started (N1–N4). |
+
+## Repositories
+
+| Repository | Holds | License |
+|---|---|---|
+| `atlanticsh/OpenCPU` | the CPU core, user mode, Wasm bindings, CLI, image tools, the Wisp proxy, the example products, this roadmap | Apache-2.0 core; AGPL-3.0 or commercial platform crates; AGPL-3.0 proxy |
+| `atlanticsh/opencpu-sdk` | `@opencpu/sdk` and its documentation; later, the Node.js runtime layer it ships | proprietary, free to download |
+| `atlanticsh/registry` | the Atlantic Registry Worker | Atlantic's |
+| `id.atlantic.sh` (repository to create) | Atlantic accounts: sign-in, keys, sessions, the signing key the gateway trusts | Atlantic's |
+
+## Phases
+
+Phases are ordered by dependency. Each lists its deliverables, the
+repository, what it needs, its size (**S** days, **M** one to two weeks,
+**L** several weeks, as in the user-mode roadmap) and what must pass
+before it is done. "Checked against qemu" means outputs recorded under
+qemu-riscv64, as every user-mode feature is.
+
+```mermaid
+flowchart TD
+    F1[F1 Runtime for the SDK] --> F3[F3 SDK core]
+    F2[F2 Image pipeline] --> F3
+    F3 --> F4[F4 E1 code judge]
+    F1 --> F5[F5 Terminals and watches]
+    F3 --> F5 --> F6[F6 E2 Git course]
+    F3 --> F7[F7 Previews] --> F8[F8 E3 static]
+    F1 --> F9[F9 Node.js runtime]
+    F7 --> F9
+    F9 --> F10[F10 npm and Vite] --> F11[F11 E3 on Vite]
+    F12[F12 Accounts and gateway] --> F13[F13 Network in the SDK]
+    F10 --> F13
+    F3 --> F14[F14 Python readiness]
+    F11 --> F15[F15 Beta hardening and release]
+    F4 --> F15
+    F6 --> F15
+    F13 --> F15
+    F14 --> F15
+```
+
+### F1 — Runtime for the SDK (OpenCPU) — **L**
+
+What the SDK needs from user mode: requirements R1–R14 of the SDK's
+*runtime requirements*.
+
+- **Machines and host processes** (R1, R14): `Process::boot` without a
+  first program (an init that adopts and reaps orphans, never exits);
+  `Process::spawn(SpawnSpec)` for top-level processes; `/workspace` and
+  the default user's home.
+- **Host channels** (R2): per-process stdin/stdout/stderr pipes whose far
+  ends the host holds (`channel_write`, `channel_read`, `channel_close`,
+  `channels_ready`).
+- **Credentials, limits, cwd, environment at spawn** (R4), with
+  `RLIMIT_CPU`'s hard limit one second after the soft one.
+- **Exit reports** (R5): status, CPU time, peak memory, and which limit
+  ended the process (an `RLIMIT_AS` refusal recorded for out-of-memory
+  deaths); **signals from the host** (R6).
+- **Host file operations** (R7): read, write, mkdir, readdir, stat,
+  remove, rename, chmod, acting as a user, with errnos and `inotify`
+  events, reading image files through the host.
+- **Host terminals** (R3): `Stdio::Terminal`, a pty whose master the host
+  holds, with resize.
+- **Host watches** (R8) on the `inotify` machinery.
+- **Snapshot rules** (R9): init and the channel table saved; machines
+  with open host channels or ptys refused.
+- **`GuestMachine`** (R13): the `wasm-bindgen` class exposing all of the
+  above, next to `GuestProcess`.
+
+**Done when** Rust tests boot a machine, spawn programs from the test
+suite with pipes and terminals, read their output and exit reports, kill
+them, use the host file API as `user` and `root` (permission errors
+included), receive watch events from host and guest changes, and
+snapshot and restore between commands; the `*_jit` variants pass; a
+`wasm-bindgen` test drives `GuestMachine` in Node. Release
+`opencpu-user` 0.9 and `opencpu-wasm` 0.6.
+
+### F2 — Image pipeline and first images (OpenCPU + registry) — **M**
+
+- An image recipe format and a build script in OpenCPU
+  (`images/<name>/recipe.toml`: Alpine packages, extra files, the warm
+  snapshot's command), producing `image.img`, `warm.snap`,
+  `manifest.json` and `sources.json` (every package with its license and
+  source archive).
+- A publish script (in the registry repository) that uploads a version's
+  files and its sources, then updates `v1/index.json` last.
+- Images: `alpine` (BusyBox, apk), `python` (3.14), `judge` (Python, tcc,
+  Ruby), `git` (git, bash, less, vi, sqlite3). `node` comes with F9.
+
+**Done when** the four images are on `registry.atlantic.sh/opencpu` with
+their sources, a fresh browser boots each from the registry, and the
+playground loads its images from the registry instead of `public/`.
+*Needs*: permission to download the packages and their sources.
+
+### F3 — SDK core (opencpu-sdk) — **L**
+
+SDK implementation plan phases 0–2: the package skeleton and types,
+`Computer`, `run`, `create`, `exec`, `spawn` with pipes, limits and
+results, the browser and Node adapters, the worker and its protocol, the
+registry client (names, manifests, warm snapshots, cache, integrity),
+`machine.fs`, `files`, persistence.
+
+**Done when** the SDK's phase 1 and 2 tests pass in Chromium, Firefox,
+WebKit and Node; `print(2+2)` through `computer.run` on a warm cache
+answers in under 1 s (measured and recorded).
+*Needs*: F1, F2.
+
+### F4 — E1 code judge (OpenCPU `examples/judge`) — **M**
+
+The LeetCode-like platform on the SDK: problem list, editor, Python, C
+(`tcc`) and Ruby, verdicts and CPU times, a clean machine per submission
+from a snapshot.
+
+**Done when** E1's criteria in the user-mode roadmap pass in a
+Playwright test: three problems per language; wrong, slow, crashing and
+fork-bomb solutions get the right verdicts without freezing the page; a
+repeat visit's first run starts in under a second.
+*Needs*: F3.
+
+### F5 — Terminals and watches in the SDK (opencpu-sdk) — **M**
+
+SDK phases 4–5: `spawn({ tty })`, `resize`, `'data'`, `capture`; the
+xterm.js helper; `fs.watch` with coalescing.
+
+**Done when** the SDK's terminal and watch tests pass (prompt, line
+editing, Ctrl-C, `vi`, `stty size` after resize; events for page writes
+and `git commit`).
+*Needs*: F1 (R3, R8), F3.
+
+### F6 — E2 Git and Linux course (OpenCPU `examples/git-course`) — **M**
+
+Lessons as data (text plus check commands), a real terminal, automatic
+checks on file changes, progress kept across reloads, a lesson reset.
+
+**Done when** the course's lessons are completed in a Playwright test,
+each check passing only after its step, with `vi`, `less` and Ctrl-C
+working and progress surviving a reload.
+*Needs*: F2 (`git` image), F5.
+
+### F7 — Previews (OpenCPU + opencpu-sdk) — **M**
+
+- OpenCPU: streaming responses from guest servers (head first, then the
+  body as it arrives) and raw TCP into the guest for WebSockets (U8
+  part 2, browser side).
+- SDK phase 6: the Service Worker with machine ids and streamed
+  responses, WebSockets inside previews (the injected client), `serverUrl`,
+  `'server'` events, and the TCP forwarder on Node.
+
+**Done when** an `http.server` site loads in an iframe with its assets, a
+server-sent-events endpoint streams, a WebSocket echo server in the guest
+answers a page inside the preview, and a missing server gives 502.
+*Needs*: F3.
+
+### F8 — E3 site generator, static (OpenCPU `examples/site-builder`) — **M**
+
+The chat with a mocked AI streaming files into the machine, a static
+server, the live preview reloading on changes, the file editor, a zip
+download.
+
+**Done when** three prompts produce three sites whose previews load,
+editing a file updates the preview, and the zip holds the site.
+*Needs*: F5 (watch), F7.
+
+### F9 — Node.js runtime on V8 (opencpu-sdk, with OpenCPU support) — **L**
+
+Node runs on the browser's own engine, in the machine's worker, over the
+machine's files, processes and network (decision 1 of the user-mode
+roadmap). Built on an existing implementation of Node's APIs for the
+platform-independent modules (`path`, `events`, `util`, `buffer`,
+`stream`, `url`, `querystring`, `string_decoder`, `assert`), with our own:
+
+- **N1 — modules and `fs`**: CommonJS and ESM loaders resolving from the
+  guest's files (`node_modules`, `package.json` `exports`); `fs` and
+  `fs/promises` (synchronous calls answered directly by `GuestMachine`,
+  which shares the worker); `process` (argv, env, cwd, exit, stdio on the
+  process's channels, signals); `os`; timers on the worker's event loop
+  interleaved with the guest's slices.
+- **N2 — processes**: a `node` program in the guest is a *host program*:
+  an `execve` of it hands the process to the host, which runs a Node
+  instance with the process's descriptors as its stdio (OpenCPU: an
+  `execve` hook in the `Host` trait, checked by tests). `child_process`
+  (`spawn`, `exec`, `execFile`, `fork`, sync variants) starts guest
+  processes through `Process::spawn`, so Node runs `python3` and the
+  guest's `sh` runs `node`.
+- **N3 — network**: `net`, `dgram`, `dns`, `http`, `https`, `tls` over the
+  guest's network stack (loopback inside the machine, the gateway
+  outside), so a Node server is reachable by guest programs and by
+  previews; `crypto` on WebCrypto plus Wasm for what it lacks (hashes,
+  ciphers Node needs that WebCrypto does not have); `zlib` and
+  `worker_threads`.
+- **The `node` image**: Alpine with the guest-side `node` and `npm`
+  entries pointing at the host program, and Node's own JavaScript
+  standard library where it is platform independent.
+
+**Done when** a test suite of Node programs (fs, streams, child
+processes, an `http` server reached by `curl` in the guest and by a
+preview, `crypto` hashes, timers) produces the same output as Node on
+Linux; `node -e`, a REPL in a terminal, and `node script.js` work from
+the SDK and from the guest's shell.
+*Needs*: F1, F7.
+
+### F10 — npm and Vite (opencpu-sdk + images) — **L**
+
+- `npm install` running on the Node layer: the registry through the
+  gateway or the `fetch()` bridge, tarballs, `node_modules` in the guest,
+  lifecycle scripts through `sh`.
+- Native-module substitutes: `esbuild-wasm` for `esbuild`, Rollup's Wasm
+  build for its native binaries, chosen by resolution rules in the Node
+  layer.
+- `npx`, and Vite's development server with React and hot reload over
+  the preview's WebSocket.
+
+**Done when** `npm create vite@latest`, `npm install` and `npm run dev`
+of a React template work in the browser, the preview loads, and an edit
+updates it through hot reload; `npm run build` produces the site.
+*Needs*: F9, and network (F12 or the `fetch()` bridge).
+
+### F11 — E3 on Vite (OpenCPU `examples/site-builder`) — **S**
+
+The site generator's machine uses the `node` image: generated projects
+are Vite + React, the preview has hot reload, and the download is the
+project.
+
+**Done when** E3's criteria pass with Vite instead of the static server.
+*Needs*: F8, F10.
+
+### F12 — Accounts and the gateway (id.atlantic.sh + OpenCPU `proxy/`) — **L**
+
+- `id.atlantic.sh` (its own repository): sign-in, an account per user or
+  team, secret and publishable keys (live and test), origins for
+  publishable keys, `POST /v1/sessions` and `/v1/sessions/public`
+  issuing Ed25519-signed tokens, quotas per account, a minimal dashboard.
+- The gateway: OpenCPU's `proxy/` verifies tokens from the WebSocket
+  subprotocol with `id.atlantic.sh`'s public key, applies `origins`,
+  `network.allow` and quotas, refuses private addresses, and meters
+  bytes and time per account. Deployed as Atlantic's managed gateway
+  (the host decided then; a Cloudflare Worker for an entry tier, with its
+  limits).
+- The `fetch()` bridge (B9) for free HTTP(S) to servers with CORS: in
+  OpenCPU, DNS answers recorded per hostname, TLS ended in Wasm with a
+  per-session CA installed in the images, requests reissued with
+  `fetch()`.
+
+**Done when** a session made with a secret key lets a page's machine
+`pip download` a pinned package through the managed gateway, a host
+outside `allow` is refused inside the guest, an expired token cannot open
+new streams, quotas stop a session, and `pip install` of a package from
+PyPI works through the `fetch()` bridge without any gateway.
+*Needs*: the decisions on hosting (see Risks).
+
+### F13 — Network and accounts in the SDK (opencpu-sdk) — **M**
+
+SDK phase 8: `network` options, `apiKey` and `token`, token renewal, the
+secret-key guard, `createSession` in `@opencpu/sdk/server`, the host
+gateway on servers, the `fetch()` bridge as a gateway.
+
+**Done when** the SDK's network tests pass against a local proxy and
+against the managed gateway with test keys.
+*Needs*: F3, F12.
+
+### F14 — Python readiness (OpenCPU) — **M**
+
+- Python ready to run in under 1 s on a repeat visit, without a guest
+  program having to be kept warm: profile the restore path (snapshot
+  decompression, pages of mapped libraries read on demand instead of
+  whole files, B6's remaining work) and the first slices after it.
+- The cold start (no snapshot) measured again after F1–F3 and improved
+  where the profile points (first-tier compilation, P-workstream items),
+  with a target of under 2 s in the browser.
+- `pip install requests` and `apk add py3-numpy` working in the `python`
+  image with network; a subset of CPython's test suite run in the CLI.
+
+**Done when** the targets are measured in the browser benchmark
+(`bench/browser.py`) and recorded in the user-mode roadmap, and the
+package installs work in a Playwright test.
+*Needs*: F3 for the measurements through the SDK, F12 or the bridge for
+installs.
+
+### F15 — Beta hardening and release — **M**
+
+- **Security review** of the guest–host boundary: every system call that
+  reads guest memory, the worker protocol, the Service Worker, the
+  gateway's address checks; fuzzing the system call layer with random
+  arguments in the CLI.
+- **Compatibility runs**: the BusyBox, Python, Ruby and Go suites, the
+  Node test suite, and E1–E3's tests in Chromium, Firefox and WebKit, on
+  every release candidate.
+- **Documentation**: the SDK's documentation published, the user-mode
+  roadmap and READMEs updated with measured numbers, a getting-started
+  page for each example.
+- **Releases**: OpenCPU crates released (versions per the changelog
+  rules), `@opencpu/sdk` 1.0.0-beta.1 on npm, images versioned on the
+  registry, the examples deployed as public demos, the release tagged.
+
+**Done when** every exit criterion below holds.
+
+## Critical path and parallel work
+
+The longest chain is **F1 → F3 → F9 → F10 → F11 → F15**: the runtime
+work, the SDK core, Node, npm and Vite, then the site generator on Vite.
+Everything else can run beside it:
+
+- F2 (images) alongside F1;
+- F4 (E1) as soon as F3 is done, while F9 starts;
+- F5–F6 (terminals, E2) and F7–F8 (previews, E3 static) alongside F9;
+- F12 (accounts and gateway) in its own repository from the start, since
+  it depends on nothing here;
+- F14 (Python readiness) after F3.
+
+With one developer and agents, the order in which to start is: F1 and F2,
+then F3, then F4 and F12, then F5–F8 and F9 in parallel, then F10, F13,
+F14, F11, F15.
+
+## Exit criteria for beta 1.0
+
+- [ ] F1–F15 done, each with its tests passing in CI.
+- [ ] E1, E2 and E3 deployed as public demos, built only on the published
+      SDK, each with a Playwright test passing in three browsers.
+- [ ] Python answers its first command in under 1 s on a repeat visit,
+      and starts cold in under 2 s, measured in the browser benchmark.
+- [ ] `npm install` and `npm run dev` of a Vite + React project work in the
+      browser, with hot reload in a preview.
+- [ ] `pip install requests` works through the `fetch()` bridge and the
+      managed gateway.
+- [ ] No known way for a guest to reach the page, the device, private
+      networks or another machine; the security review's findings fixed.
+- [ ] `@opencpu/sdk` 1.0.0-beta.1 on npm with its documentation; OpenCPU's
+      crates and the registry's images released and versioned.
+
+## Risks
+
+| Risk | Effect | Answer |
+|---|---|---|
+| Node's API surface is large (fs edge cases, streams, `crypto`) | F9–F10 grow past their size | Reuse an existing implementation of the platform-independent modules; test against Node's own behavior; cover what npm and Vite need first |
+| Native npm packages (esbuild, Rollup, SWC) | `npm run dev` fails | Wasm builds of each, chosen by resolution; list the unsupported ones |
+| Gateway hosting cost and Cloudflare Workers' limits (6 sockets per invocation, no Cloudflare IPs, no UDP) | the managed network is weak or expensive | the `fetch()` bridge covers registries for free; a dedicated gateway host for paid tiers, decided before F12 |
+| Python's cold start stays above 2 s | the first visit feels slow | warm snapshots on the registry make repeat visits fast; first-tier compilation and the P workstream for the cold path |
+| GPL obligations for published images | legal exposure | `sources.json` and mirrored sources published with every image, checked by the publish script |
+| One developer across four repositories | phases stall | the parallel plan above, with agents on independent phases; each phase ends with tests so work can be handed over |
+
+## Keeping this document current
+
+When a phase is done, mark it ✅ with its measured results and the
+release it shipped in, as the user-mode roadmap does. When scope
+changes, change *Beta 1.0* first, then the phases.

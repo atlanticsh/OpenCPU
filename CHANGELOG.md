@@ -17,6 +17,11 @@ and from 0.7.0 on each one is tagged `vX.Y.Z` in git.
 
 ### Added
 
+- The roadmap to beta 1.0 (`docs/beta-roadmap.md`): fifteen phases from
+  the current state to user mode, Python, Node.js on V8, the Node SDK
+  and the three example products, with what each needs, its size, its
+  exit tests, the critical path and the beta's exit criteria.
+
 - A benchmark of the supported languages (C, BusyBox, Python, Ruby, Go)
   with qemu-riscv64 running natively and OpenCPU running inside the
   browser (`bench/browser.py`, headless Chromium through the
