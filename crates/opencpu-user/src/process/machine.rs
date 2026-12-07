@@ -96,6 +96,25 @@ pub struct SpawnSpec {
     pub stdio: Stdio,
 }
 
+/// A start by forking a waiting process ([`Process::spawn_fork`]).
+#[derive(Clone, Debug, Default)]
+pub struct ForkSpec {
+    /// What the start is reported as ([`ProcEvent::Exec`] and
+    /// `/proc/PID/cmdline`); the child itself learns what to do from
+    /// `request`.
+    pub argv: Vec<Vec<u8>>,
+    /// The bytes the child reads on `request_fd` (at most 64 KiB), before
+    /// end of file.
+    pub request: Vec<u8>,
+    /// The descriptor the waiting process reads (3 or above).
+    pub request_fd: i32,
+    /// Must be the waiting process's user and group.
+    pub uid: u32,
+    pub gid: u32,
+    /// Resource limits `(resource, soft, hard)` of the child.
+    pub limits: Vec<(u32, u64, u64)>,
+}
+
 /// Where a started program's standard streams go.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Stdio {
@@ -504,6 +523,164 @@ impl Process {
             stdin: channels[0],
             stdout: channels[1],
             stderr: channels[2],
+        })
+    }
+
+    /// Starts a program by forking process `from`, which waits in a
+    /// system call (a read): a *zygote* that started and loaded what it
+    /// needs once, so its children answer at once instead of starting
+    /// from nothing.
+    ///
+    /// The child is `from`'s copy (memory, descriptors, its waiting
+    /// call), but a child of init in a new session and process group,
+    /// as [`spawn`](Self::spawn) makes them: its standard streams go to
+    /// new host channels, its descriptor `spec.request_fd` reads
+    /// `spec.request` then end of file (so its waiting read returns the
+    /// request), and it gets `spec.limits`. `from` goes on waiting.
+    ///
+    /// `ESRCH` if `from` does not exist, `EINVAL` if it is not waiting in
+    /// a system call, has more than one thread, or the request does not
+    /// fit a pipe (64 KiB), `EPERM` unless it runs as `spec.uid` and
+    /// `spec.gid`.
+    pub fn spawn_fork(
+        &mut self,
+        host: &mut dyn Host,
+        from: Pid,
+        spec: &ForkSpec,
+    ) -> Result<Spawned, i64> {
+        if self.machine.is_none() {
+            return Err(EINVAL);
+        }
+        if from == self.init || self.zombie_of(from).is_some() {
+            return Err(ESRCH);
+        }
+        let threads = std::iter::once((self.tid, self.pid))
+            .chain(self.threads.values().map(|t| (t.tid, t.pid)))
+            .filter(|&(_, pid)| pid == from)
+            .map(|(tid, _)| tid)
+            .collect::<Vec<_>>();
+        let [tid] = threads[..] else {
+            return Err(if threads.is_empty() { ESRCH } else { EINVAL });
+        };
+        if spec.request.len() > pipe::CAPACITY || spec.request_fd < 3 {
+            return Err(EINVAL);
+        }
+        for &(resource, soft, hard) in &spec.limits {
+            if resource as usize >= RLIMITS || soft > hard {
+                return Err(EINVAL);
+            }
+        }
+        let running = self.tid;
+        self.switch_to(tid);
+        let result = self.fork_waiting(host, spec);
+        self.switch_to(running);
+        result
+    }
+
+    /// [`spawn_fork`](Self::spawn_fork) once the zygote is the running
+    /// thread.
+    fn fork_waiting(&mut self, host: &mut dyn Host, spec: &ForkSpec) -> Result<Spawned, i64> {
+        if self.state != State::Blocked(crate::syscall::BlockReason::Retry) || self.task.stopped {
+            return Err(EINVAL);
+        }
+        let cred = &self.task.cred;
+        if (cred.ruid, cred.euid, cred.rgid, cred.egid) != (spec.uid, spec.uid, spec.gid, spec.gid)
+        {
+            return Err(EPERM);
+        }
+        let pid = self.next_pid;
+        self.next_pid += 1;
+        let mut task = self
+            .task
+            .fork(crate::events::monotonic(host) + self.clock_shift);
+        for &(resource, soft, hard) in &spec.limits {
+            task.limits[resource as usize] = (soft, hard);
+        }
+        task.cmdline = cmdline(&spec.argv.iter().map(Vec::as_slice).collect::<Vec<_>>());
+        let mut fds = self.fds.clone();
+        fds.limit = task
+            .limit(crate::task::RLIMIT_NOFILE)
+            .min(crate::task::NR_OPEN) as usize;
+        let machine = self.machine.as_mut().expect("checked by spawn_fork");
+        let (read, write) = pipe::new();
+        let stdin = machine.add(Channel::Input(write));
+        install(&mut fds, 0, Target::Pipe(Rc::new(read)), 0);
+        let mut outputs = [0; 2];
+        for (fd, channel) in [1, 2].into_iter().zip(&mut outputs) {
+            let (read, write) = pipe::new();
+            *channel = machine.add(Channel::Output(read));
+            install(&mut fds, fd, Target::Pipe(Rc::new(write)), O_WRONLY);
+        }
+        // The request, whole, then end of file: the write end goes away.
+        let (read, write) = pipe::new();
+        write.buffer.borrow_mut().data.extend(&spec.request);
+        drop(write);
+        if !fds.put(
+            spec.request_fd,
+            Rc::new(RefCell::new(Description::new(
+                Target::Pipe(Rc::new(read)),
+                0,
+            ))),
+            false,
+        ) {
+            return Err(EINVAL);
+        }
+        machine.spawned.insert(pid);
+        let comm = self.comm;
+        self.procs.insert(
+            pid,
+            Shared {
+                mem: self.mem.clone(),
+                brk_start: self.brk_start,
+                brk: self.brk,
+                fds,
+                cwd: self.cwd,
+                umask: self.umask,
+                cache: self.cache.for_child(),
+                pid,
+                exe: self.exe.clone(),
+                ppid: self.init,
+                pgid: pid,
+                sid: pid,
+                zombie: None,
+                timers: Timers::default(),
+                task,
+            },
+        );
+        self.threads.insert(
+            pid,
+            Thread {
+                regs: self.regs.clone(),
+                pc: self.pc,
+                tid: pid,
+                pid,
+                sig: self.sig.inherit(),
+                state: State::Blocked(crate::syscall::BlockReason::Retry),
+                sleep_until: None,
+                suspend_mask: None,
+                write_progress: 0,
+                clear_tid: 0,
+                futex: None,
+                wake_hint: None,
+                cpu: 0,
+                comm,
+            },
+        );
+        self.procfs.dirty = true;
+        let event = ProcEvent::Exec {
+            pid,
+            ppid: self.init,
+            argv: spec.argv.clone(),
+            cwd: self.fs.path_of(self.cwd),
+            uid: spec.uid,
+            tty: false,
+        };
+        self.proc_event(event);
+        Ok(Spawned {
+            pid,
+            stdin,
+            stdout: outputs[0],
+            stderr: outputs[1],
         })
     }
 

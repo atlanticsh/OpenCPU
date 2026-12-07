@@ -9,6 +9,16 @@ against the same program's output under qemu-riscv64.
 
 ## [Unreleased]
 
+### Added
+
+- `Process::spawn_fork` (`ForkSpec`): starts a program by forking a
+  *zygote*, a process that already started and loaded what it needs and
+  waits in a read. The child gets new host channels for its standard
+  streams and reads the host's request on the descriptor the zygote
+  waits on, then end of file; the zygote goes on waiting, and a machine
+  holding one can be saved. An interpreter answers this way without
+  starting over.
+
 ## [0.9.0] - 2026-12-07
 
 ### Added

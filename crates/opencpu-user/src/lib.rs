@@ -93,9 +93,9 @@ pub use jit::JitEngine;
 pub use jit::WasmtimeJit;
 pub use memory::{GuestMemory, PAGE_SIZE};
 pub use process::{
-    Activity, BootOptions, DirEntry, Exit, ExitReport, FileStat, FileType, FsEvent, ImageLoad,
-    Limit, Pid, ProcEvent, Process, Signal, SpawnSpec, Spawned, Stdio, StepStatus, WaitReason,
-    WriteOptions,
+    Activity, BootOptions, DirEntry, Exit, ExitReport, FileStat, FileType, ForkSpec, FsEvent,
+    ImageLoad, Limit, Pid, ProcEvent, Process, Signal, SpawnSpec, Spawned, Stdio, StepStatus,
+    WaitReason, WriteOptions,
 };
 pub use snapshot::{SnapshotError, image_of as snapshot_image, unpack_snapshot};
 pub use tar::TarError;

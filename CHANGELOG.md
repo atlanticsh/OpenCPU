@@ -19,6 +19,19 @@ and from 0.7.0 on each one is tagged `vX.Y.Z` in git.
 
 ### Added
 
+- Python answers without starting over (beta roadmap F3-E8): the
+  `python` image carries `zygote.snap`, a machine whose started Python
+  (`/usr/lib/opencpu/zygote.py`, the common modules imported) is forked
+  for each `python3` command (`GuestMachine.spawnFork`). Built and
+  checked by `images/src/warm.mjs`; `print(2+2)` takes 150–220 ms in
+  Node instead of about 3.8 s for a fresh Python in a browser.
+- Every image carries `image.sha256s`, the SHA-256 of each 256 KiB block
+  of `image.img`, named in its manifest (`image.blocks`), so readers
+  check each piece they fetch. The four images are rebuilt as `-r1`.
+- The roadmap records the gateway decision: the managed gateway runs the
+  Bun server on an ordinary host, not a Cloudflare Worker, whose
+  `connect()` cannot reach sites behind Cloudflare and has no UDP.
+
 - Images from recipes (beta roadmap F2): `images/build.sh NAME` builds
   an image from `images/NAME/recipe.toml` (an Alpine release, packages,
   files, a warm command, smoke tests) into `images/out/NAME/VERSION/`:

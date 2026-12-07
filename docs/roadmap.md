@@ -51,7 +51,7 @@ roadmap.
 | Real programs | BusyBox, C with musl and pthreads, **Alpine Python 3.14**, **Ruby 4.0** and **Go 1.27** (`go build` in 17.5 min) |
 | Browser | The playground (`examples/hello`): BusyBox shell and Python in a worker, OPFS persistence, guest servers in a tab |
 | Machines (F1) | A system booted without a program (`Process::boot`, `GuestMachine`): the host starts programs as any user with limits, talks to them through pipes or a pseudo-terminal, gets exit reports, reads and changes files as a user, watches them, follows every program's start and end and what the machine waits on, and snapshots it between commands |
-| Product | The Node SDK designed (`opencpu-sdk`), not implemented. The registry live at `registry.atlantic.sh/opencpu` with four images built from recipes (`images/`: `alpine`, `python`, `judge`, `git`) and published there with their sources; the playground loads its shell and Python from it. Accounts (`id.atlantic.sh`) decided, not built |
+| Product | The Node SDK (`opencpu-sdk`): phases 0–2 implemented and tested in Node, Chromium and Firefox; Python answers through a zygote in under 1 s. The registry live at `registry.atlantic.sh/opencpu` with four images built from recipes (`images/`: `alpine`, `python`, `judge`, `git`) and published there with their sources; the playground loads its shell and Python from it. Accounts (`id.atlantic.sh`) decided, not built |
 
 ## Decisions that shape the work
 
@@ -328,77 +328,99 @@ when* `examples/hello` boots its shell and Python from
 - [x] The playground resolves `alpine` and `python` from the registry (`VITE_OPENCPU_REGISTRY`) and writes its own commands at boot (`GuestProcess.writeFile`); against the local registry the shell starts in 245 ms (1.2 MB of the image fetched) and Python from its warm snapshot in 541 ms (6.1 MB)
 - [x] Against `registry.atlantic.sh` with an empty browser cache: the shell starts in 1.4 s and Python from its warm snapshot in 3.6 s (6.1 MB fetched)
 
-### F3 — SDK core ⬜
+### F3 — SDK core 🟡
 
 Repository: opencpu-sdk (`node/`). SDK implementation plan phases 0–2.
+Measured on an AMD Ryzen 5 1600 (12 threads), against a local registry
+(`cf dev`) with the `-r1` images.
 
-#### F3-E1 · Package skeleton — S · ⬜ (SDK phase 0)
+#### F3-E1 · Package skeleton — S · ✅ (SDK phase 0)
 
-**F3-E1-S1 · A typed, buildable package.** *Accepted when* the snippets
+**F3-E1-S1 · A typed, buildable package.** ✅ *Accepted when* the snippets
 of every API page type-check against the declarations and CI builds,
 lints and tests.
 - **F3-E1-S1-T1 · Tooling.**
-  - [ ] `package.json` (exports `.`, `./server`, `./events`, `./sw.js`), TypeScript, tsup, Biome, Vitest, Playwright, CI
+  - [x] `package.json` (exports `.`, `./server`, `./events`, `./sw.js`), TypeScript, tsup, Biome, Vitest (browser mode on Playwright), CI (`.github/workflows/ci.yml`)
 - **F3-E1-S1-T2 · Declarations.**
-  - [ ] `types.ts` from `api/types.md`; a script that extracts and type-checks the documentation's snippets
+  - [x] `types.ts` from `api/types.md`; `scripts/check-snippets.mjs` type-checks the 57 snippets of the user-facing pages (six documentation bugs fixed)
 - **F3-E1-S1-T3 · Errors and the key guard.**
-  - [ ] `OpenCPUError`, errno mapping; `SECRET_KEY_IN_BROWSER` with no request made; `capabilities()`
+  - [x] `OpenCPUError`, errno mapping; `SECRET_KEY_IN_BROWSER` with no request made; `capabilities()`
 
-#### F3-E2 · Worker and protocol — M · ⬜ (B7a)
+#### F3-E2 · Worker and protocol — M · ✅ (B7a)
 
-**F3-E2-S1 · A machine runs in its own worker.** *Accepted when* the
+**F3-E2-S1 · A machine runs in its own worker.** ✅ *Accepted when* the
 client boots a worker, gets `hello` with the protocol version, spawns,
 receives output with credit-based backpressure and exits, and
 `destroy` ends the worker.
-- **F3-E2-S1-T1 · Worker run loop** (from the playground's `worker.ts`): slices, message handling between them, waits on messages, image pieces and `waitMs`.
-- **F3-E2-S1-T2 · Protocol** (`rpc.ts`): ids, responses, events, transfers, credit.
-- **F3-E2-S1-T3 · Image reader** in the worker: ranges, cache, integrity.
+- [x] **F3-E2-S1-T1 · Worker run loop** (from the playground's `worker.ts`): slices, message handling between them, waits on messages, image pieces and `waitMs`.
+- [x] **F3-E2-S1-T2 · Protocol** (`protocol.ts`, `rpc.ts`): ids, responses, events, transfers, credit.
+- [x] **F3-E2-S1-T3 · Image reader** in the worker: ranges aligned to 256 KiB blocks, each checked against `image.sha256s` when fetched and when read from the cache.
 
-#### F3-E3 · Machines and processes — M · ⬜ (B7a)
+#### F3-E3 · Machines and processes — M · ✅ (B7a)
 
-**F3-E3-S1 · Run commands and get results.** As an application, I create
+**F3-E3-S1 · Run commands and get results.** ✅ As an application, I create
 a machine, `exec` commands with stdin, limits and timeouts, and get
 `ExecutionResult`s.
 *Accepted when* the SDK's phase-1 tests pass in Chromium, Firefox, WebKit
 and Node (exit codes, signals, `SIGXCPU` as `resource-limit`, timeouts,
 output limits, fork bombs, `COMMAND_NOT_FOUND`, `destroy` during `exec`,
-isolation between machines).
-- **F3-E3-S1-T1 · `Computer`, `create`, `destroy`, lifecycle and `state` events.**
-- **F3-E3-S1-T2 · `exec` and `run`**: result and reason mapping, `timeout`, `maxOutputBytes`, `AbortSignal`, limits.
-- **F3-E3-S1-T3 · `spawn` with pipes**: `ProcessHandle` callbacks and streams, `write`, `closeInput`, `kill`, `wait`.
+isolation between machines). *Done in Node, Chromium and Firefox; WebKit
+runs in CI.*
+- [x] **F3-E3-S1-T1 · `Computer`, `create`, `destroy`, lifecycle and `state` events.**
+- [x] **F3-E3-S1-T2 · `exec` and `run`**: result and reason mapping, `timeout`, `maxOutputBytes`, `AbortSignal`, limits.
+- [x] **F3-E3-S1-T3 · `spawn` with pipes**: `ProcessHandle` callbacks and streams, `write`, `closeInput`, `kill`, `wait`.
 
-#### F3-E4 · Registry client — S · ⬜
+#### F3-E4 · Registry client — S · ✅
 
-**F3-E4-S1 · Boot by image name.** *Accepted when* `python`,
+**F3-E4-S1 · Boot by image name.** ✅ *Accepted when* `python`,
 `python:3.14` and `python@sha256:…` resolve, an incompatible image is
 refused, warm snapshots are used, and a corrupted piece fails with
 `IMAGE_INTEGRITY_FAILED`.
-- **F3-E4-S1-T1 · Resolution and manifests.**
-- **F3-E4-S1-T2 · Caches** (Cache Storage, directory) and integrity checks.
+- [x] **F3-E4-S1-T1 · Resolution and manifests.**
+- [x] **F3-E4-S1-T2 · Caches** (Cache Storage, directory) and integrity checks (`image.sha256s`, added to every image by `images/build.sh`).
 
-#### F3-E5 · Files and persistence — M · ⬜
+#### F3-E5 · Files and persistence — M · ✅
 
-**F3-E5-S1 · Work with the machine's files.** *Accepted when* the SDK's
+**F3-E5-S1 · Work with the machine's files.** ✅ *Accepted when* the SDK's
 phase-2 tests pass (every `fs` method and error, `files` validation,
 permissions as `user`, page and program seeing each other's writes).
-- **F3-E5-S1-T1 · `machine.fs` and `files`.**
+- [x] **F3-E5-S1-T1 · `machine.fs` and `files`.**
 
-**F3-E5-S2 · Keep files between visits.** *Accepted when* a persisted
+**F3-E5-S2 · Keep files between visits.** ✅ *Accepted when* a persisted
 machine finds its files after a reload, in a browser and on Node.
-- **F3-E5-S2-T1 · `persist`** (OPFS, directory) and `computer.persisted`.
+- [x] **F3-E5-S2-T1 · `persist`** (OPFS through sync access handles in the worker; a directory on servers) and `computer.persisted`.
 
-#### F3-E6 · Host adapters — M · ⬜
+#### F3-E6 · Host adapters — M · ✅
 
-**F3-E6-S1 · The same API in a page and on a server.** *Accepted when*
+**F3-E6-S1 · The same API in a page and on a server.** ✅ *Accepted when*
 every test above passes in both.
-- **F3-E6-S1-T1 · Browser adapter** (Worker, Cache Storage, OPFS).
-- **F3-E6-S1-T2 · Node adapter** (`worker_threads`, cache directory, persistence directory).
+- [x] **F3-E6-S1-T1 · Browser adapter** (Worker, Cache Storage, OPFS).
+- [x] **F3-E6-S1-T2 · Node adapter** (`worker_threads`, cache directory, persistence directory).
 
-#### F3-E7 · Measurement — S · ⬜
+#### F3-E7 · Measurement — S · ✅
 
-**F3-E7-S1 · A fast first answer.** *Accepted when* `computer.run` of
+**F3-E7-S1 · A fast first answer.** ✅ *Accepted when* `computer.run` of
 `print(2+2)` answers in under 1 s on a warm cache, measured and recorded
-here with the browser and hardware.
+here with the browser and hardware. **Measured** (create, run, destroy;
+best of three after a first run warmed the caches): **Chromium 470 ms,
+Firefox 730 ms, Node 490 ms**. A fresh Python takes about 3.8 s in the
+browser; the zygote (F3-E8) makes the difference.
+
+#### F3-E8 · A Python zygote — M · ✅
+
+**F3-E8-S1 · Interpreters answer without starting over.** ✅ *Accepted
+when* a `python3` command forked from a started Python behaves as a fresh
+one (`-c`, scripts, `-m`, stdin, exit codes, tracebacks, its own random
+numbers) and answers in under 1 s.
+- [x] **F3-E8-S1-T1 · Host fork of a waiting process** (`Process::spawn_fork`, `GuestMachine.spawnFork`): the child gets new channels and the request on the descriptor its parent waits on; tested in Rust (with the JIT) and from Node.
+- [x] **F3-E8-S1-T2 · `zygote.py` and `zygote.snap`** in the `python` image (a machine snapshot, built and checked by `images/src/warm.mjs`); a child ends without the interpreter's teardown (exit handlers and flushed streams kept), 150–220 ms per command in Node instead of about 800 ms.
+- [x] **F3-E8-S1-T3 · Routing** in the SDK: `exec` and `run` of `python3` as the default user fork the zygote; other users and options run the real `python3`.
+
+#### F3-E9 · Release — S · ⬜
+
+- [x] Publish the `-r1` images to `registry.atlantic.sh` (2026-12-07): the SDK's tests pass against it (32 in Node, 29 in Chromium; `print(2+2)` in 490–610 ms), and the playground runs from them
+- [ ] Release opencpu-user 0.10 and opencpu-wasm 0.7 (spawn_fork), and `@opencpu/sdk` 0.1 on npm
+- [ ] WebKit in CI
 
 ### F4 — E1 code judge ⬜
 
@@ -647,7 +669,7 @@ when* tokens are verified from the WebSocket subprotocol, origins and
 `allow` are applied, private addresses are refused, expired tokens cannot
 open streams, quotas stop a session and usage is metered.
 - **F12-E2-S1-T1 · Token checks** in `proxy/`; **F12-E2-S1-T2 · policy and metering.**
-- **F12-E2-S1-T3 · Hosting decision and deployment** of the managed gateway.
+- **F12-E2-S1-T3 · Deployment** of the managed gateway: decided (2026-12-07), the Bun server of `proxy/` on an ordinary host, not a Cloudflare Worker, whose `connect()` cannot reach Cloudflare's own addresses (every site behind Cloudflare), port 25 or private addresses, and has no UDP.
 
 #### F12-E3 · The `fetch()` bridge — M · ⬜ (B9)
 

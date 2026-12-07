@@ -43,7 +43,7 @@ mod hostfs;
 mod machine;
 mod reports;
 pub use hostfs::{DirEntry, FileStat, FileType, FsEvent, WriteOptions};
-pub use machine::{BootOptions, ExitReport, Limit, SpawnSpec, Spawned, Stdio};
+pub use machine::{BootOptions, ExitReport, ForkSpec, Limit, SpawnSpec, Spawned, Stdio};
 pub use reports::{Activity, ImageLoad, ProcEvent, WaitReason};
 
 /// Top of the initial stack.

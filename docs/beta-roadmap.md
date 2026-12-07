@@ -44,7 +44,7 @@ languages, and billing (quotas are enforced; charging comes later).
 | Images and snapshots | On-demand images (B6) and whole-system snapshots (P6). Python from a snapshot answers in 257 ms in the browser; without one, it starts in 3.8 s. |
 | Browser | The playground (`examples/hello`): BusyBox shell and Python from the registry in a worker, OPFS persistence, guest servers in a tab through a Service Worker. |
 | Runtime for the SDK (F1) | Machines, host channels and terminals, exit reports, the host file API and watches, process and activity reports, machine snapshots and `GuestMachine` done (F1-E1–E8); released as `opencpu-user` 0.9.0 and `opencpu-wasm` 0.6.0 (`v0.9.0`). |
-| SDK | Designed and documented (`opencpu-sdk`), not implemented. |
+| SDK | Phases 0–2 implemented (`opencpu-sdk/node`): machines, `run`/`exec`/`spawn`, limits, the registry client with checked blocks, files and persistence; tested in Node, Chromium and Firefox. Not released. |
 | Registry and images (F2) | `registry.atlantic.sh` live with `/opencpu` and `/health`; `alpine`, `python`, `judge` and `git` built from recipes (`images/`) and published with their sources; the playground loads its shell and Python from it. |
 | Gateway | `proxy/` (Wisp, Cloudflare Worker and Bun server) works locally; not deployed; no token checks. |
 | Accounts | `id.atlantic.sh` decided; nothing built. |
@@ -168,6 +168,12 @@ registry client (names, manifests, warm snapshots, cache, integrity),
 **Done when** the SDK's phase 1 and 2 tests pass in Chromium, Firefox,
 WebKit and Node; `print(2+2)` through `computer.run` on a warm cache
 answers in under 1 s (measured and recorded).
+
+**Status (2026-12-07):** 🟡 implemented; 32 tests pass in Node and 29 in
+Chromium and Firefox; `print(2+2)` through `computer.run` answers in
+470 ms (Chromium), 730 ms (Firefox) and 490 ms (Node) on a warm cache,
+through a Python *zygote*. Left: WebKit (in CI: this machine lacks its
+libraries) and the release.
 *Needs*: F1, F2.
 
 ### F4 — E1 code judge (OpenCPU `examples/judge`) — **M**
@@ -306,9 +312,11 @@ project.
 - The gateway: OpenCPU's `proxy/` verifies tokens from the WebSocket
   subprotocol with `id.atlantic.sh`'s public key, applies `origins`,
   `network.allow` and quotas, refuses private addresses, and meters
-  bytes and time per account. Deployed as Atlantic's managed gateway
-  (the host decided then; a Cloudflare Worker for an entry tier, with its
-  limits).
+  bytes and time per account. Deployed as Atlantic's managed gateway on
+  an ordinary host (a VM or container with its own address), running the
+  Bun server: a Cloudflare Worker's `connect()` cannot reach Cloudflare's
+  own addresses (every site behind Cloudflare), ports 25 or private
+  addresses, and has no UDP (decided 2026-12-07).
 - The `fetch()` bridge (B9) for free HTTP(S) to servers with CORS: in
   OpenCPU, DNS answers recorded per hostname, TLS ended in Wasm with a
   per-session CA installed in the images, requests reissued with
@@ -406,7 +414,7 @@ F14, F11, F15.
 |---|---|---|
 | Node's API surface is large (fs edge cases, streams, `crypto`) | F9–F10 grow past their size | Reuse an existing implementation of the platform-independent modules; test against Node's own behavior; cover what npm and Vite need first |
 | Native npm packages (esbuild, Rollup, SWC) | `npm run dev` fails | Wasm builds of each, chosen by resolution; list the unsupported ones |
-| Gateway hosting cost and Cloudflare Workers' limits (6 sockets per invocation, no Cloudflare IPs, no UDP) | the managed network is weak or expensive | the `fetch()` bridge covers registries for free; a dedicated gateway host for paid tiers, decided before F12 |
+| Gateway hosting cost | the managed network is expensive | the `fetch()` bridge covers registries for free; the gateway runs on an ordinary host, not a Cloudflare Worker (whose `connect()` cannot reach sites behind Cloudflare, has no UDP, and allows six connections at once only while they open) |
 | Python's cold start stays above 2 s | the first visit feels slow | warm snapshots on the registry make repeat visits fast; first-tier compilation and the P workstream for the cold path |
 | GPL obligations for published images | legal exposure | `sources.json` and mirrored sources published with every image, checked by the publish script |
 | One developer across four repositories | phases stall | the parallel plan above, with agents on independent phases; each phase ends with tests so work can be handed over |

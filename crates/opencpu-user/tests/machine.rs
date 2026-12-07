@@ -8,8 +8,8 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use opencpu_user::{
-    Activity, BootOptions, Exit, ExitReport, FileType, Fs, FsEvent, Host, Image, Limit, ProcEvent,
-    Process, SnapshotError, SpawnSpec, Stdio, StepStatus, WOULD_BLOCK, WaitReason, Who,
+    Activity, BootOptions, Exit, ExitReport, FileType, ForkSpec, Fs, FsEvent, Host, Image, Limit,
+    ProcEvent, Process, SnapshotError, SpawnSpec, Stdio, StepStatus, WOULD_BLOCK, WaitReason, Who,
     WriteOptions,
 };
 
@@ -130,6 +130,7 @@ tests_with_jit! {
     reports_programs_starting_and_ending, reports_programs_starting_and_ending_jit;
     snapshots_keep_files_and_background_programs, snapshots_keep_files_and_background_programs_jit;
     reads_wait_for_image_pieces, reads_wait_for_image_pieces_jit;
+    zygote_forks_each_request, zygote_forks_each_request_jit;
 }
 
 fn spec(argv: &[&str]) -> SpawnSpec {
@@ -1248,5 +1249,94 @@ fn only_recursive_watches_hear_of_a_moved_in_tree() {
             (lib, FsEvent::MOVED_TO | dir, "pkg".into()),
             (all, FsEvent::CREATE, "lib/pkg/a.js".into()),
         ]
+    );
+}
+
+fn fork_spec(request: &[u8]) -> ForkSpec {
+    ForkSpec {
+        argv: vec![b"machtest".to_vec(), b"child".to_vec()],
+        request: request.to_vec(),
+        request_fd: 3,
+        uid: 1000,
+        gid: 1000,
+        limits: Vec::new(),
+    }
+}
+
+#[test]
+fn zygote_forks_each_request() {
+    let (mut m, mut host) = machine();
+    m.set_proc_events(true);
+    let z = m.spawn(&mut host, &spec(&["machtest", "z"])).unwrap();
+    settle(&mut m, &mut host, &mut []);
+    // The zygote waits on its own pipe, holding no host channel.
+    for channel in [z.stdin, z.stdout, z.stderr] {
+        m.channel_close(channel).unwrap();
+    }
+    assert!(m.is_alive(z.pid));
+    m.take_proc_events();
+    let mut children = Vec::new();
+    for request in [&b"first"[..], b"second request"] {
+        let c = m.spawn_fork(&mut host, z.pid, &fork_spec(request)).unwrap();
+        let mut outputs = [(c.stdout, Vec::new())];
+        settle(&mut m, &mut host, &mut outputs);
+        let [(_, out)] = outputs;
+        assert_eq!(out, request);
+        let exits = m.take_exits();
+        assert_eq!(
+            (exits.len(), exits[0].pid, exits[0].exit),
+            (1, c.pid, Exit::Code(0))
+        );
+        children.push(c.pid);
+        for channel in [c.stdin, c.stdout, c.stderr] {
+            m.channel_close(channel).unwrap();
+        }
+    }
+    assert_ne!(children[0], children[1]);
+    assert!(m.is_alive(z.pid), "the zygote goes on waiting");
+    let events = m.take_proc_events();
+    assert!(
+        matches!(&events[0], ProcEvent::Exec { pid, ppid: 1, argv, .. }
+            if *pid == children[0] && argv[1] == b"child"),
+        "{events:?}"
+    );
+    // A machine holding a zygote can be saved, and the restored zygote
+    // forks as well.
+    let snap = m.snapshot(&mut host, b"").unwrap();
+    let (mut r, _) = Process::restore(&snap, &mut host).unwrap();
+    let c = r
+        .spawn_fork(&mut host, z.pid, &fork_spec(b"after"))
+        .unwrap();
+    let mut outputs = [(c.stdout, Vec::new())];
+    settle(&mut r, &mut host, &mut outputs);
+    assert_eq!(outputs[0].1, b"after");
+}
+
+#[test]
+fn spawn_fork_refuses_what_it_cannot_fork() {
+    let (mut m, mut host) = machine();
+    // Not waiting: a running program.
+    let busy = m.spawn(&mut host, &spec(&["machtest", "c"])).unwrap();
+    m.step(&mut host, 1_000).unwrap();
+    assert_eq!(
+        m.spawn_fork(&mut host, busy.pid, &fork_spec(b"x")).err(),
+        Some(-22)
+    );
+    m.kill(busy.pid, 9).unwrap();
+    let z = m.spawn(&mut host, &spec(&["machtest", "z"])).unwrap();
+    settle(&mut m, &mut host, &mut []);
+    // Another user, a missing process, init, a request too large.
+    let mut root = fork_spec(b"x");
+    root.uid = 0;
+    assert_eq!(m.spawn_fork(&mut host, z.pid, &root).err(), Some(-1));
+    assert_eq!(
+        m.spawn_fork(&mut host, 99, &fork_spec(b"x")).err(),
+        Some(-3)
+    );
+    assert_eq!(m.spawn_fork(&mut host, 1, &fork_spec(b"x")).err(), Some(-3));
+    let big = vec![b'x'; 70_000];
+    assert_eq!(
+        m.spawn_fork(&mut host, z.pid, &fork_spec(&big)).err(),
+        Some(-22)
     );
 }

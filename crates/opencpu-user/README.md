@@ -94,7 +94,9 @@ terminal widget.
   Linux's checks and `inotify` events (`fs_*`), watches them
   (`host_watch`), and follows every program's start and end, what the
   machine waits on and the files it read from its image
-  (`take_proc_events`, `activity`, `take_image_loads`). Machines are
+  (`take_proc_events`, `activity`, `take_image_loads`). The host can
+  also start a program by forking a waiting *zygote* (`spawn_fork`), so
+  an interpreter that already started answers at once. Machines are
   saved between commands like any system.
 - Processes: `fork`/`vfork` (`clone`), `execve` (ELF executables and `#!`
   scripts), `exit`, `wait4`, `kill`, process groups and sessions, with the

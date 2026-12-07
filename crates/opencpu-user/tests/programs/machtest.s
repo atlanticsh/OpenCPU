@@ -20,6 +20,10 @@
 #      IN_CLOSE_WRITE), waits for events, writes what one read returned
 #      (struct inotify_event records) and exits.
 #   r  writes the first 4 KiB of the file argv[2] and exits.
+#   z  a zygote: makes a pipe (descriptors 3 and 4, keeping both ends) and
+#      reads up to 4 KiB from 3, which waits forever unless the host
+#      forks it with a request there; writes what the read returned and
+#      exits.
 # Without an argument it exits with status 1.
     .globl _start
 _start:
@@ -46,6 +50,8 @@ _start:
     beq t0, t1, watch
     li t1, 'r'
     beq t0, t1, readfile
+    li t1, 'z'
+    beq t0, t1, zygote
 usage:
     li a0, 1
     li a7, 93               # exit
@@ -248,6 +254,22 @@ output:
     li a0, 0
     li a7, 93
     ecall
+
+zygote:
+    addi sp, sp, -16
+    mv a0, sp
+    li a1, 0
+    li a7, 59               # pipe2(fds, 0)
+    ecall
+    bnez a0, usage
+    lw a0, 0(sp)            # the read end
+    li t1, 4096
+    sub sp, sp, t1
+    mv a1, sp
+    li a2, 4096
+    li a7, 63               # read
+    ecall
+    j output
 
     .section .rodata
 dot:
