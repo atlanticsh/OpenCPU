@@ -77,11 +77,12 @@ add ISAs and hosts with N frontends and M backends in place of N×M translators.
 All the names above exist in the workspace (`crates/`) as `0.0.0` placeholders
 ready to publish on crates.io to reserve their names.
 
-### Packages (npm, `@opencpu` organization)
+### Packages (npm)
 
-The `@opencpu` npm organization is for the core, for example `@opencpu/core`
-(the core compiled to Wasm with JS bindings). Products publish under their
-own names.
+The SDK is published as `opencpu` (unscoped), with subpaths for what only
+some applications need (`opencpu/server`, `opencpu/events`). The `@opencpu`
+npm organization is kept for the core, for example `@opencpu/core` (the
+core compiled to Wasm with JS bindings).
 
 ## First product (tentatively named Wemux)
 
@@ -271,7 +272,7 @@ server** because any visitor could copy them from the browser.
   customer's issuer using their public key, or runs without authentication
   on a closed network. Only the URL changes in the SDK.
 - The `fetch()` bridge and proxy token verification are open source. The
-  SDK (`@opencpu/sdk`, kept in its own repository) is proprietary and free
+  SDK (`opencpu`, kept in its own repository) is proprietary and free
   to download; the account service, key issuance, billing and dashboard
   are proprietary too. Anyone can build their own SDK on the open core
   (Apache-2.0) and user mode (AGPL-3.0, or the commercial license).

@@ -419,7 +419,7 @@ numbers) and answers in under 1 s.
 #### F3-E9 · Release — S · ⬜
 
 - [x] Publish the `-r1` images to `registry.atlantic.sh` (2026-12-07): the SDK's tests pass against it (32 in Node, 29 in Chromium; `print(2+2)` in 490–610 ms), and the playground runs from them
-- [ ] Release opencpu-user 0.10 and opencpu-wasm 0.7 (spawn_fork), and `@opencpu/sdk` 0.1 on npm
+- [ ] Release opencpu-user 0.10 and opencpu-wasm 0.7 (spawn_fork), and `opencpu` 0.1 on npm
 - [ ] WebKit in CI
 
 ### F4 — E1 code judge ⬜
@@ -456,7 +456,17 @@ Repository: opencpu-sdk. SDK implementation plan phases 4, 5 and 5b.
 **F5-E1-S1 · A shell in the page.** *Accepted when* the prompt appears,
 line editing, Ctrl-C and `vi` work, and a resize reaches `stty size`.
 - **F5-E1-S1-T1 · `spawn({ tty })`**, `resize`, `'data'`, `capture`.
-- **F5-E1-S1-T2 · xterm.js helper** (`@opencpu/sdk/xterm`).
+- **F5-E1-S1-T2 · The terminal in the UI components** (xterm.js inside them, not a package of its own).
+
+**F5-E1-S2 · UI components for web frameworks.** As an application in
+React, Svelte or Vue, I drop a terminal, a machine's status line and its
+commands' output into my pages. *Accepted when* the same terminal tests
+pass through `opencpu/react`, `opencpu/svelte` and `opencpu/vue`, each a
+subpath of the `opencpu` package with its framework (and xterm.js) as
+optional peer dependencies.
+- **F5-E1-S2-T1 · `opencpu/react`**: `<Terminal>`, `<MachineStatus>`, `useMachine`, `useExec`.
+- **F5-E1-S2-T2 · `opencpu/svelte`**: the same components, with stores.
+- **F5-E1-S2-T3 · `opencpu/vue`**: the same components, with composables.
 
 #### F5-E2 · Watches — S · ⬜
 
@@ -481,7 +491,7 @@ from `starting` through `loading` (with Python's files) and `running` to
 reconnects with `Last-Event-ID` and gets the replay, and a slow reader
 gets a `gap`.
 - **F5-E3-S2-T1 · `toSSE`, `toJSONL`, `toReadableStream`.**
-- **F5-E3-S2-T2 · `@opencpu/sdk/events`** (`readEvents`, `stripAnsi`).
+- **F5-E3-S2-T2 · `opencpu/events`** (`readEvents`, `stripAnsi`).
 
 ### F6 — E2 Git and Linux course ⬜
 
@@ -532,6 +542,18 @@ parts and a WebSocket echo server answers a page.
 - **F7-E2-S1-T2 · `serverUrl`** and server events.
 - **F7-E2-S1-T3 · WebSockets inside previews** (the injected client).
 - **F7-E2-S1-T4 · TCP forwarder** on Node.
+
+#### F7-E3 · Bundler and framework integrations — M · ⬜
+
+**F7-E3-S1 · Previews with one line of config.** As an application built
+with Vite, Next.js or another framework, I add the SDK's integration to
+my config and previews work: the worker, the Wasm module and the preview
+Service Worker are served from my origin, with the headers previews need.
+*Accepted when* an example app per integration opens a guest server in a
+preview, in development and in a production build.
+- **F7-E3-S1-T1 · `opencpu/vite`**: a Vite plugin, which also covers SvelteKit, Nuxt, Astro and other frameworks built on Vite.
+- **F7-E3-S1-T2 · `opencpu/next`**: Next.js config and route handlers.
+- **F7-E3-S1-T3 · The same for other bundlers** as demand shows (webpack, Rspack).
 
 ### F8 — E3 site generator, static ⬜
 
@@ -690,7 +712,7 @@ Repository: opencpu-sdk. SDK implementation plan phase 8.
 when* the SDK's network tests pass against a local proxy and the managed
 gateway with test keys.
 - **F13-E1-S1-T1 · `network` options**, gateways (managed, `{ url }`, host on servers, the bridge).
-- **F13-E1-S1-T2 · `apiKey`, `token`, renewal**; **F13-E1-S1-T3 · `createSession`** in `@opencpu/sdk/server`.
+- **F13-E1-S1-T2 · `apiKey`, `token`, renewal**; **F13-E1-S1-T3 · `createSession`** in `opencpu/server`.
 
 ### F14 — Python readiness ⬜
 
@@ -742,7 +764,7 @@ pass in Chromium, Firefox and WebKit.
 **F15-E3-S1 · Beta 1.0 is published.** *Accepted when* the beta
 roadmap's exit criteria hold.
 - **F15-E3-S1-T1 · Documentation**: the SDK's published, READMEs and this document updated with measured numbers, a getting-started page per example.
-- **F15-E3-S1-T2 · Releases**: OpenCPU crates, `@opencpu/sdk` 1.0.0-beta.1, versioned images, public demos, the release tag.
+- **F15-E3-S1-T2 · Releases**: OpenCPU crates, `opencpu` 1.0.0-beta.1, versioned images, public demos, the release tag.
 
 ---
 

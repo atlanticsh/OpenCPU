@@ -23,7 +23,7 @@ registry's `AGENTS.md`.
 | **User mode** | Linux programs from Alpine riscv64 run unmodified in the browser and the CLI, as today, plus everything the SDK needs: machines that live without a first program, processes started by the host with their own streams, terminals, limits, file access and watches from the host, snapshots. Every change checked against qemu-riscv64 as today. |
 | **Python** | Alpine CPython 3.14 in the browser: the REPL, scripts, the standard library (sqlite, asyncio, threading, subprocess), `pip install` of pure Python packages and `apk add` of native ones (`py3-numpy`). Ready to run in under 1 s on a repeat visit. |
 | **Node.js** | Node.js APIs on the browser's own V8 (not emulated), over the same files and processes as the guest: modules, `fs`, `process`, `child_process` (Node runs `python3`, the guest's `sh` runs `node`), `net`/`http` on the guest's network, `npm install`, and a Vite + React development server with hot reload in a preview. |
-| **Node SDK** | `@opencpu/sdk` as documented: `Computer`, `run`, `create`, `exec`, `spawn` (pipes and terminals), `fs` with `watch`, event streams (the machine's status from starting through loading, running and idle to stopped, and everything it does, live, as server-sent events), snapshots, previews, persistence, networking with a gateway, keys and sessions. Published on npm. |
+| **Node SDK** | `opencpu` as documented: `Computer`, `run`, `create`, `exec`, `spawn` (pipes and terminals), `fs` with `watch`, event streams (the machine's status from starting through loading, running and idle to stopped, and everything it does, live, as server-sent events), snapshots, previews, persistence, networking with a gateway, keys and sessions. Published on npm. |
 | **Registry** | `registry.atlantic.sh/opencpu` serving the images the examples use (`alpine`, `python`, `node`, `git`, `judge`), with warm snapshots and the sources of their software. |
 | **Network** | Guests reach package registries from the browser: through Atlantic's managed gateway (with sessions from `id.atlantic.sh`) or a self-hosted one, and the free `fetch()` bridge for HTTP(S) with CORS. |
 | **Examples** | E1 code judge, E2 Git and Linux course, E3 site generator (on Vite), in `examples/`, each with its automated test, deployed as public demos. |
@@ -55,7 +55,7 @@ languages, and billing (quotas are enforced; charging comes later).
 | Repository | Holds | License |
 |---|---|---|
 | `atlanticsh/OpenCPU` | the CPU core, user mode, Wasm bindings, CLI, image tools, the Wisp proxy, the example products, this roadmap | Apache-2.0 core; AGPL-3.0 or commercial platform crates; AGPL-3.0 proxy |
-| `atlanticsh/opencpu-sdk` | `@opencpu/sdk` and its documentation; later, the Node.js runtime layer it ships | proprietary, free to download |
+| `atlanticsh/opencpu-sdk` | `opencpu` and its documentation; later, the Node.js runtime layer it ships | proprietary, free to download |
 | `atlanticsh/registry` | the Atlantic Registry Worker | Atlantic's |
 | `id.atlantic.sh` (repository to create) | Atlantic accounts: sign-in, keys, sessions, the signing key the gateway trusts | Atlantic's |
 
@@ -191,13 +191,17 @@ repeat visit's first run starts in under a second.
 ### F5 — Terminals, watches and event streams in the SDK (opencpu-sdk) — **M**
 
 SDK phases 4, 5 and 5b: `spawn({ tty })`, `resize`, `'data'`, `capture`;
-the xterm.js helper; `fs.watch` with coalescing; event streams
+UI components for React, Svelte and Vue (`opencpu/react`,
+`opencpu/svelte`, `opencpu/vue`: a terminal built on xterm.js, a status
+line, hooks or stores for machines and commands), with xterm.js inside
+them rather than as a package of its own; `fs.watch` with coalescing; event streams
 (`machine.status`, `machine.events`, `machine.stream`, `computer.stream`,
-replay with `since`, SSE and JSON lines, `@opencpu/sdk/events`) so that
+replay with `since`, SSE and JSON lines, `opencpu/events`) so that
 applications show their users what a machine is doing as it happens.
 
 **Done when** the SDK's terminal, watch and event-stream tests pass
-(prompt, line editing, Ctrl-C, `vi`, `stty size` after resize; events for
+(prompt, line editing, Ctrl-C, `vi`, `stty size` after resize, through
+the terminal component in React, Svelte and Vue; events for
 page writes and `git commit`; a cold `python3 main.py` going from
 `starting` through `loading` and `running` to `stopped`; a command's tree
 of processes with its output and exits in order, replayed after a
@@ -222,10 +226,17 @@ working and progress surviving a reload.
 - SDK phase 6: the Service Worker with machine ids and streamed
   responses, WebSockets inside previews (the injected client), `serverUrl`,
   `'server'` events, and the TCP forwarder on Node.
+- Integrations with bundlers and frameworks (`opencpu/vite`,
+  `opencpu/next`, and the same for others such as webpack or Rspack;
+  SvelteKit, Nuxt and Astro are covered by the Vite plugin): they serve
+  the SDK's worker, Wasm module and preview Service Worker from the
+  application's origin and set the headers previews need, with one line
+  of config.
 
 **Done when** an `http.server` site loads in an iframe with its assets, a
 server-sent-events endpoint streams, a WebSocket echo server in the guest
-answers a page inside the preview, and a missing server gives 502.
+answers a page inside the preview, a missing server gives 502, and an
+example app opens a preview through `opencpu/vite` and `opencpu/next`.
 *Needs*: F3.
 
 ### F8 — E3 site generator, static (OpenCPU `examples/site-builder`) — **M**
@@ -332,7 +343,7 @@ PyPI works through the `fetch()` bridge without any gateway.
 ### F13 — Network and accounts in the SDK (opencpu-sdk) — **M**
 
 SDK phase 8: `network` options, `apiKey` and `token`, token renewal, the
-secret-key guard, `createSession` in `@opencpu/sdk/server`, the host
+secret-key guard, `createSession` in `opencpu/server`, the host
 gateway on servers, the `fetch()` bridge as a gateway.
 
 **Done when** the SDK's network tests pass against a local proxy and
@@ -370,7 +381,7 @@ installs.
   roadmap and READMEs updated with measured numbers, a getting-started
   page for each example.
 - **Releases**: OpenCPU crates released (versions per the changelog
-  rules), `@opencpu/sdk` 1.0.0-beta.1 on npm, images versioned on the
+  rules), `opencpu` 1.0.0-beta.1 on npm, images versioned on the
   registry, the examples deployed as public demos, the release tagged.
 
 **Done when** every exit criterion below holds.
@@ -405,7 +416,7 @@ F14, F11, F15.
       managed gateway.
 - [ ] No known way for a guest to reach the page, the device, private
       networks or another machine; the security review's findings fixed.
-- [ ] `@opencpu/sdk` 1.0.0-beta.1 on npm with its documentation; OpenCPU's
+- [ ] `opencpu` 1.0.0-beta.1 on npm with its documentation; OpenCPU's
       crates and the registry's images released and versioned.
 
 ## Risks
