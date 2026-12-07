@@ -43,6 +43,7 @@ languages, and billing (quotas are enforced; charging comes later).
 | User mode | U1–U7 and U9–U10 done (dynamic linking, memory, threads, event I/O, signals, job control and pseudo-terminals, local sockets, permissions, `/proc`, `inotify`, record locks, resources); U8 part 1 (CLI network) and part 2 locally (Wisp). |
 | Images and snapshots | On-demand images (B6) and whole-system snapshots (P6). Python from a snapshot answers in 257 ms in the browser; without one, it starts in 3.8 s. |
 | Browser | The playground (`examples/hello`): BusyBox shell and Python in a worker, OPFS persistence, guest servers in a tab through a Service Worker. |
+| Runtime for the SDK (F1) | Machines, host channels and terminals, exit reports, the host file API and watches, process and activity reports, machine snapshots and `GuestMachine` done (F1-E1–E8); the release (F1-E9) waits. |
 | SDK | Designed and documented (`opencpu-sdk`), not implemented. |
 | Registry | `registry.atlantic.sh` live with `/opencpu` and `/health`; the bucket is empty. |
 | Gateway | `proxy/` (Wisp, Cloudflare Worker and Bun server) works locally; not deployed; no token checks. |
@@ -88,6 +89,9 @@ flowchart TD
 ```
 
 ### F1 — Runtime for the SDK (OpenCPU) — **L**
+
+**Status (2026-12-07):** 🟡 everything but the release (F1-E1–E8 done;
+see the [work breakdown](roadmap.md#f1--runtime-for-the-sdk-)).
 
 What the SDK needs from user mode: requirements R1–R16 of the SDK's
 *runtime requirements*.

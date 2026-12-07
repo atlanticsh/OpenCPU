@@ -92,7 +92,17 @@ pub use jit::JitEngine;
 #[cfg(feature = "wasmtime")]
 pub use jit::WasmtimeJit;
 pub use memory::{GuestMemory, PAGE_SIZE};
-pub use process::{Exit, Pid, Process, Signal, StepStatus};
+pub use process::{
+    Activity, BootOptions, DirEntry, Exit, ExitReport, FileStat, FileType, FsEvent, ImageLoad,
+    Limit, Pid, ProcEvent, Process, Signal, SpawnSpec, Spawned, Stdio, StepStatus, WaitReason,
+    WriteOptions,
+};
 pub use snapshot::{SnapshotError, image_of as snapshot_image, unpack_snapshot};
 pub use tar::TarError;
 pub use wisp::WispNet;
+
+/// Whether an error from [`Process::spawn`] means "not yet": files of the
+/// image are on their way from the host; call it again once they are here.
+pub fn is_pending(error: i64) -> bool {
+    error == image::PENDING
+}

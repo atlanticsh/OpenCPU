@@ -39,6 +39,13 @@ use crate::task::{RLIMIT_CPU, RLIMIT_NOFILE, RLIMIT_NPROC, Report, Task};
 use crate::timers::Timers;
 use crate::tty::Tty;
 
+mod hostfs;
+mod machine;
+mod reports;
+pub use hostfs::{DirEntry, FileStat, FileType, FsEvent, WriteOptions};
+pub use machine::{BootOptions, ExitReport, Limit, SpawnSpec, Spawned, Stdio};
+pub use reports::{Activity, ImageLoad, ProcEvent, WaitReason};
+
 /// Top of the initial stack.
 pub(crate) const STACK_TOP: u64 = 0x40_0000_0000;
 /// Size of the initial stack mapping.
@@ -333,6 +340,9 @@ pub struct Process {
     /// Added to the host's monotonic clocks: a restored snapshot's time
     /// continues from where it was saved.
     clock_shift: i128,
+    /// What a machine ([`boot`](Self::boot)) adds: the host's channels
+    /// and the programs it started.
+    machine: Option<Box<machine::Machine>>,
 }
 
 impl Process {
@@ -418,6 +428,7 @@ impl Process {
             jit: None,
             yield_now: false,
             clock_shift: 0,
+            machine: None,
         })
     }
 
@@ -470,6 +481,9 @@ impl Process {
                 *state = State::Blocked(BlockReason::Retry);
             }
         });
+        if self.machine.is_some() {
+            self.reap_init_children();
+        }
         let mut budget = max_blocks;
         let mut idle = 0;
         loop {
@@ -877,9 +891,11 @@ impl Process {
         }
         let secs = (self.task.cpu / 1_000_000_000) as u64;
         if secs >= hard {
+            self.task.limit_hit = Some(Limit::Cpu);
             self.signal_self(SigInfo::kernel(signal::SIGKILL));
         } else if secs >= soft && secs >= self.task.xcpu_at {
             self.task.xcpu_at = secs + 1;
+            self.task.limit_hit = Some(Limit::Cpu);
             self.signal_self(SigInfo::kernel(signal::SIGXCPU));
         }
     }
@@ -1537,6 +1553,9 @@ impl Process {
         if pid == self.init {
             self.system_exit = Some(exit);
             return;
+        }
+        if self.machine.is_some() {
+            self.machine_exit(exit);
         }
         let uid = self.task.cred.ruid;
         self.signal_pid(self.ppid, child_info(pid, exit, uid));
@@ -2232,33 +2251,9 @@ impl Process {
                 .mem
                 .read_cstr(path, crate::fs::PATH_MAX)
                 .map_err(|_| EFAULT)?;
-            let mut argv = self.read_string_array(argv)?;
+            let argv = self.read_string_array(argv)?;
             let envp = self.read_string_array(envp)?;
-            let mut path = path;
-            let (mut program, mut owner) = self.executable(&path)?;
-            // #! scripts: run the interpreter with the script's path.
-            for _ in 0..4 {
-                if !program.starts_with(b"#!") {
-                    break;
-                }
-                let line_end = program
-                    .iter()
-                    .position(|&c| c == b'\n')
-                    .unwrap_or(program.len());
-                let line = String::from_utf8_lossy(&program[2..line_end.min(256)]).into_owned();
-                let mut words = line.split_ascii_whitespace();
-                let interp = words.next().ok_or(ENOEXEC)?.as_bytes().to_vec();
-                let rest: Vec<u8> = words.collect::<Vec<_>>().join(" ").into_bytes();
-                let mut new_argv = vec![interp.clone()];
-                if !rest.is_empty() {
-                    new_argv.push(rest);
-                }
-                new_argv.push(path.clone());
-                new_argv.extend(argv.into_iter().skip(1));
-                argv = new_argv;
-                (program, owner) = self.executable(&interp)?;
-                path = interp;
-            }
+            let (program, path, argv, owner) = resolve_program(&self.fs, self.cwd, path, argv)?;
             let mut random = [0u8; 16];
             host.random(&mut random);
             let argv_refs: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
@@ -2308,6 +2303,9 @@ impl Process {
             self.task.dumpable = false;
         }
         self.task.cmdline = args;
+        // Limits the old program ran into are not the new one's.
+        self.task.limit_hit = None;
+        self.task.as_refused = false;
         self.comm = comm;
         let pid = self.pid;
         self.threads.retain(|_, t| t.pid != pid);
@@ -2330,23 +2328,10 @@ impl Process {
         }
         self.sig.reset_handlers();
         self.wake_vfork_parent(pid);
+        if self.machine.is_some() {
+            self.report_exec(host);
+        }
         SyscallResult::Done
-    }
-
-    /// The contents of an executable file at `path`, with its owner,
-    /// group and mode (for set-user-ID programs).
-    fn executable(&self, path: &[u8]) -> Result<(Rc<Vec<u8>>, Owner), i64> {
-        if path.is_empty() {
-            return Err(ENOENT);
-        }
-        let ino = self.fs.lookup(self.cwd, path, true)?;
-        let node = self.fs.node(ino);
-        match &node.kind {
-            NodeKind::File(data) if node.permitted(&self.fs.who, crate::fs::MAY_EXEC) => {
-                Ok((data.clone(), (node.uid, node.gid, node.perm)))
-            }
-            _ => Err(EACCES),
-        }
     }
 
     /// A NULL-terminated array of string pointers (`argv`, `envp`).
@@ -2585,6 +2570,61 @@ impl Process {
 
 /// A program file's owner, group and mode.
 type Owner = (u32, u32, u32);
+
+/// The contents of an executable file at `path` (from directory `cwd`,
+/// as the file system's current user), with its owner, group and mode
+/// (for set-user-ID programs).
+fn executable(fs: &Fs, cwd: Ino, path: &[u8]) -> Result<(Rc<Vec<u8>>, Owner), i64> {
+    if path.is_empty() {
+        return Err(ENOENT);
+    }
+    let ino = fs.lookup(cwd, path, true)?;
+    let node = fs.node(ino);
+    match &node.kind {
+        NodeKind::File(data) if node.permitted(&fs.who, crate::fs::MAY_EXEC) => {
+            Ok((data.clone(), (node.uid, node.gid, node.perm)))
+        }
+        _ => Err(EACCES),
+    }
+}
+
+/// What `execve(path, argv)` runs: the program's bytes, the path of the
+/// file finally run, the arguments it gets, and its owner. `#!` scripts
+/// run their interpreter with the script's path (four levels at most).
+type Resolved = (Rc<Vec<u8>>, Vec<u8>, Vec<Vec<u8>>, Owner);
+
+pub(crate) fn resolve_program(
+    fs: &Fs,
+    cwd: Ino,
+    path: Vec<u8>,
+    mut argv: Vec<Vec<u8>>,
+) -> Result<Resolved, i64> {
+    let mut path = path;
+    let (mut program, mut owner) = executable(fs, cwd, &path)?;
+    for _ in 0..4 {
+        if !program.starts_with(b"#!") {
+            break;
+        }
+        let line_end = program
+            .iter()
+            .position(|&c| c == b'\n')
+            .unwrap_or(program.len());
+        let line = String::from_utf8_lossy(&program[2..line_end.min(256)]).into_owned();
+        let mut words = line.split_ascii_whitespace();
+        let interp = words.next().ok_or(ENOEXEC)?.as_bytes().to_vec();
+        let rest: Vec<u8> = words.collect::<Vec<_>>().join(" ").into_bytes();
+        let mut new_argv = vec![interp.clone()];
+        if !rest.is_empty() {
+            new_argv.push(rest);
+        }
+        new_argv.push(path.clone());
+        new_argv.extend(argv.into_iter().skip(1));
+        argv = new_argv;
+        (program, owner) = executable(fs, cwd, &interp)?;
+        path = interp;
+    }
+    Ok((program, path, argv, owner))
+}
 
 /// What `wait4` and `waitid` found.
 struct Waited {
@@ -3073,6 +3113,9 @@ impl Process {
         if self.ptys.live().next().is_some() {
             return Err(SnapshotError::Unsupported("a pseudo-terminal"));
         }
+        if let Some(why) = self.machine_unsaveable() {
+            return Err(SnapshotError::Unsupported(why));
+        }
         let mut w = crate::snapshot::begin(&self.fs, crate::snapshot::SYSTEM);
         let descriptions = Descriptions::collect(
             std::iter::once(&self.fds).chain(self.procs.values().map(|s| &s.fds)),
@@ -3206,6 +3249,7 @@ impl Process {
                 &s.task,
             )?;
         }
+        self.save_machine(&mut w);
         Ok(w.buf)
     }
 
@@ -3328,6 +3372,7 @@ impl Process {
                 },
             );
         }
+        let machine = Process::load_machine(r)?;
         if !r.at_end() {
             return Err(SnapshotError::Format("trailing bytes".into()));
         }
@@ -3400,11 +3445,15 @@ impl Process {
             jit: None,
             yield_now: false,
             clock_shift: saved_now - host_monotonic(host),
+            machine: None,
         };
         let mut process = process;
         let pids: Vec<Pid> = process.processes().map(|(p, ..)| p).collect();
         for pid in pids {
             process.sync_fd_limit(pid);
+        }
+        if let Some(machine) = machine {
+            process.restore_machine(machine)?;
         }
         Ok((process, note))
     }

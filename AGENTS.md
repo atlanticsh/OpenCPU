@@ -35,7 +35,7 @@ tasks, the current state and the completed work
 | `crates/opencpu-interp` | Reference IR interpreter (`no_std`), `Memory` trait |
 | `crates/opencpu-user` | User mode: ELF loader, syscalls, memory, fs, processes, signals, tty |
 | `crates/opencpu-cli` | `opencpu` binary (`opencpu run [--image TAR] [--cwd DIR] [-p PORT:GUEST] [--stats] [--strace] PROGRAM`, `opencpu run --snapshot FILE`, `opencpu snapshot -o FILE PROGRAM`, `opencpu image -o FILE.img ARCHIVE.tar`) |
-| `crates/opencpu-wasm` | `wasm-bindgen` bindings (`GuestProcess`) for the browser |
+| `crates/opencpu-wasm` | `wasm-bindgen` bindings for the browser: `GuestProcess` (one program on a terminal) and `GuestMachine` (machines for the SDK) |
 | `crates/opencpu-opt` | IR optimizer (forwarding, folding, dead writes and code) |
 | `crates/opencpu-backend-wasm` | IR → WebAssembly modules (the JIT's code generator); differential test under wasmtime |
 | `crates/opencpu-runtime`, `-system`, `-backend-cranelift`, `-*-aarch64`, `-*-x86`, `opencpu` | Placeholders that reserve the crate names |
@@ -53,6 +53,7 @@ cargo test --workspace                       # fast; optional suites skip themse
 cargo clippy --workspace --all-targets       # must be clean
 cargo fmt --all                              # run before committing
 cargo build --release -p opencpu-wasm --target wasm32-unknown-unknown   # must keep building
+crates/opencpu-wasm/tests/run-node.sh        # GuestMachine from Node (wasm-bindgen CLI, Node 20+)
 ```
 
 Run the slow suites in release mode. Optional suites need programs that are

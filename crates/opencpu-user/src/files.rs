@@ -832,6 +832,7 @@ fn write_fd(p: &mut Process, host: &mut dyn Host, fd: i32, data: &[u8], at: Opti
                     let room = limit.saturating_sub(offset as u64);
                     if room == 0 && !data.is_empty() {
                         drop(d);
+                        p.task.limit_hit = Some(crate::process::Limit::FileSize);
                         p.signal_self(SigInfo::kernel(signal::SIGXFSZ));
                         return EFBIG;
                     }
@@ -1456,14 +1457,27 @@ fn rename(p: &mut Process, olddirfd: i32, old: u64, newdirfd: i32, new: u64, fla
         (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => return e,
     };
-    let moved = match p.fs.lookup(od, &on, false) {
+    rename_entry(p, od, &on, nd, &nn, flags & RENAME_NOREPLACE != 0)
+}
+
+/// Moves entry `on` of directory `od` to `nn` in `nd`, with the checks and
+/// `inotify` events of `rename`.
+pub(crate) fn rename_entry(
+    p: &mut Process,
+    od: Ino,
+    on: &[u8],
+    nd: Ino,
+    nn: &[u8],
+    noreplace: bool,
+) -> i64 {
+    let moved = match p.fs.lookup(od, on, false) {
         Ok(ino) => ino,
         Err(e) => return e,
     };
     if let Err(e) = may_delete(p, od, moved) {
         return e;
     }
-    let replaced = p.fs.lookup(nd, &nn, false).ok();
+    let replaced = p.fs.lookup(nd, nn, false).ok();
     let checked = match replaced {
         Some(victim) => may_delete(p, nd, victim),
         None => may_create(p, nd),
@@ -1478,7 +1492,7 @@ fn rename(p: &mut Process, olddirfd: i32, old: u64, newdirfd: i32, new: u64, fla
     {
         return e;
     }
-    if let Err(e) = p.fs.rename(od, &on, nd, &nn, flags & RENAME_NOREPLACE != 0) {
+    if let Err(e) = p.fs.rename(od, on, nd, nn, noreplace) {
         return e;
     }
     if !p.inotify.is_empty() {
@@ -1488,8 +1502,11 @@ fn rename(p: &mut Process, olddirfd: i32, old: u64, newdirfd: i32, new: u64, fla
             0
         };
         let cookie = p.inotify.cookie();
-        notify_dir(p, od, &on, ino_events::IN_MOVED_FROM | dir, cookie);
-        notify_dir(p, nd, &nn, ino_events::IN_MOVED_TO | dir, cookie);
+        notify_dir(p, od, on, ino_events::IN_MOVED_FROM | dir, cookie);
+        notify_dir(p, nd, nn, ino_events::IN_MOVED_TO | dir, cookie);
+        if dir != 0 && p.is_machine() {
+            p.host_dir_moved(od, on, nd, nn, moved);
+        }
         notify(p, moved, None, ino_events::IN_MOVE_SELF, 0);
         if let Some(victim) = replaced
             && p.fs.node(victim).nlink == 0
@@ -1618,7 +1635,7 @@ fn proc_link(p: &Process, path: &[u8]) -> Option<Vec<u8>> {
 
 /// `chmod`: the owner or root only. Someone else's set-group-ID bit
 /// cannot be set for a group one is not in.
-fn set_perm(p: &mut Process, ino: Ino, mode: u32) -> i64 {
+pub(crate) fn set_perm(p: &mut Process, ino: Ino, mode: u32) -> i64 {
     if let Err(e) = owner_or_root(p, ino) {
         return e;
     }
@@ -1694,6 +1711,7 @@ fn image_wait(result: i64) -> Result<i64, SyscallResult> {
 
 fn truncate(p: &mut Process, ino: Ino, len: u64) -> i64 {
     if len > p.task.limit(crate::task::RLIMIT_FSIZE) {
+        p.task.limit_hit = Some(crate::process::Limit::FileSize);
         p.signal_self(SigInfo::kernel(signal::SIGXFSZ));
         return EFBIG;
     }
@@ -2180,7 +2198,7 @@ pub(crate) fn pump_tty(p: &mut Process, host: &mut dyn Host) {
 // ---- Permissions -------------------------------------------------------------
 
 /// `EACCES` unless the caller may access `ino` as `mask` asks.
-fn may(p: &Process, ino: Ino, mask: u32) -> Result<(), i64> {
+pub(crate) fn may(p: &Process, ino: Ino, mask: u32) -> Result<(), i64> {
     if p.fs.node(ino).permitted(&p.fs.who, mask) {
         Ok(())
     } else {
@@ -2189,13 +2207,13 @@ fn may(p: &Process, ino: Ino, mask: u32) -> Result<(), i64> {
 }
 
 /// Adding a name to `dir` needs write and search permission on it.
-fn may_create(p: &Process, dir: Ino) -> Result<(), i64> {
+pub(crate) fn may_create(p: &Process, dir: Ino) -> Result<(), i64> {
     may(p, dir, MAY_WRITE | MAY_EXEC)
 }
 
 /// Removing `victim`'s name from `dir`: write and search permission, and
 /// in a sticky directory (`/tmp`), owning the file or the directory.
-fn may_delete(p: &Process, dir: Ino, victim: Ino) -> Result<(), i64> {
+pub(crate) fn may_delete(p: &Process, dir: Ino, victim: Ino) -> Result<(), i64> {
     may_create(p, dir)?;
     let (d, v, who) = (p.fs.node(dir), p.fs.node(victim), &p.fs.who);
     if d.perm & S_ISVTX != 0 && who.uid != 0 && who.uid != v.uid && who.uid != d.uid {
@@ -2244,7 +2262,7 @@ fn faccessat(p: &mut Process, dirfd: i32, path: u64, mode: u64, flags: u64) -> i
 }
 
 /// `unlinkat`: removes `dir/name` (a directory with `rmdir`).
-fn unlink(p: &mut Process, dir: Ino, name: &[u8], rmdir: bool) -> i64 {
+pub(crate) fn unlink(p: &mut Process, dir: Ino, name: &[u8], rmdir: bool) -> i64 {
     let victim = match p.fs.lookup(dir, name, false) {
         Ok(ino) => ino,
         Err(e) => return e,
@@ -2272,16 +2290,16 @@ fn unlink(p: &mut Process, dir: Ino, name: &[u8], rmdir: bool) -> i64 {
 // ---- inotify events --------------------------------------------------------
 
 /// `name` was made in `dir`.
-fn ino_created(p: &mut Process, dir: Ino, name: &[u8], ino: Ino) {
+pub(crate) fn ino_created(p: &mut Process, dir: Ino, name: &[u8], ino: Ino) {
     if p.inotify.is_empty() {
         return;
     }
-    let flag = if p.fs.node(ino).is_dir() {
-        ino_events::IN_ISDIR
-    } else {
-        0
-    };
+    let is_dir = p.fs.node(ino).is_dir();
+    let flag = if is_dir { ino_events::IN_ISDIR } else { 0 };
     notify_dir(p, dir, name, ino_events::IN_CREATE | flag, 0);
+    if is_dir && p.is_machine() {
+        p.host_dir_appeared(dir, name, ino);
+    }
 }
 
 /// An event about entry `name` of `dir`, for watches on `dir`.
@@ -2294,7 +2312,7 @@ fn notify_dir(p: &mut Process, dir: Ino, name: &[u8], mask: u32, cookie: u32) {
 
 /// An event about `ino`, for watches on it and on the directory it was
 /// reached through (`name`, or any directory holding it).
-fn fs_event(p: &mut Process, ino: Ino, name: Option<&(Ino, Vec<u8>)>, mask: u32) {
+pub(crate) fn fs_event(p: &mut Process, ino: Ino, name: Option<&(Ino, Vec<u8>)>, mask: u32) {
     if p.inotify.is_empty() {
         return;
     }

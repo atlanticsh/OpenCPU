@@ -37,7 +37,7 @@ pub(crate) const IN_DELETE: u32 = 0x200;
 pub(crate) const IN_DELETE_SELF: u32 = 0x400;
 pub(crate) const IN_MOVE_SELF: u32 = 0x800;
 const IN_ALL_EVENTS: u32 = 0xfff;
-const IN_IGNORED: u32 = 0x8000;
+pub(crate) const IN_IGNORED: u32 = 0x8000;
 pub(crate) const IN_ISDIR: u32 = 0x4000_0000;
 const IN_ONLYDIR: u32 = 0x0100_0000;
 const IN_DONT_FOLLOW: u32 = 0x0200_0000;
@@ -99,6 +99,60 @@ impl Inotify {
 
     pub fn readable(&self) -> bool {
         !self.queue.is_empty()
+    }
+
+    /// Watches `ino` for `mask` (added to the mask of a watch it already
+    /// has): its watch descriptor.
+    pub fn watch(&mut self, ino: Ino, mask: u32) -> i32 {
+        if let Some((&wd, &(_, old))) = self.watches.iter().find(|(_, (w, _))| *w == ino) {
+            self.watches.insert(wd, (ino, old | mask));
+            return wd;
+        }
+        let wd = self.next_wd;
+        self.next_wd += 1;
+        self.watches.insert(wd, (ino, mask));
+        wd
+    }
+
+    /// Ends watch `wd` (with `IN_IGNORED`, as `inotify_rm_watch`).
+    pub fn unwatch(&mut self, wd: i32) {
+        if self.watches.remove(&wd).is_some() {
+            self.push(ignored(wd));
+        }
+    }
+
+    /// The inode watch `wd` is on.
+    pub fn ino_of(&self, wd: i32) -> Option<Ino> {
+        self.watches.get(&wd).map(|&(ino, _)| ino)
+    }
+
+    /// The watch on `ino`, if any.
+    pub fn wd_of(&self, ino: Ino) -> Option<i32> {
+        self.watches
+            .iter()
+            .find(|(_, (w, _))| *w == ino)
+            .map(|(&wd, _)| wd)
+    }
+
+    /// Queues an event for watch `wd` (one the host makes up).
+    pub fn queue(&mut self, wd: i32, mask: u32, cookie: u32, name: Vec<u8>) {
+        self.push(Event {
+            wd,
+            mask,
+            cookie,
+            name,
+        });
+    }
+
+    /// Takes the queued events: `(wd, mask, cookie, name)`.
+    pub fn take(&mut self) -> Vec<(i32, u32, u32, Vec<u8>)> {
+        if !self.queue.is_empty() {
+            self.generation += 1;
+        }
+        self.queue
+            .drain(..)
+            .map(|e| (e.wd, e.mask, e.cookie, e.name))
+            .collect()
     }
 
     fn push(&mut self, event: Event) {
@@ -210,6 +264,17 @@ pub(crate) fn deleted(p: &mut Process, ino: Ino) {
             i.push(ignored(wd));
         }
     }
+}
+
+/// A new instance without a descriptor, for the host's watches: it hears
+/// of changes as long as the host holds it.
+pub(crate) fn host_instance(p: &mut Process) -> Rc<RefCell<Inotify>> {
+    let instance = Rc::new(RefCell::new(Inotify {
+        next_wd: 1,
+        ..Inotify::default()
+    }));
+    p.inotify.list.push(Rc::downgrade(&instance));
+    instance
 }
 
 /// `inotify_init1(flags)`.

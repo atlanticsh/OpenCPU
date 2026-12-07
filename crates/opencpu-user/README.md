@@ -85,6 +85,17 @@ terminal widget.
   `fcntl` record locks (POSIX and open file description), `sendfile`,
   `copy_file_range`, `splice`, `tee`, `preadv2`/`pwritev2`, `statfs`,
   `inotify`, file-backed `mmap`…
+- Machines: `Process::boot` starts a system without a program, whose
+  init adopts and reaps orphans, and the host starts programs in it
+  (`spawn`, as any user, with limits), talks to them through pipes or a
+  pseudo-terminal it holds (`channel_*`), learns how each ended
+  (`take_exits`: status, CPU time, peak memory, the limit that ended
+  it), signals them (`kill`), reads and changes files as a user with
+  Linux's checks and `inotify` events (`fs_*`), watches them
+  (`host_watch`), and follows every program's start and end, what the
+  machine waits on and the files it read from its image
+  (`take_proc_events`, `activity`, `take_image_loads`). Machines are
+  saved between commands like any system.
 - Processes: `fork`/`vfork` (`clone`), `execve` (ELF executables and `#!`
   scripts), `exit`, `wait4`, `kill`, process groups and sessions, with the
   terminal's foreground group getting Ctrl-C. A round-robin scheduler runs

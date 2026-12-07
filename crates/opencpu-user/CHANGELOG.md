@@ -11,6 +11,41 @@ against the same program's output under qemu-riscv64.
 
 ### Added
 
+- Machines (beta roadmap F1): `Process::boot` starts a system without a
+  program, with an init (pid 1) that adopts orphans and reaps them, and
+  `/workspace` and the default user's home made; `spawn` starts programs
+  in it (`SpawnSpec`: argv, environment, working directory, user and
+  group, resource limits, `Stdio::Pipes` or `Stdio::Terminal`), each in
+  its own session, searching `PATH` and failing as `execve` does, and
+  returning `PENDING` (`is_pending`) while files of the image are on
+  their way. `spawn_spec` fills one with the machine's `BootOptions`.
+- Host channels: a started program's standard streams are pipes, or a
+  pseudo-terminal, whose other ends the host holds (`channel_write`,
+  `channel_read`, `channel_close`, `channel_resize`, `channels_ready`),
+  with the semantics of pipes and terminals (blocking, end of file,
+  `SIGPIPE`, typed keys and Ctrl-C, `SIGWINCH`, hang-ups).
+- Exit reports (`take_exits`, `ExitReport`): status, CPU time and peak
+  memory with reaped children, and the limit that ended the program
+  (`Limit::Cpu`, `FileSize`, or `Memory` after an `RLIMIT_AS` refusal);
+  signals from the host (`kill`), `is_alive`.
+- The host file API, acting as a user (`Who::user`) with the system
+  calls' checks, errors and `inotify` events: `fs_read`, `fs_write`
+  (`WriteOptions`: mode, append, parents), `fs_mkdir`, `fs_readdir`,
+  `fs_stat`, `fs_remove`, `fs_rename`, `fs_chmod`, reading files of the
+  image through the host.
+- Host watches (`host_watch`, `host_unwatch`, `take_fs_events`,
+  `FsEvent`): `inotify` watches the host holds, with paths relative to
+  the watched directory, following directories as they are made or
+  moved in when recursive.
+- Reports for event streams: every program's start and end
+  (`set_proc_events`, `take_proc_events`, `ProcEvent`), what the
+  machine does and waits on (`activity`, `Activity`, `WaitReason`:
+  image pieces and for which file, input, output, network, timers,
+  children), and the files read from the image (`take_image_loads`).
+- Snapshots of machines: init, the defaults, exits and reports not
+  taken yet, and host watches are saved; a machine with a host channel
+  open is refused.
+
 - Job control (roadmap U6): stop signals stop a process until
   `SIGCONT`; `SIGCHLD` with `CLD_STOPPED` and `CLD_CONTINUED`,
   `SA_NOCLDSTOP`, `wait4` with `WUNTRACED` and `WCONTINUED`, and
@@ -61,7 +96,7 @@ against the same program's output under qemu-riscv64.
   leaders).
 - `ioctl` requests are taken as 32-bit numbers, as Linux does (C
   libraries pass them sign-extended).
-- `Device` has two more variants. Snapshots are format 3 (older ones
+- `Device` has two more variants. Snapshots are format 4 (older ones
   are refused); they refuse a system with a pseudo-terminal or an
   `inotify` instance open. `Fs::save_files` leaves out the per-process
   parts of `/proc`.

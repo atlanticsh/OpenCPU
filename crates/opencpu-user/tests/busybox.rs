@@ -396,3 +396,138 @@ fn busybox_serves_an_inbound_connection_body() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "ping\n");
     assert_eq!(exit.status(), 0);
 }
+
+// ---- Machines ------------------------------------------------------------
+
+/// A machine over the BusyBox tree (with `stty` too), started programs
+/// working in `/work`.
+fn busybox_machine(busybox: &[u8]) -> Process {
+    let mut fs = image(busybox);
+    let bin = fs.lookup(ROOT, b"/bin", true).unwrap();
+    fs.create(bin, b"stty", NodeKind::Symlink(b"busybox".to_vec()), 0o777)
+        .unwrap();
+    Process::boot(fs, &opencpu_user::BootOptions::default())
+}
+
+fn machine_spec(m: &Process, argv: &[&[u8]]) -> opencpu_user::SpawnSpec {
+    let mut spec = m.spawn_spec(argv);
+    spec.envp = vec![b"PATH=/bin".to_vec(), b"PS1=$ ".to_vec()];
+    spec.cwd = b"/work".to_vec();
+    spec
+}
+
+/// Steps until every program waits, reading `channel`; sleeping programs
+/// are woken when `wait_timers` (the clock jumps to their deadline).
+fn machine_settle(m: &mut Process, out: &mut Output, channel: u32, wait_timers: bool) -> String {
+    use opencpu_user::StepStatus;
+    let mut text = Vec::new();
+    for _ in 0..2000 {
+        let status = m.step(out, 10_000).unwrap();
+        while let Ok(Some(data)) = m.channel_read(channel, 4096) {
+            if data.is_empty() {
+                break;
+            }
+            text.extend_from_slice(&data);
+        }
+        if status == StepStatus::Blocked {
+            match m.timer_deadline() {
+                Some(deadline) if wait_timers => {
+                    out.ticks = out.ticks.max((deadline / 1_000_000) as i64 + 1);
+                }
+                _ => break,
+            }
+        }
+    }
+    String::from_utf8_lossy(&text).replace("\x1b[6n", "")
+}
+
+#[test]
+fn machine_cat_echoes_its_input() {
+    let Some(busybox) = busybox() else { return };
+    let mut m = busybox_machine(&busybox);
+    let mut out = Output::default();
+    let spec = machine_spec(&m, &[b"cat"]);
+    let s = m.spawn(&mut out, &spec).unwrap();
+    assert_eq!(m.channel_write(s.stdin, b"hello\n"), Ok(6));
+    assert_eq!(machine_settle(&mut m, &mut out, s.stdout, true), "hello\n");
+    m.channel_close(s.stdin).unwrap();
+    machine_settle(&mut m, &mut out, s.stdout, true);
+    assert_eq!(m.take_exits()[0].exit, Exit::Code(0));
+    assert_eq!(m.channel_read(s.stdout, 10), Ok(None));
+}
+
+#[test]
+fn machine_shell_on_a_terminal() {
+    use opencpu_user::{Activity, Stdio, WaitReason};
+    let Some(busybox) = busybox() else { return };
+    let mut m = busybox_machine(&busybox);
+    let mut out = Output::default();
+    let mut spec = machine_spec(&m, &[b"sh"]);
+    spec.stdio = Stdio::Terminal { rows: 24, cols: 80 };
+    let s = m.spawn(&mut out, &spec).unwrap();
+    let ch = s.stdout;
+    assert!(machine_settle(&mut m, &mut out, ch, true).ends_with("$ "));
+    m.channel_write(ch, b"echo hi\r").unwrap();
+    let screen = machine_settle(&mut m, &mut out, ch, true);
+    assert!(screen.contains("echo hi\r\nhi\r\n"), "{screen:?}");
+    m.channel_write(ch, b"stty size\r").unwrap();
+    let screen = machine_settle(&mut m, &mut out, ch, true);
+    assert!(screen.contains("\r\n24 80\r\n"), "{screen:?}");
+    m.channel_resize(ch, 30, 100).unwrap();
+    m.channel_write(ch, b"stty size\r").unwrap();
+    let screen = machine_settle(&mut m, &mut out, ch, true);
+    assert!(screen.contains("\r\n30 100\r\n"), "{screen:?}");
+    // Ctrl-C interrupts a sleep; the shell lives on.
+    m.channel_write(ch, b"sleep 50; echo NOT\r").unwrap();
+    machine_settle(&mut m, &mut out, ch, false);
+    assert!(matches!(
+        m.activity(),
+        Activity::Waiting {
+            on: WaitReason::Timer,
+            ..
+        }
+    ));
+    m.channel_write(ch, b"\x03").unwrap();
+    let screen = machine_settle(&mut m, &mut out, ch, true);
+    assert!(screen.contains("^C"), "{screen:?}");
+    assert!(!screen.contains("NOT"), "{screen:?}");
+    m.channel_write(ch, b"echo alive $?\r").unwrap();
+    let screen = machine_settle(&mut m, &mut out, ch, true);
+    assert!(screen.contains("alive 130\r\n"), "{screen:?}");
+    m.channel_write(ch, b"exit 7\r").unwrap();
+    machine_settle(&mut m, &mut out, ch, true);
+    assert_eq!(m.take_exits()[0].exit, Exit::Code(7));
+}
+
+#[test]
+fn machine_reports_what_a_shell_runs() {
+    use opencpu_user::ProcEvent;
+    let Some(busybox) = busybox() else { return };
+    let mut m = busybox_machine(&busybox);
+    let mut out = Output::default();
+    m.set_proc_events(true);
+    let spec = machine_spec(&m, &[b"sh", b"-c", b"ls; echo x"]);
+    let s = m.spawn(&mut out, &spec).unwrap();
+    let text = machine_settle(&mut m, &mut out, s.stdout, true);
+    assert!(text.ends_with("x\n"), "{text:?}");
+    let events = m.take_proc_events();
+    let execs: Vec<(u32, Vec<u8>)> = events
+        .iter()
+        .filter_map(|e| match e {
+            ProcEvent::Exec { ppid, argv, .. } => Some((*ppid, argv[0].clone())),
+            ProcEvent::Exit { .. } => None,
+        })
+        .collect();
+    assert_eq!(execs, [(1, b"sh".to_vec()), (s.pid, b"ls".to_vec())]);
+    let exits = events
+        .iter()
+        .filter(|e| matches!(e, ProcEvent::Exit { .. }))
+        .count();
+    assert_eq!(exits, 2);
+    // Nothing while the reports are off.
+    m.set_proc_events(false);
+    let spec = machine_spec(&m, &[b"sh", b"-c", b"ls"]);
+    let s = m.spawn(&mut out, &spec).unwrap();
+    machine_settle(&mut m, &mut out, s.stdout, true);
+    assert!(m.take_proc_events().is_empty());
+}

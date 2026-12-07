@@ -268,8 +268,18 @@ pub(crate) fn dispatch(
     }
     crate::procfs::sync(p);
     p.fs.who = p.task.cred.who();
+    let machine = p.is_machine();
+    if machine {
+        p.fs.reader = Some(p.pid);
+        p.fs.pending = None;
+    }
     let result = dispatch_as_user(p, host, number, a);
     p.fs.who = crate::fs::Who::root();
+    if machine {
+        p.fs.reader = None;
+        let waits = matches!(result, SyscallResult::Block(_));
+        p.note_wait(number, a, waits);
+    }
     if !p.ptys.is_empty() {
         crate::pty::sweep(p);
     }

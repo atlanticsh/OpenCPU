@@ -18,7 +18,7 @@ ulimit -c 0
 # leave ignored for their children.
 trap - PIPE
 
-for src in args illegal; do
+for src in args illegal machtest; do
     clang --target=riscv64-linux-gnu -march=rv64ic -mabi=lp64 -c "$src.s" -o "$src.o"
     ld.lld -static -nostdlib -e _start "$src.o" -o "$src.elf"
     rm "$src.o"

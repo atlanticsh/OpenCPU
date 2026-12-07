@@ -50,6 +50,7 @@ roadmap.
 | Networking | Unix sockets and loopback TCP/UDP inside the guest; outside through the host's sockets (CLI) or a Wisp proxy over WebSocket (browser); guest servers reachable from a tab or published by the CLI |
 | Real programs | BusyBox, C with musl and pthreads, **Alpine Python 3.14**, **Ruby 4.0** and **Go 1.27** (`go build` in 17.5 min) |
 | Browser | The playground (`examples/hello`): BusyBox shell and Python in a worker, OPFS persistence, guest servers in a tab |
+| Machines (F1) | A system booted without a program (`Process::boot`, `GuestMachine`): the host starts programs as any user with limits, talks to them through pipes or a pseudo-terminal, gets exit reports, reads and changes files as a user, watches them, follows every program's start and end and what the machine waits on, and snapshots it between commands |
 | Product | The Node SDK designed (`opencpu-sdk`), not implemented. The registry live at `registry.atlantic.sh/opencpu`, empty. Accounts (`id.atlantic.sh`) decided, not built |
 
 ## Decisions that shape the work
@@ -79,168 +80,180 @@ roadmap.
 
 ## Milestones of beta 1.0
 
-### F1 — Runtime for the SDK ⬜
+### F1 — Runtime for the SDK 🟡
 
 Repository: OpenCPU (`opencpu-user`, `opencpu-wasm`). Exit criteria:
 [beta roadmap F1](beta-roadmap.md#f1--runtime-for-the-sdk-opencpu--l).
 
-#### F1-E1 · Machines without a first program — M · ⬜ (R1, R14)
+#### F1-E1 · Machines without a first program — M · ✅ (R1, R14)
 
 **F1-E1-S1 · Boot a machine that lives until it is destroyed.** As the
 SDK, I boot a machine from an image or a snapshot with no program, and it
 keeps running (and reaping orphans) until I end it.
-*Accepted when* a Rust test boots a machine over the test image, sees
-`step` report `Blocked` with nothing to run, and a process that forks and
-exits has its child adopted and reaped by init.
+✅ `tests/machine.rs`: `an_idle_machine_is_blocked`,
+`init_adopts_and_reaps_orphans` (with the JIT too), `proc_lists_init`.
 
 - **F1-E1-S1-T1 · Init.** A pid-1 process without threads that never runs.
-  - [ ] Add init to the process table (`ppid` 0); top-level processes have `ppid` 1
-  - [ ] Reparent orphans to init (or the nearest subreaper) instead of the first program
-  - [ ] Reap init's zombie children after each slice, recording their exits for F1-E3
-  - [ ] Never set `system_exit` in machine mode; `step` reports `Blocked` when nothing can run
-  - [ ] Tests: orphan adoption and reaping; `/proc` lists init
+  - [x] Add init to the process table (`ppid` 0); top-level processes have `ppid` 1
+  - [x] Reparent orphans to init (or the nearest subreaper) instead of the first program
+  - [x] Reap init's zombie children after each slice, recording their exits for F1-E3
+  - [x] Never set `system_exit` in machine mode; `step` reports `Blocked` when nothing can run
+  - [x] Tests: orphan adoption and reaping; `/proc` lists init
 - **F1-E1-S1-T2 · `Process::boot(fs, BootOptions)`.**
-  - [ ] `BootOptions`: default uid/gid, cwd, environment, limits
-  - [ ] Make `/workspace` (0755, default user) and the default user's home when missing (R14)
-  - [ ] Machine mode in snapshots: init and the mode saved; snapshot format version bumped
-  - [ ] Keep `Process::load` working for the CLI and the playground
+  - [x] `BootOptions`: default uid/gid, cwd, environment, limits
+  - [x] Make `/workspace` (0755, default user) and the default user's home when missing (R14)
+  - [x] Machine mode in snapshots: init and the mode saved; snapshot format version bumped
+  - [x] Keep `Process::load` working for the CLI and the playground
 
 **F1-E1-S2 · Start programs in a running machine.** As the SDK, I start
 any number of top-level programs, each in its own session, as a given
 user with given limits.
-*Accepted when* a test spawns `hello.elf` twice and reads both outputs, a
-missing program fails with `ENOENT`, a non-executable one with `EACCES`,
-and `permtest`'s id lines show the requested uid.
+✅ `spawns_programs_one_after_another`, `spawn_errors_are_execves`,
+`programs_run_as_the_requested_user`, `root_writes_etc_and_users_cannot`.
 
 - **F1-E1-S2-T1 · `Process::spawn(host, &SpawnSpec)`.**
-  - [ ] Share `load_image` and the `#!` handling with `execve`
-  - [ ] Resolve `argv[0]` in `PATH`, `cwd` as the spawned user (ENOENT, EACCES, ENOTDIR fail the spawn)
-  - [ ] New session and process group per spawn; process name (`comm`) and `cmdline` set
-  - [ ] Image files still on their way: return `PENDING` and retry
+  - [x] Share `load_image` and the `#!` handling with `execve`
+  - [x] Resolve `argv[0]` in `PATH`, `cwd` as the spawned user (ENOENT, EACCES, ENOTDIR fail the spawn)
+  - [x] New session and process group per spawn; process name (`comm`) and `cmdline` set
+  - [x] Image files still on their way: return `PENDING` and retry
 - **F1-E1-S2-T2 · Credentials, limits and environment (R4).**
-  - [ ] `Cred::user(uid, gid)` and root (all ids 0) from the spec
-  - [ ] Limits as given; for `RLIMIT_CPU`, hard = soft + 1 s
-  - [ ] `HOME`, `USER`, `LOGNAME` from the machine's `/etc/passwd` unless given
-  - [ ] Tests: limits visible through `restest`-style checks; root can write `/etc`, `user` cannot
+  - [x] `Cred::user(uid, gid)` and root (all ids 0) from the spec
+  - [x] Limits as given; for `RLIMIT_CPU`, hard = soft + 1 s
+  - [x] `HOME`, `USER`, `LOGNAME` from the machine's `/etc/passwd` unless given
+  - [x] Tests: limits visible through `restest`-style checks; root can write `/etc`, `user` cannot
 
-#### F1-E2 · Host channels — M · ⬜ (R2)
+#### F1-E2 · Host channels — M · ✅ (R2)
 
 **F1-E2-S1 · Talk to a process through its standard streams.** As the
 SDK, I write a process's stdin and read its stdout and stderr, with the
 semantics of pipes.
-*Accepted when* `cat` echoes what is written and ends at end of file, a
-writer blocked on a full stdout continues after the host reads, a child
-inherits its parent's stdout channel, and closing the host's read end
-gives the writer `SIGPIPE`.
+✅ `a_blocked_writer_continues_after_the_host_reads` (128 KiB through a
+64 KiB pipe), `init_adopts_and_reaps_orphans` (the child writes to the
+channel it inherited), `a_closed_output_gives_sigpipe`, with the JIT
+too; `cat` in the BusyBox suite (`machine_cat_echoes_its_input`, run
+with `OPENCPU_BUSYBOX`; not run yet).
 
 - **F1-E2-S1-T1 · Channel table.**
-  - [ ] Three pipes per `Stdio::Pipes` spawn; the guest's descriptors 0–2 are ordinary pipe ends
-  - [ ] Host ends kept by `ChannelId`, returned with the pid
-  - [ ] `channel_write` (bytes accepted, 0 when full), `channel_read(max)`, `channel_close`, `channels_ready`
+  - [x] Three pipes per `Stdio::Pipes` spawn; the guest's descriptors 0–2 are ordinary pipe ends
+  - [x] Host ends kept by `ChannelId`, returned with the pid
+  - [x] `channel_write` (bytes accepted, 0 when full), `channel_read(max)`, `channel_close`, `channels_ready`
 - **F1-E2-S1-T2 · Semantics and tests.**
-  - [ ] Blocked readers and writers woken by host calls
-  - [ ] End of file and `SIGPIPE` when the host closes its ends
-  - [ ] `poll`/`epoll` on channel pipes unchanged
-  - [ ] Tests listed in the story, with and without the JIT
+  - [x] Blocked readers and writers woken by host calls
+  - [x] End of file and `SIGPIPE` when the host closes its ends
+  - [x] `poll`/`epoll` on channel pipes unchanged
+  - [x] Tests listed in the story, with and without the JIT
 
-#### F1-E3 · Exit reports and signals from the host — S · ⬜ (R5, R6)
+#### F1-E3 · Exit reports and signals from the host — S · ✅ (R5, R6)
 
 **F1-E3-S1 · Know how each process ended.** As the SDK, I learn each
 process's status, CPU time, peak memory, and which limit stopped it.
-*Accepted when* tests see exit codes, signals, `Limit::Cpu` for a loop
-under `RLIMIT_CPU`, `Limit::FileSize` for `SIGXFSZ`, and `Limit::Memory`
-for a program that dies after an `RLIMIT_AS` refusal.
+✅ `reports_the_cpu_limit`, `reports_the_file_size_limit`,
+`reports_the_memory_limit`, `signals_from_the_host`,
+`kill_ends_a_waiting_program`.
 
 - **F1-E3-S1-T1 · `ExitReport` and `take_exits`.**
-  - [ ] Status, CPU time (with reaped children), peak resident size
-  - [ ] Record `RLIMIT_AS` refusals in the task (`mmap`, `brk`, `mremap`)
-  - [ ] Classify the limit from the signal and the record
+  - [x] Status, CPU time (with reaped children), peak resident size
+  - [x] Record `RLIMIT_AS` refusals in the task (`mmap`, `brk`, `mremap`)
+  - [x] Classify the limit from the signal and the record
 - **F1-E3-S1-T2 · `Process::kill(pid, sig)`.**
-  - [ ] `SI_KERNEL` signals to host-started processes; `ESRCH` for reaped pids
-  - [ ] Tests: `SIGTERM`, `SIGKILL`, stop and continue
+  - [x] `SI_KERNEL` signals to host-started processes; `ESRCH` for reaped pids
+  - [x] Tests: `SIGTERM`, `SIGKILL`, stop and continue
 
-#### F1-E4 · Host file API — M · ⬜ (R7)
+#### F1-E4 · Host file API — M · ✅ (R7)
 
 **F1-E4-S1 · Read and write the machine's files without a process.** As
 the SDK, I read, write, list, stat, remove, rename and chmod files acting
 as a user, with Linux's errors.
-*Accepted when* tests do each operation as `user` and `root`, get
-`EACCES` where Linux would, read a file still in the image (waiting for
-its pieces), and a guest `inotify` watcher sees the host's changes.
+✅ `host_file_operations`, `reads_wait_for_image_pieces`,
+`guest_watchers_see_host_changes` (`IN_CREATE`, `IN_MODIFY`,
+`IN_CLOSE_WRITE` for a host write). The API takes the acting user as a
+`Who` (`Who::user(uid, gid)`, `Who::root()`).
 
 - **F1-E4-S1-T1 · `fs_*` methods.**
-  - [ ] Reuse `files.rs` internals with `Fs::who` set to the acting user
-  - [ ] Image reads through the host (`PENDING` while pieces arrive)
-  - [ ] Errnos returned unchanged; `write` with parents, mode, append
+  - [x] Reuse `files.rs` internals with `Fs::who` set to the acting user
+  - [x] Image reads through the host (`PENDING` while pieces arrive)
+  - [x] Errnos returned unchanged; `write` with parents, mode, append
 - **F1-E4-S1-T2 · Notifications.**
-  - [ ] Emit `inotify` events for every host change
-  - [ ] Tests listed in the story
+  - [x] Emit `inotify` events for every host change
+  - [x] Tests listed in the story
 
-#### F1-E5 · Host terminals — S · ⬜ (R3)
+#### F1-E5 · Host terminals — S · ✅ (R3)
 
 **F1-E5-S1 · Run a program on a terminal the host holds.** As the SDK, I
 start a shell on a pseudo-terminal whose master I hold.
-*Accepted when* a test reads the `sh` prompt from the channel, types a
-command and sees its echo and output, Ctrl-C interrupts `sleep`, and a
-resize reaches `stty size`.
+✅ `a_terminal_runs_an_interactive_program`, `ctrl_c_on_a_terminal_interrupts`
+(and a closed terminal hangs up with `SIGHUP`), `a_resize_reaches_the_program`
+(`TIOCGWINSZ` and a pending `SIGWINCH`), with the JIT too; `sh`,
+`sleep` and `stty size` in the BusyBox suite (`machine_shell_on_a_terminal`; not run yet).
 
 - **F1-E5-S1-T1 · `Stdio::Terminal`.**
-  - [ ] A pty whose master `End` the host table holds
-  - [ ] `setsid` and `TIOCSCTTY` on the slave before the program starts
-  - [ ] `channel_write` types keys (`Pty::type_keys`), `channel_read` takes output, `channel_resize` sets the size and sends `SIGWINCH`
-  - [ ] Tests listed in the story
+  - [x] A pty whose master `End` the host table holds
+  - [x] `setsid` and `TIOCSCTTY` on the slave before the program starts
+  - [x] `channel_write` types keys (`Pty::type_keys`), `channel_read` takes output, `channel_resize` sets the size and sends `SIGWINCH`
+  - [x] Tests listed in the story
 
-#### F1-E6 · Reports for watches and event streams — M · ⬜ (R8, R15, R16)
+#### F1-E6 · Reports for watches and event streams — M · ✅ (R8, R15, R16)
 
 **F1-E6-S1 · Watch files from the host (R8).** *Accepted when* host
 watches get events for host and guest changes, relative to the watched
-path, following new directories when recursive.
+path, following new directories when recursive. ✅
+`host_watches_see_host_and_guest_changes`: directories made or moved in
+are followed at once (what a moved-in one holds is reported as
+created); host watches survive snapshots.
 - **F1-E6-S1-T1 · Host watches** on the `inotify` instances.
-  - [ ] `host_watch(path, recursive)`, `host_unwatch`, `take_fs_events`
-  - [ ] Recursive: add watches as directories are created
-  - [ ] Tests: page write, guest `git commit`-like sequences, removal of the watched directory
+  - [x] `host_watch(path, recursive)`, `host_unwatch`, `take_fs_events`
+  - [x] Recursive: add watches as directories are created
+  - [x] Tests: page write, guest `git commit`-like sequences, removal of the watched directory
 
 **F1-E6-S2 · Report every program's start and end (R15).** *Accepted
 when* `sh -c 'ls; echo x'` reports `Exec` for `sh` and `ls` (with
 `ppid`) and their `Exit`s, and nothing is reported while reports are off.
+✅ `reports_programs_starting_and_ending` (`proctest`'s `execve` of
+itself, every exit), and `machine_reports_what_a_shell_runs` in the
+BusyBox suite (not run yet).
 - **F1-E6-S2-T1 · `ProcEvent` reports.**
-  - [ ] `Exec` after a successful `execve` or a host spawn (argv, cwd, uid, tty)
-  - [ ] `Exit` with status and CPU time
-  - [ ] `set_proc_events`, `take_proc_events`; off by default
+  - [x] `Exec` after a successful `execve` or a host spawn (argv, cwd, uid, tty)
+  - [x] `Exit` with status and CPU time
+  - [x] `set_proc_events`, `take_proc_events`; off by default
 
 **F1-E6-S3 · Say what the machine waits on (R16).** *Accepted when* a
 cold Python start reports `Waiting { on: Image { path } }` with its
 library paths, then `Running`, then `Idle`, and `take_image_loads` lists
-the files with their sizes.
+the files with their sizes. ✅ `reads_wait_for_image_pieces` (a program
+waiting for a file of the image, the files listed with sizes and
+readers) and `activity_follows_the_machine`; Python itself in F14.
 - **F1-E6-S3-T1 · Wait reasons.**
-  - [ ] Record the reason where threads block (image `PENDING`, pipe or terminal read, sockets in `poll`, sleeps and timers, `wait4`)
-  - [ ] `activity()` with the first reason in order of interest
+  - [x] Record the reason where threads block (image `PENDING`, pipe or terminal read, sockets in `poll`, sleeps and timers, `wait4`)
+  - [x] `activity()` with the first reason in order of interest
 - **F1-E6-S3-T2 · Image loads.**
-  - [ ] Path of an image entry from the index; record entry, bytes and pid when read in
-  - [ ] `take_image_loads`
+  - [x] Path of an image entry from the index; record entry, bytes and pid when read in
+  - [x] `take_image_loads`
 
-#### F1-E7 · Snapshots of machines — S · ⬜ (R9)
+#### F1-E7 · Snapshots of machines — S · ✅ (R9)
 
 **F1-E7-S1 · Save and restore a machine between commands.** *Accepted
 when* a machine with files and a background process restores with both,
-and a machine with an open host channel or pty is refused.
+and a machine with an open host channel or pty is refused. ✅
+`snapshots_keep_files_and_background_programs`, `snapshots_refuse_terminals`.
 - **F1-E7-S1-T1 · Snapshot rules.**
-  - [ ] Save init, machine mode and the channel table
-  - [ ] Refuse open host channels and ptys (`Unsupported`)
-  - [ ] Tests listed in the story
+  - [x] Save init, machine mode and the channel table
+  - [x] Refuse open host channels and ptys (`Unsupported`)
+  - [x] Tests listed in the story
 
-#### F1-E8 · `GuestMachine` binding — M · ⬜ (R13)
+#### F1-E8 · `GuestMachine` binding — M · ✅ (R13)
 
 **F1-E8-S1 · Drive a machine from JavaScript.** As the SDK's worker, I
 use every capability above through one Wasm class.
 *Accepted when* a Node script loading the Wasm module boots a machine,
 spawns, reads output and exit reports, uses the file API, a terminal,
 watches and the reports, and snapshots it; the `wasm32` build stays clean.
+✅ `crates/opencpu-wasm/tests/machine.mjs` (7 checks).
 - **F1-E8-S1-T1 · The class.**
-  - [ ] Methods as listed in R13, errors thrown as `{ errno }`
-  - [ ] Keep `GuestProcess` for the playground
+  - [x] Methods as listed in R13, errors thrown as `{ errno }`
+  - [x] Keep `GuestProcess` for the playground
 - **F1-E8-S1-T2 · Tests.**
-  - [ ] The Node script of the story, run in CI after the `wasm32` build
+  - [x] The Node script of the story: `crates/opencpu-wasm/tests/run-node.sh` builds for `wasm32` and runs it (7 checks pass)
+  - [ ] Run it in CI (the repository has no CI yet)
 
 #### F1-E9 · Release — S · ⬜
 

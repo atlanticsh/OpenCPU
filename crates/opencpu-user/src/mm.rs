@@ -42,10 +42,16 @@ fn mmap_range(p: &Process) -> (u64, u64) {
     )
 }
 
-/// Whether `more` bytes of address space stay within `RLIMIT_AS`.
-fn within_as(p: &Process, more: u64) -> bool {
+/// Whether `more` bytes of address space stay within `RLIMIT_AS`. A
+/// refusal is recorded for the host's exit report.
+fn within_as(p: &mut Process, more: u64) -> bool {
     let limit = p.task.limit(crate::task::RLIMIT_AS);
-    limit == crate::task::RLIM_INFINITY || p.mem.reserved_bytes().saturating_add(more) <= limit
+    let within =
+        limit == crate::task::RLIM_INFINITY || p.mem.reserved_bytes().saturating_add(more) <= limit;
+    if !within {
+        p.task.as_refused = true;
+    }
+    within
 }
 
 /// `brk(addr)`: grows or shrinks the heap and returns the new break, or the

@@ -34,7 +34,7 @@ pub(crate) const RLIMIT_NPROC: usize = 6;
 pub(crate) const RLIMIT_NOFILE: usize = 7;
 pub(crate) const RLIMIT_AS: usize = 9;
 pub(crate) const RLIMIT_NICE: usize = 13;
-const RLIMITS: usize = 16;
+pub(crate) const RLIMITS: usize = 16;
 /// Largest `RLIMIT_NOFILE` (Linux's `fs.nr_open`).
 pub(crate) const NR_OPEN: u64 = 1 << 20;
 
@@ -136,6 +136,11 @@ pub(crate) struct Task {
     pub xcpu_at: u64,
     /// Its last thread's name, kept for `/proc` once it has exited.
     pub comm: [u8; 16],
+    /// The last resource limit that sent it a signal (`RLIMIT_CPU`,
+    /// `RLIMIT_FSIZE`), for the host's exit report.
+    pub limit_hit: Option<crate::process::Limit>,
+    /// `RLIMIT_AS` refused it memory (`mmap`, `brk`, `mremap`).
+    pub as_refused: bool,
 }
 
 impl Task {
@@ -171,6 +176,8 @@ impl Task {
             report: None,
             xcpu_at: 0,
             comm: [0; 16],
+            limit_hit: None,
+            as_refused: false,
         }
     }
 
@@ -188,6 +195,8 @@ impl Task {
             stopped: false,
             report: None,
             xcpu_at: 0,
+            limit_hit: None,
+            as_refused: false,
             ..self.clone()
         }
     }
@@ -688,6 +697,7 @@ pub(crate) fn tty_stop(sig: u8) -> bool {
 
 // ---- Snapshots ----------------------------------------------------------------
 
+use crate::process::Limit;
 use crate::snapshot::{Reader, Result as SnapResult, SnapshotError, Writer};
 
 impl Task {
@@ -729,6 +739,13 @@ impl Task {
         }
         w.u64(self.xcpu_at);
         w.buf.extend_from_slice(&self.comm);
+        w.u8(match self.limit_hit {
+            None => 0,
+            Some(Limit::Cpu) => 1,
+            Some(Limit::FileSize) => 2,
+            Some(Limit::Memory) => 3,
+        });
+        w.bool(self.as_refused);
     }
 
     pub(crate) fn load(r: &mut Reader) -> SnapResult<Task> {
@@ -778,6 +795,14 @@ impl Task {
             },
             xcpu_at: r.u64()?,
             comm: r.array::<16>()?,
+            limit_hit: match r.u8()? {
+                0 => None,
+                1 => Some(Limit::Cpu),
+                2 => Some(Limit::FileSize),
+                3 => Some(Limit::Memory),
+                _ => return Err(SnapshotError::Format("bad limit".into())),
+            },
+            as_refused: r.bool()?,
         })
     }
 }

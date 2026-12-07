@@ -6,6 +6,14 @@ qemu-riscv64. `build.sh` rebuilds them.
 
 - `args.s`: prints its arguments and `AT_PAGESZ`, to check the initial stack.
 - `illegal.s`: an unsupported instruction, which must end in `SIGILL`.
+- `machtest.s`: what `tests/machine.rs` needs from a program, by mode
+  (`argv[1]`): spin under `RLIMIT_CPU`, write past `RLIMIT_FSIZE`, die
+  after an `RLIMIT_AS` refusal, outlive its parent, write 128 KiB, stay
+  in the background, report a terminal's size and pending `SIGWINCH`,
+  watch a directory with `inotify`, read a file. Its results depend on
+  the limits and the host's channels, so it has no `.out`; each mode was
+  checked under qemu-riscv64 (`SIGXFSZ`, `SIGPIPE`, the winsize and echo
+  on a real pseudo-terminal, the `inotify` records).
 - `hello.c`: C with musl's stdio, `malloc`, string functions and 64-bit
   arithmetic.
 - `fstest.c`: the file system, in an empty directory: create, append,

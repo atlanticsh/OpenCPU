@@ -124,6 +124,15 @@ impl Who {
         Who::default()
     }
 
+    /// A user with one group, as a login gives them.
+    pub fn user(uid: u32, gid: u32) -> Who {
+        Who {
+            uid,
+            gid,
+            groups: vec![gid],
+        }
+    }
+
     pub fn in_group(&self, gid: u32) -> bool {
         self.gid == gid || self.groups.contains(&gid)
     }
@@ -216,6 +225,13 @@ pub struct Fs {
     /// Who the operations act for: permission checks and the owner of
     /// new inodes. Root unless a system call is running.
     pub who: Who,
+    /// The file the last read from the image waits for (its pieces are on
+    /// their way): what a machine reports it waits on.
+    pub(crate) pending: Option<Ino>,
+    /// Files read in from the image, when a machine records them.
+    pub(crate) loads: Option<Vec<crate::process::ImageLoad>>,
+    /// The process a read from the image is for, while a system call runs.
+    pub(crate) reader: Option<u32>,
 }
 
 impl Default for Fs {
@@ -246,6 +262,9 @@ impl Fs {
             image: None,
             generation: 0,
             who: Who::root(),
+            pending: None,
+            loads: None,
+            reader: None,
         }
     }
 
@@ -304,6 +323,11 @@ impl Fs {
     /// If `ino` does not exist.
     pub fn node(&self, ino: Ino) -> &Node {
         self.nodes[ino].as_ref().expect("live inode")
+    }
+
+    /// Whether inode `ino` exists.
+    pub(crate) fn exists(&self, ino: Ino) -> bool {
+        self.nodes.get(ino).is_some_and(Option::is_some)
     }
 
     pub(crate) fn node_mut(&mut self, ino: Ino) -> &mut Node {
@@ -959,6 +983,9 @@ impl Fs {
             image: None,
             generation: 0,
             who: Who::root(),
+            pending: None,
+            loads: None,
+            reader: None,
         })
     }
 }

@@ -632,7 +632,25 @@ impl Fs {
             return Ok(());
         };
         let store = self.image.as_mut().ok_or(EIO)?;
-        let data = store.entry(entry, host)?;
+        let data = match store.entry(entry, host) {
+            Ok(data) => data,
+            Err(e) => {
+                if e == PENDING {
+                    self.pending = Some(ino);
+                }
+                return Err(e);
+            }
+        };
+        if self.loads.is_some() {
+            let path = self.path_of_node(ino);
+            if let Some(loads) = &mut self.loads {
+                loads.push(crate::process::ImageLoad {
+                    path,
+                    bytes: data.len() as u64,
+                    pid: self.reader,
+                });
+            }
+        }
         // Not `node_mut`: reading is not a change.
         self.set_kind_quietly(ino, NodeKind::File(data));
         Ok(())
