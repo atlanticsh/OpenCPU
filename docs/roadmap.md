@@ -131,7 +131,7 @@ semantics of pipes.
 64 KiB pipe), `init_adopts_and_reaps_orphans` (the child writes to the
 channel it inherited), `a_closed_output_gives_sigpipe`, with the JIT
 too; `cat` in the BusyBox suite (`machine_cat_echoes_its_input`, run
-with `OPENCPU_BUSYBOX`; not run yet).
+with `OPENCPU_BUSYBOX`).
 
 - **F1-E2-S1-T1 · Channel table.**
   - [x] Three pipes per `Stdio::Pipes` spawn; the guest's descriptors 0–2 are ordinary pipe ends
@@ -184,7 +184,7 @@ start a shell on a pseudo-terminal whose master I hold.
 ✅ `a_terminal_runs_an_interactive_program`, `ctrl_c_on_a_terminal_interrupts`
 (and a closed terminal hangs up with `SIGHUP`), `a_resize_reaches_the_program`
 (`TIOCGWINSZ` and a pending `SIGWINCH`), with the JIT too; `sh`,
-`sleep` and `stty size` in the BusyBox suite (`machine_shell_on_a_terminal`; not run yet).
+`sleep` and `stty size` in the BusyBox suite (`machine_shell_on_a_terminal`).
 
 - **F1-E5-S1-T1 · `Stdio::Terminal`.**
   - [x] A pty whose master `End` the host table holds
@@ -210,7 +210,7 @@ when* `sh -c 'ls; echo x'` reports `Exec` for `sh` and `ls` (with
 `ppid`) and their `Exit`s, and nothing is reported while reports are off.
 ✅ `reports_programs_starting_and_ending` (`proctest`'s `execve` of
 itself, every exit), and `machine_reports_what_a_shell_runs` in the
-BusyBox suite (not run yet).
+BusyBox suite.
 - **F1-E6-S2-T1 · `ProcEvent` reports.**
   - [x] `Exec` after a successful `execve` or a host spawn (argv, cwd, uid, tty)
   - [x] `Exit` with status and CPU time
@@ -769,6 +769,15 @@ Not in any milestone yet. Each becomes an epic when it is scheduled.
 | Parallel guest threads (one worker per thread) | Decision 3 | After measurements |
 | Languages: C/C++ with `gcc`/`clang` and `make`, PHP (`composer`, `php -S`), Ruby (`bundle install`, `rails new`), Go (`go test`, a served app), Rust (`cargo build`), Java (`-Xint`) | I | Each needs its image, its suite against qemu and its demo |
 | System mode (`opencpu-system`) | vision | A full RISC-V `virt` machine booting Linux, reusing the SDK, Node and the network |
+| Vector operations in the IR | [CPU requirements §10](cpu-requirements.md#10-simd--vectors) | Per-lane arithmetic, shuffles, reductions and saturation on 128-bit vectors, mapped to Wasm SIMD128; through the interpreter, optimizer and backends. A prerequisite of both guests below (NEON, SSE2), and later of RVV |
+| AArch64 guest | vision | First of the two. The IR covers scalar code (NZCV as registers, exclusives with the LR/SC technique, LSE through `AtomicRmw`/`AtomicCas`). It still needs NEON (vector operations), a NaN-propagation mode for `Op::Float` (Linux runs with `FPCR.DN=0`), `FMIN`/`FMAX` that propagate NaN, `FRINT*`, FP16, NaN → 0 in conversions, and a cheap `RBIT`. User mode reuses almost all its system calls (both use the asm-generic table); it needs an `Arch` seam for the lifter, registers, TLS, the signal frame and the vDSO `rt_sigreturn` trampoline, `HWCAP` and the snapshot. Tested against `qemu-aarch64` and `llvm-mc` |
+| x86-64 guest | vision | After AArch64, when binaries that exist only for x86 are wanted (Alpine already builds everything for riscv64). Needs a variable-length decoder, lazy flags (six flags written by most instructions), x87 80-bit floats (musl's `printf` formats every float as `long double`), SSE2 from the first program (`CPUID` advertising x86-64 v1 only), x86 NaN and conversion rules, writes to translated code detected without a flush instruction, and its own system call table and `stat` layout. Atomics and the TSO memory model are easier than on RISC-V |
+
+**Other guests.** Vector operations come first, then AArch64, then
+x86-64. Until then, changes to the IR keep room for them: no new
+RISC-V-only choices in shared semantics (such as more operations fixed
+to the canonical NaN), and no `Arch` abstraction in user mode before a
+second architecture shows where it belongs.
 
 ## Validation
 
