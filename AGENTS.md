@@ -39,6 +39,7 @@ tasks, the current state and the completed work
 | `crates/opencpu-opt` | IR optimizer (forwarding, folding, dead writes and code) |
 | `crates/opencpu-backend-wasm` | IR → WebAssembly modules (the JIT's code generator); differential test under wasmtime |
 | `crates/opencpu-runtime`, `-system`, `-backend-cranelift`, `-*-aarch64`, `-*-x86`, `opencpu` | Placeholders that reserve the crate names |
+| `images/` | Image recipes (`NAME/recipe.toml`) and their build (`build.sh`, Bun): Alpine packages → `image.img`, `warm.snap`, `manifest.json`, `sources.json` for the registry (AGPL-3.0) |
 | `examples/hello` | Browser demo: Vite + React + xterm.js, guest in a Web Worker (Bun) |
 | `proxy/` | Wisp proxy for the browser's network: Cloudflare Worker and a Bun dev server (AGPL-3.0) |
 | `bench/` | Benchmarks against native and `qemu-riscv64` |
@@ -54,7 +55,13 @@ cargo clippy --workspace --all-targets       # must be clean
 cargo fmt --all                              # run before committing
 cargo build --release -p opencpu-wasm --target wasm32-unknown-unknown   # must keep building
 crates/opencpu-wasm/tests/run-node.sh        # GuestMachine from Node (wasm-bindgen CLI, Node 20+)
+images/build.sh NAME                         # an image from images/NAME/recipe.toml (downloads packages and sources)
+(cd images && bun test)                      # the image build's tests
 ```
+
+Images are published by the registry repository's `bun run publish`
+(see its `AGENTS.md`); publishing to production happens only when the
+user asks.
 
 Run the slow suites in release mode. Optional suites need programs that are
 **downloaded, never committed** (GPL/PSF licensed); they skip unless the
@@ -158,7 +165,8 @@ Ask before downloading anything new, and say what, from where and how big.
 - Commit messages: imperative subject in English ("Add on-demand guest
   memory with areas and permissions"), then a body describing what changed
   and why, with measured results when relevant.
-- Do not commit build products (`target/`, `examples/hello/opencpu/`,
+- Do not commit build products (`target/`, `images/out/`, `images/.cache/`,
+  `examples/hello/opencpu/`,
   `examples/hello/public/*.elf`, and `examples/hello/public/*.tar`,
   `*.img` and `*.snap`, which hold GPL BusyBox, Python and Alpine
   packages), core dumps, or anything in `linkedin/`.

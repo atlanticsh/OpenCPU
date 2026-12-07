@@ -51,7 +51,7 @@ roadmap.
 | Real programs | BusyBox, C with musl and pthreads, **Alpine Python 3.14**, **Ruby 4.0** and **Go 1.27** (`go build` in 17.5 min) |
 | Browser | The playground (`examples/hello`): BusyBox shell and Python in a worker, OPFS persistence, guest servers in a tab |
 | Machines (F1) | A system booted without a program (`Process::boot`, `GuestMachine`): the host starts programs as any user with limits, talks to them through pipes or a pseudo-terminal, gets exit reports, reads and changes files as a user, watches them, follows every program's start and end and what the machine waits on, and snapshots it between commands |
-| Product | The Node SDK designed (`opencpu-sdk`), not implemented. The registry live at `registry.atlantic.sh/opencpu`, empty. Accounts (`id.atlantic.sh`) decided, not built |
+| Product | The Node SDK designed (`opencpu-sdk`), not implemented. The registry live at `registry.atlantic.sh/opencpu` with four images built from recipes (`images/`: `alpine`, `python`, `judge`, `git`) and published there with their sources; the playground loads its shell and Python from it. Accounts (`id.atlantic.sh`) decided, not built |
 
 ## Decisions that shape the work
 
@@ -261,54 +261,72 @@ watches and the reports, and snapshots it; the `wasm32` build stays clean.
   - [ ] Changelogs, versions, the root changelog's crate table, tag
   - [ ] This document and the beta roadmap marked with measured results
 
-### F2 — Image pipeline and first images ⬜
+### F2 — Image pipeline and first images ✅
 
 Repositories: OpenCPU (build), registry (publish). Exit criteria:
 [beta roadmap F2](beta-roadmap.md#f2--image-pipeline-and-first-images-opencpu--registry--m).
 
-#### F2-E1 · Image recipes and builds — M · ⬜
+#### F2-E1 · Image recipes and builds — M · ✅
 
-**F2-E1-S1 · Build an image from a recipe with one command.** As a
+**F2-E1-S1 · Build an image from a recipe with one command.** ✅ As a
 maintainer, I describe an image (Alpine packages, extra files, the warm
 snapshot's command) and one command produces everything the registry
 serves.
 *Accepted when* `images/build.sh python` produces `image.img`,
 `warm.snap`, `manifest.json` and `sources.json` that the SDK's registry
-client accepts.
+client accepts. *Done*: Bun + TypeScript in `images/` (`bun test`, 12
+tests); the manifest follows the SDK's contract (`images.md`, now with
+snapshot format 4 and the `sources.json` format). A rebuild with the
+same packages gives the same image id.
 
 - **F2-E1-S1-T1 · Recipe format** (`images/<name>/recipe.toml`).
-  - [ ] Alpine release, packages, extra files, environment, user, warm command
-  - [ ] Version scheme: `<upstream version>-r<n>`
+  - [x] Alpine release, packages, extra files, environment, user, warm command (plus smoke tests and a `prepare` script)
+  - [x] Version scheme: `<upstream version>-r<n>`
 - **F2-E1-S1-T2 · Build script.**
-  - [ ] Resolve dependencies from Alpine's `APKINDEX` (with permission to download)
-  - [ ] Unpack packages; add `/etc/passwd`, `/etc/group`, `/workspace`, `/home/user`
-  - [ ] `opencpu image`; `opencpu snapshot` for interpreters; `manifest.json` with digests and sizes
+  - [x] Resolve dependencies from Alpine's `APKINDEX` (signature checked against Alpine's key; each package's control checksum and data hash checked)
+  - [x] Unpack packages; add `/etc/passwd`, `/etc/group`, `/workspace`, `/home/user` (plus apk's database, so `apk` works, and BusyBox's applet links)
+  - [x] `opencpu image`; `opencpu snapshot` for interpreters; `manifest.json` with digests and sizes
 - **F2-E1-S1-T3 · Sources.**
-  - [ ] License of every package (`APKINDEX`'s `L:`), its aports commit and upstream source URLs
-  - [ ] Download and mirror the source archives; `sources.json`
+  - [x] License of every package (`APKINDEX`'s `L:`), its aports commit and upstream source URLs
+  - [x] Download and mirror the source archives (checked against the APKBUILDs' SHA-512; APKBUILDs are read, never run); `sources.json`
 
-**F2-E1-S2 · The first four images.** *Accepted when* each boots in the
-CLI from its files and runs its smoke command.
-- **F2-E1-S2-T1 · `alpine`** (BusyBox, apk): smoke `sh -c 'echo ok'`
-- **F2-E1-S2-T2 · `python`** (3.14, warm at the prompt): smoke `python3 -c 'print(2+2)'`
-- **F2-E1-S2-T3 · `judge`** (Python, `tcc`, Ruby): smoke a C, a Python and a Ruby hello
-- **F2-E1-S2-T4 · `git`** (git, bash, less, vi, sqlite3, a prepared repository): smoke `git log`
+**F2-E1-S2 · The first four images.** ✅ *Accepted when* each boots in the
+CLI from its files and runs its smoke command. Alpine v3.25; sizes as
+published (compressed image, warm snapshot, sources):
 
-#### F2-E2 · Publishing — S · ⬜
+| Image | Version | Packages | Image | Warm | Sources | Build (cached) |
+|---|---|---|---|---|---|---|
+| `alpine` | 3.25.0-r0 | 16 | 3.2 MB | — | 59.5 MB | 3.5 s |
+| `python` | 3.14.10-r0 | 32 | 17.3 MB | 3.0 MB | 215.6 MB | 41 s |
+| `judge` | 1-r0 | 44 | 26.7 MB | — | 243.8 MB | 60 s |
+| `git` | 2.56.1-r0 | 38 | 20.6 MB | — | 145 MB | 25 s |
 
-**F2-E2-S1 · Publish a version safely.** *Accepted when* a publish
+- [x] **F2-E1-S2-T1 · `alpine`** (BusyBox, apk): smoke `sh -c 'echo ok'`, `apk info`
+- [x] **F2-E1-S2-T2 · `python`** (3.14, warm at the prompt): smoke `python3 -c 'print(2+2)'`
+- [x] **F2-E1-S2-T3 · `judge`** (Python, `tcc`, Ruby): smoke a C, a Python and a Ruby hello
+- [x] **F2-E1-S2-T4 · `git`** (git, bash, less, vi, sqlite3, a prepared repository at `/usr/share/opencpu/example.git`): smoke `git log`
+
+#### F2-E2 · Publishing — S · ✅
+
+**F2-E2-S1 · Publish a version safely.** ✅ *Accepted when* a publish
 uploads a version, verifies every digest, updates `v1/index.json` last,
 and refuses to overwrite a published version.
-- **F2-E2-S1-T1 · Publish script** (registry repository).
-  - [ ] Upload files and sources; verify with `HEAD`
-  - [ ] Update `index.json` last; refuse existing versions
+- **F2-E2-S1-T1 · Publish script** (registry repository). ✅ Checked
+  against `cf dev`'s local bucket: the four published, a second publish
+  refused.
+  - [x] Upload files and sources (sources content-addressed, shared between images); verify each by size and SHA-256 through the registry
+  - [x] Update `index.json` last; refuse existing versions
 - **F2-E2-S1-T2 · Publish the four images**; check `/health` and a browser boot.
+  - [x] Locally (`cf dev`)
+  - [x] Production (2026-12-07): the four at `registry.atlantic.sh/opencpu`, `/health` ok, sources served (about 600 MB, shared between images)
 
-#### F2-E3 · The playground on the registry — S · ⬜
+#### F2-E3 · The playground on the registry — S · ✅
 
-**F2-E3-S1 · The playground loads images from the registry.** *Accepted
+**F2-E3-S1 · The playground loads images from the registry.** ✅ *Accepted
 when* `examples/hello` boots its shell and Python from
 `registry.atlantic.sh/opencpu` with nothing in `public/`.
+- [x] The playground resolves `alpine` and `python` from the registry (`VITE_OPENCPU_REGISTRY`) and writes its own commands at boot (`GuestProcess.writeFile`); against the local registry the shell starts in 245 ms (1.2 MB of the image fetched) and Python from its warm snapshot in 541 ms (6.1 MB)
+- [x] Against `registry.atlantic.sh` with an empty browser cache: the shell starts in 1.4 s and Python from its warm snapshot in 3.6 s (6.1 MB fetched)
 
 ### F3 — SDK core ⬜
 

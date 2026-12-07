@@ -17,6 +17,19 @@ and from 0.7.0 on each one is tagged `vX.Y.Z` in git.
 
 ### Added
 
+- Images from recipes (beta roadmap F2): `images/build.sh NAME` builds
+  an image from `images/NAME/recipe.toml` (an Alpine release, packages,
+  files, a warm command, smoke tests) into `images/out/NAME/VERSION/`:
+  `image.img`, `warm.snap`, `manifest.json`, and `sources.json` with
+  every package's aports directory and upstream archives. Packages are
+  resolved from APKINDEX as `apk add` would, and checked: the index's
+  RSA signature, each package's control checksum and data hash, each
+  source's SHA-512. The image gets `user` (uid 1000), `/workspace`,
+  apk's database and BusyBox's applet links, and a rebuild gives the
+  same image. Four recipes: `alpine`, `python`, `judge` (tcc, Python,
+  Ruby) and `git` (with bash, less, vim, sqlite3 and an example
+  repository).
+
 - The runtime for the SDK (beta roadmap F1, all but its release):
   machines in `opencpu-user` and `GuestMachine` in `opencpu-wasm`; the
   roadmap's F1 epics marked done with the tests that accept them.
@@ -40,6 +53,16 @@ and from 0.7.0 on each one is tagged `vX.Y.Z` in git.
 
 ### Changed
 
+- The playground (`examples/hello`) loads its shell and Python from
+  OpenCPU's registry (`https://registry.atlantic.sh/opencpu`, or
+  `VITE_OPENCPU_REGISTRY`) instead of `public/`: the shell is the
+  `alpine` image's BusyBox ash, a login shell as `user` in
+  `/home/user`, and Python is the `python` image's warm snapshot. The
+  playground's own `about`, `neofetch`, `help` and prompt
+  (`/etc/profile.d/playground.sh`) are written over the generic image
+  at boot with `GuestProcess.writeFile`; the user's files are still
+  kept in the browser.
+
 - Roadmap reordered product first: the SDK (B7a–B7d) and three example
   products built on it (a code judge, a Git and Linux course, a site
   generator) come before Node, more speed and system mode.
@@ -49,6 +72,13 @@ and from 0.7.0 on each one is tagged `vX.Y.Z` in git.
 - Translated the project vision, CPU requirements and user-mode roadmap
   from Portuguese to English. Renamed the first two documents to
   `docs/vision.md` and `docs/cpu-requirements.md`.
+
+### Removed
+
+- The playground's image builds: `scripts/image.sh`,
+  `scripts/python-snapshot.sh`, the `image`, `image:missing` and
+  `snapshot:python` scripts, and its own `/etc/passwd`, `/etc/group`,
+  `/etc/shells` and `/etc/profile` (the `alpine` image has its own).
 
 ## [0.8.0] - 2026-12-05
 

@@ -58,8 +58,8 @@ can then be a path inside it, like `/bin/busybox`).
 
 Run them in the browser: [examples/hello](examples/hello) compiles OpenCPU to
 WebAssembly and, in a Web Worker with an xterm.js terminal, boots Alpine's
-BusyBox shell from a tar image or runs RISC-V C programs
-(`cd examples/hello && bun install && bun run dev`).
+shell and Python from images of OpenCPU's registry or runs RISC-V C
+programs (`cd examples/hello && bun install && bun run dev`).
 
 ## Documentation
 
