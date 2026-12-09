@@ -5,6 +5,16 @@ working product built on OpenCPU's user mode, where Python and Node.js
 run in the browser, applications drive them through the Node SDK, and
 three example products show it end to end.
 
+> **Since 2026-12-09** the browser runtime (the WebAssembly bindings that
+> were `opencpu-wasm`), the image recipes (`images/`), the network gateway
+> (`proxy/`), the playground (`examples/hello`) and the benchmarks
+> (`bench/`) are Atlantic's, in the private repository `atlanticsh/runtime`;
+> the SDK downloads the runtime from Atlantic's servers, as WebContainers'
+> does, under terms in the style of Docker's (free for individuals,
+> education, open source and small businesses). Milestones below that
+> name those parts are carried out there; paths to them in this document
+> point to that repository.
+
 This document orders the work and says when each part is done: its
 phases are the **milestones**. The [work breakdown](roadmap.md) splits
 each milestone into epics, stories, tasks and subtasks, keeps the

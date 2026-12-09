@@ -32,7 +32,6 @@ runtimes for playgrounds, teaching and sandboxes, ship under their own names.
 | `opencpu-user` | User mode: ELF loader, Linux syscall layer, process snapshots |
 | `opencpu-system` | System mode: privileged CPU, soft-MMU, devices, full-machine snapshots |
 | `opencpu-cli` | The `opencpu` command-line tool (not published) |
-| `opencpu-wasm` | JavaScript bindings for the browser (not published) |
 
 ## Status
 
@@ -43,8 +42,7 @@ dynamically linked `python3`. The official riscv-tests suites `rv64ui`, `rv64um`
 `rv64ua`, `rv64uf`, `rv64ud` and `rv64uc` pass.
 Hot code is compiled to WebAssembly (`opencpu-backend-wasm`) and run by
 wasmtime in the CLI or by the browser's engine: integer code runs within 3×
-of qemu-riscv64 (see [bench](bench/README.md)). The Cranelift backend is not
-written yet.
+of qemu-riscv64. The Cranelift backend is not written yet.
 
 Run a RISC-V Linux executable:
 
@@ -56,10 +54,11 @@ Add `--strace` before the program to see its system calls, and
 `--image root.tar` to give it a file system from a tar archive (the program
 can then be a path inside it, like `/bin/busybox`).
 
-Run them in the browser: [examples/hello](examples/hello) compiles OpenCPU to
-WebAssembly and, in a Web Worker with an xterm.js terminal, boots Alpine's
-shell and Python from images of OpenCPU's registry or runs RISC-V C
-programs (`cd examples/hello && bun install && bun run dev`).
+In the browser, OpenCPU runs through Atlantic's runtime and the
+[`opencpu`](https://www.npmjs.com/package/opencpu) SDK: the browser
+runtime (the WebAssembly bindings), the image catalog, the network
+gateway and the playground are Atlantic's products, developed apart from
+this repository.
 
 ## Documentation
 
@@ -73,8 +72,8 @@ programs (`cd examples/hello && bun install && bun run dev`).
 - **Core** (IR, decoders, lifters, optimizer, interpreter, backends):
   [Apache-2.0](LICENSE-APACHE).
 - **Platforms** (`opencpu-runtime`, `opencpu-user`, `opencpu-system`,
-  `opencpu-wasm`, `opencpu-cli`): [AGPL-3.0-only](LICENSE-AGPL), or a
-  commercial license from Atlantic.
+  `opencpu-cli`): [AGPL-3.0-only](LICENSE-AGPL), or a commercial license
+  from Atlantic.
 
 See [LICENSING.md](LICENSING.md) for details and [CONTRIBUTING.md](CONTRIBUTING.md)
 for the contributor license agreement.

@@ -31,12 +31,16 @@ under the [GNU Affero General Public License v3.0 only](LICENSE-AGPL):
 | `opencpu-runtime` | Dispatcher, translation cache, guest memory interface |
 | `opencpu-user` | User mode: Linux syscall layer, processes, file system |
 | `opencpu-system` | System mode: full RISC-V machine |
-| `opencpu-wasm` | JavaScript bindings for the browser |
 | `opencpu-cli` | Command-line tool (it links `opencpu-user`) |
-| `proxy/` (not a crate) | Wisp proxy that carries the browser guests' network |
 
 Anything that links these crates, including a WebAssembly build served to
-browsers, is covered by the AGPL. In short: if you distribute it, or let users
+browsers, is covered by the AGPL.
+
+The browser runtime that Atlantic's SDK uses (the WebAssembly bindings,
+formerly `opencpu-wasm` here), the image recipes, the network gateway and
+the playground are Atlantic's proprietary products since 2026-12-09, kept
+in a separate repository; the versions published here before that date
+remain under the licenses they were published with. In short: if you distribute it, or let users
 interact with a modified version over a network, you must offer them the
 complete corresponding source code of your work under the AGPL.
 

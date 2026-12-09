@@ -15,22 +15,28 @@ and from 0.7.0 on each one is tagged `vX.Y.Z` in git.
 
 ## [Unreleased]
 
+### Removed
+
+- The browser runtime (`opencpu-wasm`, the WebAssembly bindings), the
+  image recipes and build (`images/`), the network gateway (`proxy/`),
+  the playground (`examples/hello`) and the benchmarks (`bench/`) moved
+  to Atlantic's private repository: the browser runtime is Atlantic's
+  proprietary product, which its SDK (`opencpu` on npm) downloads from
+  Atlantic's servers. This repository's history was rewritten without
+  them. Versions published before keep the licenses they were published
+  with.
+
+### Changed
+
+- The roadmaps record the restructuring (the runtime served by Atlantic,
+  the SDK as its loader) and, from before it: Python answering through a
+  zygote (beta roadmap F3-E8, `Process::spawn_fork` in `opencpu-user`),
+  block digests for images, and the gateway decision (an ordinary host,
+  not a Cloudflare Worker).
+
 ## [0.9.0] - 2026-12-07
 
 ### Added
-
-- Python answers without starting over (beta roadmap F3-E8): the
-  `python` image carries `zygote.snap`, a machine whose started Python
-  (`/usr/lib/opencpu/zygote.py`, the common modules imported) is forked
-  for each `python3` command (`GuestMachine.spawnFork`). Built and
-  checked by `images/src/warm.mjs`; `print(2+2)` takes 150–220 ms in
-  Node instead of about 3.8 s for a fresh Python in a browser.
-- Every image carries `image.sha256s`, the SHA-256 of each 256 KiB block
-  of `image.img`, named in its manifest (`image.blocks`), so readers
-  check each piece they fetch. The four images are rebuilt as `-r1`.
-- The roadmap records the gateway decision: the managed gateway runs the
-  Bun server on an ordinary host, not a Cloudflare Worker, whose
-  `connect()` cannot reach sites behind Cloudflare and has no UDP.
 
 - Images from recipes (beta roadmap F2): `images/build.sh NAME` builds
   an image from `images/NAME/recipe.toml` (an Alpine release, packages,
@@ -273,7 +279,6 @@ lifter → IR → interpreter.
 | [`opencpu-backend-wasm`](crates/opencpu-backend-wasm/CHANGELOG.md) | 0.1.0 | Apache-2.0 |
 | [`opencpu-user`](crates/opencpu-user/CHANGELOG.md) | 0.9.0 | AGPL-3.0-only |
 | [`opencpu-cli`](crates/opencpu-cli/CHANGELOG.md) | 0.5.0 | AGPL-3.0-only |
-| [`opencpu-wasm`](crates/opencpu-wasm/CHANGELOG.md) | 0.6.0 | AGPL-3.0-only |
 | `opencpu`, `opencpu-decode-aarch64`, `opencpu-decode-x86`, `opencpu-lift-aarch64`, `opencpu-lift-x86`, `opencpu-backend-cranelift` | 0.0.0 (placeholders) | Apache-2.0 |
 | `opencpu-runtime`, `opencpu-system` | 0.0.0 (placeholders) | AGPL-3.0-only |
 

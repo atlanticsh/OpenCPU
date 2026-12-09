@@ -23,7 +23,7 @@ terminal widget.
   Compiled blocks jump to each other inside Wasm and return to the runtime
   only for system calls, faults, uncompiled code or the end of a slice.
   The `JitEngine` trait runs them: `WasmtimeJit` (feature `wasmtime`) on
-  native hosts, the browser's own engine in `opencpu-wasm`. Compiled code
+  native hosts, the browser's own engine in a browser runtime. Compiled code
   is shared by every process running the same code (a shell starting a
   compiler a hundred times compiles it once), and past 100,000 compiled
   blocks the JIT starts over, which frees their memory.

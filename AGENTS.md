@@ -35,14 +35,9 @@ tasks, the current state and the completed work
 | `crates/opencpu-interp` | Reference IR interpreter (`no_std`), `Memory` trait |
 | `crates/opencpu-user` | User mode: ELF loader, syscalls, memory, fs, processes, signals, tty |
 | `crates/opencpu-cli` | `opencpu` binary (`opencpu run [--image TAR] [--cwd DIR] [-p PORT:GUEST] [--stats] [--strace] PROGRAM`, `opencpu run --snapshot FILE`, `opencpu snapshot -o FILE PROGRAM`, `opencpu image -o FILE.img ARCHIVE.tar`) |
-| `crates/opencpu-wasm` | `wasm-bindgen` bindings for the browser: `GuestProcess` (one program on a terminal) and `GuestMachine` (machines for the SDK) |
 | `crates/opencpu-opt` | IR optimizer (forwarding, folding, dead writes and code) |
 | `crates/opencpu-backend-wasm` | IR → WebAssembly modules (the JIT's code generator); differential test under wasmtime |
 | `crates/opencpu-runtime`, `-system`, `-backend-cranelift`, `-*-aarch64`, `-*-x86`, `opencpu` | Placeholders that reserve the crate names |
-| `images/` | Image recipes (`NAME/recipe.toml`) and their build (`build.sh`, Bun): Alpine packages → `image.img`, `warm.snap`, `manifest.json`, `sources.json` for the registry (AGPL-3.0) |
-| `examples/hello` | Browser demo: Vite + React + xterm.js, guest in a Web Worker (Bun) |
-| `proxy/` | Wisp proxy for the browser's network: Cloudflare Worker and a Bun dev server (AGPL-3.0) |
-| `bench/` | Benchmarks against native and `qemu-riscv64` |
 | `docs/` | Vision, CPU requirements of the IR, roadmap to beta 1.0 (milestones), roadmap (epics, stories, tasks) |
 | `linkedin/` | Local marketing drafts, gitignored: never commit or edit |
 
@@ -53,15 +48,15 @@ cargo build --workspace
 cargo test --workspace                       # fast; optional suites skip themselves
 cargo clippy --workspace --all-targets       # must be clean
 cargo fmt --all                              # run before committing
-cargo build --release -p opencpu-wasm --target wasm32-unknown-unknown   # must keep building
-crates/opencpu-wasm/tests/run-node.sh        # GuestMachine from Node (wasm-bindgen CLI, Node 20+)
-images/build.sh NAME                         # an image from images/NAME/recipe.toml (downloads packages and sources)
-(cd images && bun test)                      # the image build's tests
+cargo build --release -p opencpu-user --target wasm32-unknown-unknown    # user mode must keep building for the browser
 ```
 
-Images are published by the registry repository's `bun run publish`
-(see its `AGENTS.md`); publishing to production happens only when the
-user asks.
+The browser runtime (the WebAssembly bindings), the image recipes, the
+network gateway (`proxy/`), the playground and the benchmarks moved to
+Atlantic's private repository `atlanticsh/runtime` on 2026-12-09, with
+their history; this repository no longer has them in any commit. Changes
+to `opencpu-user`'s machine API (`Process::boot`, `spawn`, channels,
+reports) are used there: keep them compatible or update both.
 
 Run the slow suites in release mode. Optional suites need programs that are
 **downloaded, never committed** (GPL/PSF licensed); they skip unless the
@@ -99,7 +94,8 @@ Ask before downloading anything new, and say what, from where and how big.
   (random blocks compiled and run under wasmtime against the interpreter),
   the `*_jit` variants of the user-mode tests (every block compiled from
   its first run; they need the `wasmtime` feature, which a workspace build
-  turns on through the CLI), and the playground in a browser.
+  turns on through the CLI), and Atlantic's runtime in a browser (in its
+  own repository).
 
 ## Code conventions
 
@@ -127,7 +123,7 @@ Ask before downloading anything new, and say what, from where and how big.
 - Core crates (IR, decoders, lifters, optimizer, interpreter, backends,
   `opencpu`): **Apache-2.0**.
 - Platform crates (`opencpu-runtime`, `opencpu-user`, `opencpu-system`,
-  `opencpu-wasm`, `opencpu-cli`): **AGPL-3.0-only**, also sold under a
+  `opencpu-cli`): **AGPL-3.0-only**, also sold under a
   commercial license; contributions need the CLA (see
   [LICENSING.md](LICENSING.md) and [CONTRIBUTING.md](CONTRIBUTING.md)).
 - A new crate takes the license of its group: set `license` in its
@@ -165,8 +161,6 @@ Ask before downloading anything new, and say what, from where and how big.
 - Commit messages: imperative subject in English ("Add on-demand guest
   memory with areas and permissions"), then a body describing what changed
   and why, with measured results when relevant.
-- Do not commit build products (`target/`, `images/out/`, `images/.cache/`,
-  `examples/hello/opencpu/`,
-  `examples/hello/public/*.elf`, and `examples/hello/public/*.tar`,
-  `*.img` and `*.snap`, which hold GPL BusyBox, Python and Alpine
-  packages), core dumps, or anything in `linkedin/`.
+- Do not commit build products (`target/`, and `*.tar`, `*.img` and
+  `*.snap`, which hold GPL BusyBox, Python and Alpine packages), core
+  dumps, or anything in `linkedin/`.

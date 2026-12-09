@@ -7,6 +7,16 @@ each milestone into the work that delivers it, keeps the record of what
 is already done with its measured results, and holds the backlog of what
 comes after the beta.
 
+> **Since 2026-12-09** the browser runtime (the WebAssembly bindings that
+> were `opencpu-wasm`), the image recipes (`images/`), the network gateway
+> (`proxy/`), the playground (`examples/hello`) and the benchmarks
+> (`bench/`) are Atlantic's, in the private repository `atlanticsh/runtime`;
+> the SDK downloads the runtime from Atlantic's servers, as WebContainers'
+> does, under terms in the style of Docker's (free for individuals,
+> education, open source and small businesses). Milestones below that
+> name those parts are carried out there; paths to them in this document
+> point to that repository.
+
 Keep the **architecture general and deliver working features end to end**.
 Every user-mode change ends with a real program working and a test that
 compares its output with real Linux under qemu-riscv64.

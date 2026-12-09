@@ -77,12 +77,16 @@ add ISAs and hosts with N frontends and M backends in place of N×M translators.
 All the names above exist in the workspace (`crates/`) as `0.0.0` placeholders
 ready to publish on crates.io to reserve their names.
 
-### Packages (npm)
+### Packages (npm) and the runtime
 
 The SDK is published as `opencpu` (unscoped), with subpaths for what only
-some applications need (`opencpu/server`, `opencpu/events`). The `@opencpu`
-npm organization is kept for the core, for example `@opencpu/core` (the
-core compiled to Wasm with JS bindings).
+some applications need (`opencpu/server`, `opencpu/events`). Since
+2026-12-09 it is a loader: the browser runtime (the WebAssembly bindings
+over `opencpu-user`) is Atlantic's proprietary product, kept in a private
+repository and served from Atlantic's servers, as WebContainers' engine
+is; its terms follow Docker's (free for individuals, education, open
+source and small businesses, paid above that). The `@opencpu` npm
+organization is kept for the core.
 
 ## First product (tentatively named Wemux)
 
