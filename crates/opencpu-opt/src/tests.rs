@@ -113,7 +113,7 @@ fn optimized_blocks_behave_like_the_originals() {
 
 #[test]
 fn the_hash_loop_shrinks() {
-    // The hash loop of bench/src/cpu.c, as clang compiled it:
+    // The hash loop of the CPU benchmark (cpu.c), as clang compiled it:
     // slli a4,a0,32; c.srli a4,32; xor a4,a4,s2; mul a4,a4,a2;
     // srli a5,a4,51; c.slli a4,13; c.addi a1,-1; or s2,a4,a5;
     // c.add a0,a3; c.bnez a1,.-0x1c
