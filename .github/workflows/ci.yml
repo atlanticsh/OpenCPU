@@ -1,0 +1,29 @@
+# Builds and tests the workspace (the user-mode tests compare with outputs
+# recorded under qemu-riscv64, and their *_jit variants run under
+# wasmtime), checks formatting and clippy, and checks that user mode still
+# builds for the browser. The optional suites (BusyBox, Python, Ruby, Go,
+# llvm-mc) skip themselves: their programs are downloaded, never committed.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace --release
+      - run: cargo build --release -p opencpu-user --target wasm32-unknown-unknown
