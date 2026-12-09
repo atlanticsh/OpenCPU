@@ -28,6 +28,15 @@ and from 0.7.0 on each one is tagged `vX.Y.Z` in git.
 
 ### Changed
 
+- `docs/roadmap.md` is the engine's roadmap: its current state, what
+  comes next (releasing `spawn_fork`, guest servers for previews,
+  Python's cold start, user mode for Node.js on V8), the completed work
+  (U, P, machines) and the backlog. The roadmap to beta 1.0 and its work
+  breakdown, Atlantic's product plan, moved to Atlantic's private
+  repository; `docs/beta-roadmap.md` is removed.
+- `docs/vision.md` is the engine's vision; the product's (its name,
+  business model, networking and accounts, product risks) moved to
+  Atlantic's private repository.
 - The roadmaps record the restructuring (the runtime served by Atlantic,
   the SDK as its loader) and, from before it: Python answering through a
   zygote (beta roadmap F3-E8, `Process::spawn_fork` in `opencpu-user`),

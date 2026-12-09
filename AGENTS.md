@@ -20,10 +20,11 @@ The guest ISA today is RV64GC. AArch64 and x86 decoders/lifters are
 placeholders. Node.js is not emulated: it will run on the browser's V8 with a
 JS layer over the user-mode file system and process table.
 
-Read the [roadmap to beta 1.0](docs/beta-roadmap.md) for the milestones,
-the [roadmap's work breakdown](docs/roadmap.md) for their epics, stories and
-tasks, the current state and the completed work
-(U, P, B, N, I) and the [project vision](docs/vision.md) for product direction.
+Read the [roadmap](docs/roadmap.md) for the engine's current state, what
+comes next, the completed work (U, P, machines) and the backlog, and the
+[project vision](docs/vision.md) for direction. Atlantic's product built
+on OpenCPU (the browser runtime, the SDK, images, the gateway) has its own
+private roadmap.
 
 ## Layout
 
@@ -38,7 +39,7 @@ tasks, the current state and the completed work
 | `crates/opencpu-opt` | IR optimizer (forwarding, folding, dead writes and code) |
 | `crates/opencpu-backend-wasm` | IR → WebAssembly modules (the JIT's code generator); differential test under wasmtime |
 | `crates/opencpu-runtime`, `-system`, `-backend-cranelift`, `-*-aarch64`, `-*-x86`, `opencpu` | Placeholders that reserve the crate names |
-| `docs/` | Vision, CPU requirements of the IR, roadmap to beta 1.0 (milestones), roadmap (epics, stories, tasks) |
+| `docs/` | Vision, CPU requirements of the IR, roadmap (current state, next, completed work, backlog) |
 | `linkedin/` | Local marketing drafts, gitignored: never commit or edit |
 
 ## Commands
